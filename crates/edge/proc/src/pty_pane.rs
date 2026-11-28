@@ -414,8 +414,11 @@ fn assign_child_to_job(child: &mut (dyn Child + Send + Sync), job: &ProcessJob) 
     }
     #[cfg(not(windows))]
     {
-        if let Some(pid) = child.process_id() {
-            let _ = job.assign_pid(pid);
+        if let Some(pid) = child.process_id()
+            && let Err(err) = job.assign_pid(pid)
+        {
+            let _ = child.kill();
+            return Err(pty_error("assign pty process to job", err));
         }
         Ok(true)
     }
