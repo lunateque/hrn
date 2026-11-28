@@ -108,7 +108,7 @@ impl ProcessJob {
     /// Register a process (or Unix process-group leader) by PID for teardown when this job is
     /// terminated or dropped.
     ///
-    /// On Windows, prefer [`Self::assign_raw_handle`] when a process handle is available so the
+    /// On Windows, prefer `ProcessJob::assign_raw_handle` when a process handle is available so the
     /// kernel enforces `KILL_ON_JOB_CLOSE` even across host crashes; `assign_pid` tracks the PID
     /// for best-effort tree teardown via `taskkill /F /T` on [`Self::terminate`] / drop.
     pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
