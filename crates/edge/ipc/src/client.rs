@@ -109,6 +109,16 @@ impl IpcClient {
         Self::new(addr, rf.token.clone(), Some(rf.host_key.clone()))
     }
 
+    /// Loopback socket address targeted by this client.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn token_str(&self) -> &str {
+        &self.token
+    }
+
     /// Query `GET /v1/health` and verify the pinned `host_key` if configured.
     pub async fn health(&self) -> Result<HealthResponse> {
         let resp: HealthResponse = self
@@ -217,7 +227,7 @@ impl IpcClient {
         })
     }
 
-    async fn request_json<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) async fn request_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -236,7 +246,7 @@ impl IpcClient {
             .map_err(|e| HrnError::Internal(format!("decode daemon JSON response: {e}")))
     }
 
-    async fn send_raw(
+    pub(crate) async fn send_raw(
         &self,
         method: Method,
         path: &str,
@@ -286,7 +296,7 @@ async fn collect_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn parse_error_response(resp: http::Response<Incoming>) -> HrnError {
+pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnError {
     let status = resp.status();
     let raw = collect_body(resp.into_body(), 64 * 1024)
         .await

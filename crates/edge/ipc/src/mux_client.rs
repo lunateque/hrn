@@ -1,0 +1,358 @@
+//! Client methods on [`IpcClient`] for `hrn-mux` tabs, binary PTY `WebSockets`, SSE mux events,
+//! horizontally-scoped `hrn sub` calls, and graceful daemon shutdown.
+
+use crate::auth::ct_eq;
+use crate::client::{IpcClient, parse_error_response};
+use crate::mux_protocol::{
+    CreateTabRequest, MuxEventEnvelope, PaneSnapshotDto, PtyInputRequest, PtyResizeRequest,
+    PtyWsControl, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, TabDto,
+};
+use crate::protocol::OkResponse;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use bytes::Bytes;
+use hrn_edge_http::{SseParser, WsCodec, WsCodecReader, WsCodecWriter, WsEvent, ws_accept_key};
+use hrn_kernel::{HrnError, Result};
+use http::Method;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_WS_HEAD_BYTES: usize = 32 * 1024;
+
+/// Streaming SSE subscriber yielding [`MuxEventEnvelope`]s from `GET /v1/mux/events`.
+pub struct MuxEventStream {
+    body: Incoming,
+    parser: SseParser,
+    pending: VecDeque<MuxEventEnvelope>,
+    eof: bool,
+}
+
+impl MuxEventStream {
+    /// Receive the next [`MuxEventEnvelope`], or `Ok(None)` when the SSE stream closes cleanly.
+    pub async fn next_event(&mut self) -> Result<Option<MuxEventEnvelope>> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(Some(ev));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        for sse in self.parser.push(data) {
+                            if !sse.data.trim().is_empty()
+                                && let Ok(ev) = serde_json::from_str::<MuxEventEnvelope>(&sse.data)
+                            {
+                                self.pending.push_back(ev);
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(HrnError::Io(format!("mux SSE stream error: {err}")));
+                }
+                None => {
+                    self.eof = true;
+                    for sse in self.parser.finish() {
+                        if !sse.data.trim().is_empty()
+                            && let Ok(ev) = serde_json::from_str::<MuxEventEnvelope>(&sse.data)
+                        {
+                            self.pending.push_back(ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Authenticated loopback RFC 6455 WebSocket stream attached to a live `hrn-mux` PTY pane.
+pub struct MuxPtyWsStream {
+    codec: WsCodec<TcpStream>,
+}
+
+/// Read half of a split [`MuxPtyWsStream`].
+pub type MuxPtyWsReader = WsCodecReader<ReadHalf<TcpStream>>;
+/// Write half of a split [`MuxPtyWsStream`].
+pub type MuxPtyWsWriter = WsCodecWriter<WriteHalf<TcpStream>>;
+
+impl MuxPtyWsStream {
+    /// Split into independent concurrent read and write halves.
+    #[must_use]
+    pub fn into_split(self) -> (MuxPtyWsReader, MuxPtyWsWriter) {
+        self.codec.into_split()
+    }
+
+    /// Send raw terminal input bytes to the attached PTY pane.
+    pub async fn send_input(&mut self, data: &[u8]) -> Result<()> {
+        self.codec.send_binary(data).await
+    }
+
+    /// Send a JSON resize control frame to the attached PTY pane.
+    pub async fn send_resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let json = serde_json::to_string(&PtyWsControl::Resize { cols, rows })?;
+        self.codec.send_text(&json).await
+    }
+
+    /// Read the next WebSocket event (`Binary` PTY output, `Ping`, or `Closed`).
+    pub async fn next_event(&mut self) -> Result<WsEvent> {
+        self.codec.next_event().await
+    }
+
+    /// Send a clean Close frame.
+    pub async fn send_close(&mut self) -> Result<()> {
+        self.codec.send_close().await
+    }
+}
+
+impl IpcClient {
+    /// Request graceful shutdown of the local daemon (`POST /v1/shutdown`).
+    pub async fn shutdown(&self) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(Method::POST, "/v1/shutdown", Option::<&()>::None)
+            .await?;
+        Ok(())
+    }
+
+    /// List all active `hrn-mux` tabs (`GET /v1/mux/tabs`).
+    pub async fn list_tabs(&self) -> Result<Vec<TabDto>> {
+        self.request_json(Method::GET, "/v1/mux/tabs", Option::<&()>::None)
+            .await
+    }
+
+    /// Fetch one `hrn-mux` tab snapshot (`GET /v1/mux/tabs/{id}`).
+    pub async fn get_tab(&self, tab_id: &str) -> Result<TabDto> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/mux/tabs/{tab_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Create and spawn a new `hrn-mux` tab (`POST /v1/mux/tabs`).
+    pub async fn create_tab(&self, req: &CreateTabRequest) -> Result<TabDto> {
+        self.request_json(Method::POST, "/v1/mux/tabs", Some(req))
+            .await
+    }
+
+    /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
+    pub async fn send_tab_prompt(&self, tab_id: &str, prompt: String) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/tabs/{tab_id}/prompt"),
+                Some(&SendPromptRequest { prompt }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Close `tab_id` and terminate its `ProcessJob` (`POST /v1/mux/tabs/{id}/close`).
+    pub async fn close_tab(&self, tab_id: &str) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/tabs/{tab_id}/close"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Capture a text + formatted ANSI snapshot of `pane_id`.
+    pub async fn pane_snapshot(&self, pane_id: &str) -> Result<PaneSnapshotDto> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/mux/panes/{pane_id}/snapshot"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Send input bytes or bracketed-paste text to `pane_id`.
+    pub async fn pane_input(&self, pane_id: &str, req: &PtyInputRequest) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/panes/{pane_id}/input"),
+                Some(req),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resize `pane_id` to `(cols, rows)`.
+    pub async fn pane_resize(&self, pane_id: &str, cols: u16, rows: u16) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/panes/{pane_id}/resize"),
+                Some(&PtyResizeRequest { cols, rows }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Subscribe to live multiplexer SSE events (`GET /v1/mux/events`).
+    pub async fn subscribe_mux_events(&self) -> Result<MuxEventStream> {
+        let resp = self
+            .send_raw(Method::GET, "/v1/mux/events", Bytes::new())
+            .await?;
+        if !resp.status().is_success() {
+            return Err(parse_error_response(resp).await);
+        }
+        Ok(MuxEventStream {
+            body: resp.into_body(),
+            parser: SseParser::default(),
+            pending: VecDeque::new(),
+            eof: false,
+        })
+    }
+
+    /// Open an authenticated loopback RFC 6455 binary PTY WebSocket to `pane_id`.
+    pub async fn connect_pane_ws(&self, pane_id: &str) -> Result<MuxPtyWsStream> {
+        let addr = self.addr();
+        let mut stream = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| HrnError::Io(format!("PTY WS connect timed out for `{addr}`")))?
+            .map_err(|e| HrnError::Io(format!("PTY WS connect failed for `{addr}`: {e}")))?;
+
+        let mut key_bytes = [0u8; 16];
+        getrandom::getrandom(&mut key_bytes)
+            .map_err(|e| HrnError::Internal(format!("ws key rng failed: {e}")))?;
+        let key = B64.encode(key_bytes);
+
+        let path = format!("/v1/mux/panes/{pane_id}/ws");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Authorization: Bearer {}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            self.token_str()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| HrnError::Io(format!("PTY WS handshake write failed: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| HrnError::Io(format!("PTY WS handshake flush failed: {e}")))?;
+
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 1024];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > MAX_WS_HEAD_BYTES {
+                return Err(HrnError::Io("PTY WS response headers too large".to_owned()));
+            }
+            let n = tokio::time::timeout(WS_CONNECT_TIMEOUT, stream.read(&mut chunk))
+                .await
+                .map_err(|_| HrnError::Io("PTY WS handshake timed out".to_owned()))?
+                .map_err(|e| HrnError::Io(format!("PTY WS handshake read failed: {e}")))?;
+            if n == 0 {
+                return Err(HrnError::Io(
+                    "daemon closed connection before PTY WS upgrade".to_owned(),
+                ));
+            }
+            if let Some(slice) = chunk.get(..n) {
+                buf.extend_from_slice(slice);
+            }
+        };
+
+        let head = String::from_utf8_lossy(buf.get(..head_end).unwrap_or_default());
+        let status_line = head.lines().next().unwrap_or_default();
+        if !status_line.contains(" 101 ") {
+            return Err(HrnError::Auth(format!(
+                "PTY WS upgrade rejected for `{pane_id}`: `{status_line}`"
+            )));
+        }
+        let expected_accept = ws_accept_key(&key);
+        let got_accept = head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("sec-websocket-accept")
+                .then(|| v.trim())
+        });
+        if !got_accept.is_some_and(|val| ct_eq(val.as_bytes(), expected_accept.as_bytes())) {
+            return Err(HrnError::Auth(
+                "PTY WS server returned invalid Sec-WebSocket-Accept".to_owned(),
+            ));
+        }
+
+        let leftover = buf.get(head_end + 4..).unwrap_or_default().to_vec();
+        Ok(MuxPtyWsStream {
+            codec: WsCodec::client(stream, leftover),
+        })
+    }
+
+    /// List leaf subagents inside `tab_id` (`GET /v1/tabs/{tab_id}/sub`).
+    pub async fn sub_list(&self, tab_id: &str) -> Result<Vec<SubagentPaneDto>> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/tabs/{tab_id}/sub"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Spawn a single leaf subagent inside `tab_id` (`POST /v1/tabs/{tab_id}/sub/spawn`).
+    pub async fn sub_spawn(&self, tab_id: &str, req: &SubSpawnRequest) -> Result<SubagentPaneDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/tabs/{tab_id}/sub/spawn"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Spawn a batch of leaf subagents inside `tab_id` (`POST /v1/tabs/{tab_id}/sub/batch`).
+    pub async fn sub_batch(
+        &self,
+        tab_id: &str,
+        req: &SubBatchRequest,
+    ) -> Result<Vec<SubagentPaneDto>> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/tabs/{tab_id}/sub/batch"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Wait for leaf subagents inside `tab_id` (`POST /v1/tabs/{tab_id}/sub/wait`).
+    pub async fn sub_wait(
+        &self,
+        tab_id: &str,
+        req: &SubWaitRequest,
+    ) -> Result<Vec<SubagentPaneDto>> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/tabs/{tab_id}/sub/wait"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Fetch the full result & artifact of `sub_id` inside `tab_id`.
+    pub async fn sub_result(&self, tab_id: &str, sub_id: &str) -> Result<SubResultDto> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/tabs/{tab_id}/sub/{sub_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+}

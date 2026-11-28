@@ -7,9 +7,11 @@
 
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,
-    read_json, sse_response,
+    read_json, sse_response, sse_stream_response,
 };
 use crate::mobile_web_auth::{MobileRole, PairingStore};
+use crate::mux_protocol::{CreateTabRequest, MuxBackend, SendPromptRequest};
+use crate::mux_server::{extract_bearer_or_query, upgrade_and_bridge_pty_ws};
 use crate::protocol::{
     CreateSessionRequest, DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest,
     SteerRequest,
@@ -157,6 +159,10 @@ pub trait MobileWebBackend: Send + Sync + 'static {
     fn answer_ask(&self, session_id: String, req: MobileAskAnswerRequest) -> BoxFuture<Result<()>>;
     /// Subscribe to live [`DaemonEvent`] updates for `session_id`.
     fn subscribe(&self, session_id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>>;
+    /// Optional local `hrn-mux` multiplexer backend for multi-agent tabs and binary PTY `WebSockets`.
+    fn mux_backend(&self) -> Option<Arc<dyn MuxBackend>> {
+        None
+    }
 }
 
 struct ServerState {
@@ -347,7 +353,14 @@ async fn route_authenticated(
     segs: &[&str],
     req: Request<Incoming>,
 ) -> Response<RespBody> {
-    let Some(role) = extract_bearer(req.headers().get(header::AUTHORIZATION))
+    let is_pty_ws = *method == Method::GET && matches!(segs, ["ws", "pty", _]);
+    let token = if is_pty_ws {
+        extract_bearer_or_query(&req)
+    } else {
+        extract_bearer(req.headers().get(header::AUTHORIZATION)).map(str::to_owned)
+    };
+    let Some(role) = token
+        .as_deref()
         .and_then(|tok| state.store.verify_session(tok))
     else {
         return json_error(
@@ -358,6 +371,23 @@ async fn route_authenticated(
     };
 
     match (method, segs) {
+        (&Method::GET, ["ws", "pty", pane_id]) => {
+            let Some(mux) = state.backend.mux_backend() else {
+                return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
+            };
+            upgrade_and_bridge_pty_ws(
+                mux,
+                (*pane_id).to_owned(),
+                req,
+                PROFILE,
+                role.can_control(),
+                state.shutdown_rx.clone(),
+            )
+            .await
+        }
+        (&Method::GET | &Method::POST, ["api", "mux", ..]) => {
+            route_mux_mobile(state, role, method, segs, req).await
+        }
         (&Method::GET, ["api", "info"]) => json_ok(
             PROFILE,
             StatusCode::OK,
@@ -401,6 +431,84 @@ async fn route_authenticated(
             route_control_post(state, segs, req).await
         }
         _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile API route"),
+    }
+}
+
+async fn route_mux_mobile(
+    state: &ServerState,
+    role: MobileRole,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let Some(mux) = state.backend.mux_backend() else {
+        return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
+    };
+    match (method, segs) {
+        (&Method::GET, ["api", "mux", "tabs"]) => match mux.list_tabs().await {
+            Ok(tabs) => json_ok(PROFILE, StatusCode::OK, &tabs),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
+        (&Method::GET, ["api", "mux", "tabs", id]) => match mux.get_tab((*id).to_owned()).await {
+            Ok(tab) => json_ok(PROFILE, StatusCode::OK, &tab),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
+        (&Method::GET, ["api", "mux", "panes", pane_id, "snapshot"]) => {
+            match mux.pane_snapshot((*pane_id).to_owned()).await {
+                Ok(snap) => json_ok(PROFILE, StatusCode::OK, &snap),
+                Err(err) => err_to_response(PROFILE, &err),
+            }
+        }
+        (&Method::GET, ["api", "mux", "events"]) => match mux.subscribe_mux_events().await {
+            Ok(rx) => sse_stream_response(
+                rx,
+                SseOptions {
+                    event_name: "mux",
+                    keepalive: Some(SSE_KEEPALIVE_INTERVAL),
+                    shutdown_rx: Some(state.shutdown_rx.clone()),
+                    profile: PROFILE,
+                },
+                |env| env.seq,
+            ),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
+        (&Method::POST, ["api", "mux", ..]) => {
+            if !role.can_control() {
+                return json_error(
+                    PROFILE,
+                    StatusCode::FORBIDDEN,
+                    "view-only session cannot mutate",
+                );
+            }
+            match segs {
+                ["api", "mux", "tabs"] => match read_json::<CreateTabRequest>(req, PROFILE).await {
+                    Ok(body) => match mux.create_tab(body).await {
+                        Ok(tab) => json_ok(PROFILE, StatusCode::CREATED, &tab),
+                        Err(err) => err_to_response(PROFILE, &err),
+                    },
+                    Err(resp) => *resp,
+                },
+                ["api", "mux", "tabs", id, "prompt"] => {
+                    match read_json::<SendPromptRequest>(req, PROFILE).await {
+                        Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
+                            Ok(()) => {
+                                json_ok(PROFILE, StatusCode::ACCEPTED, &OkResponse { ok: true })
+                            }
+                            Err(err) => err_to_response(PROFILE, &err),
+                        },
+                        Err(resp) => *resp,
+                    }
+                }
+                ["api", "mux", "tabs", id, "close"] => {
+                    match mux.close_tab((*id).to_owned()).await {
+                        Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                        Err(err) => err_to_response(PROFILE, &err),
+                    }
+                }
+                _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
+            }
+        }
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
     }
 }
 

@@ -1,5 +1,11 @@
 use super::*;
 use crate::http_util::upgrade_websocket;
+use crate::mux_protocol::{
+    AgentDriverKind, ChatTurnEntry, HookIngestBody, MuxEvent, MuxEventEnvelope, MuxPtyAttachment,
+    PaneSnapshotDto, PtyInputRequest, PtyWsControl, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, TabDto, TabStatus,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_http::{SseParser, WsEvent, connect_ws, split_upgraded_ws};
 use hrn_kernel::{
     AgentEvent, AgentStatus, Choice, DagPayload, Field, Form, HrnError, Item, Kind, Msg,
@@ -23,10 +29,15 @@ struct MockState {
 
 struct MockMobileBackend {
     state: Mutex<MockState>,
+    mux: Option<Arc<dyn MuxBackend>>,
 }
 
 impl MockMobileBackend {
     fn new() -> Self {
+        Self::with_mux(None)
+    }
+
+    fn with_mux(mux: Option<Arc<dyn MuxBackend>>) -> Self {
         let mut s = MockState::default();
         let (tx, _) = broadcast::channel(32);
         s.channels.insert("s1".to_owned(), tx);
@@ -41,6 +52,7 @@ impl MockMobileBackend {
         });
         Self {
             state: Mutex::new(s),
+            mux,
         }
     }
 
@@ -196,6 +208,10 @@ impl MobileWebBackend for MockMobileBackend {
             .map(broadcast::Sender::subscribe)
             .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")));
         Box::pin(async move { rx })
+    }
+
+    fn mux_backend(&self) -> Option<Arc<dyn MuxBackend>> {
+        self.mux.clone()
     }
 }
 
@@ -606,4 +622,397 @@ async fn http1_server_supports_websocket_upgrades_with_text_and_binary() {
     assert_eq!(ws.next_event().await.expect("closed"), WsEvent::Closed);
 
     srv.await.expect("server task");
+}
+
+struct MockMuxState {
+    tabs: Vec<TabDto>,
+    prompts: Vec<(String, String)>,
+    closed: Vec<String>,
+    inputs: Vec<(String, Vec<u8>)>,
+    resizes: Vec<(String, u16, u16)>,
+    mux_tx: broadcast::Sender<MuxEventEnvelope>,
+    pty_tx: broadcast::Sender<Vec<u8>>,
+}
+
+struct MockMuxBackend {
+    state: Mutex<MockMuxState>,
+}
+
+impl MockMuxBackend {
+    fn new() -> Self {
+        let (mux_tx, _) = broadcast::channel(32);
+        let (pty_tx, _) = broadcast::channel(32);
+        let tab = TabDto {
+            id: "tab_1".to_owned(),
+            index: 1,
+            pane_id: "pane_1".to_owned(),
+            driver: AgentDriverKind::Claude,
+            title: "backend".to_owned(),
+            cwd: "/repo".to_owned(),
+            model: Some("sonnet".to_owned()),
+            status: TabStatus::Idle,
+            is_conductor: false,
+            cols: 120,
+            rows: 36,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            cli_session_id: None,
+            transcript_path: None,
+            last_message: Some("Ready".to_owned()),
+            exit_code: None,
+            chat_history: vec![ChatTurnEntry {
+                role: "assistant".to_owned(),
+                text: "Ready".to_owned(),
+                timestamp_ms: 1,
+            }],
+            subagents: Vec::new(),
+        };
+        Self {
+            state: Mutex::new(MockMuxState {
+                tabs: vec![tab],
+                prompts: Vec::new(),
+                closed: Vec::new(),
+                inputs: Vec::new(),
+                resizes: Vec::new(),
+                mux_tx,
+                pty_tx,
+            }),
+        }
+    }
+}
+
+impl MuxBackend for MockMuxBackend {
+    fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
+        let tabs = self.state.lock().expect("lock").tabs.clone();
+        Box::pin(async move { Ok(tabs) })
+    }
+
+    fn get_tab(&self, tab_id: String) -> BoxFuture<Result<TabDto>> {
+        let found = self
+            .state
+            .lock()
+            .expect("lock")
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .cloned()
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")));
+        Box::pin(async move { found })
+    }
+
+    fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>> {
+        let mut st = self.state.lock().expect("lock");
+        let idx = st.tabs.len() + 1;
+        let tab = TabDto {
+            id: format!("tab_{idx}"),
+            index: idx,
+            pane_id: format!("pane_{idx}"),
+            driver: req.driver,
+            title: req.title.unwrap_or_else(|| format!("tab-{idx}")),
+            cwd: req.cwd,
+            model: req.model,
+            status: TabStatus::Idle,
+            is_conductor: req.is_conductor,
+            cols: 120,
+            rows: 36,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+            cli_session_id: None,
+            transcript_path: None,
+            last_message: None,
+            exit_code: None,
+            chat_history: Vec::new(),
+            subagents: Vec::new(),
+        };
+        st.tabs.push(tab.clone());
+        Box::pin(async move { Ok(tab) })
+    }
+
+    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
+        self.state
+            .lock()
+            .expect("lock")
+            .prompts
+            .push((tab_id, req.prompt));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
+        self.state.lock().expect("lock").closed.push(tab_id);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>> {
+        Box::pin(async move {
+            Ok(PaneSnapshotDto {
+                pane_id,
+                cols: 120,
+                rows: 36,
+                cursor_row: 0,
+                cursor_col: 8,
+                screen_text: "$ ready\n".to_owned(),
+                state_ansi_base64: B64.encode(b"\x1b[32m$ ready\x1b[0m"),
+                alive: true,
+            })
+        })
+    }
+
+    fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>> {
+        let bytes = req
+            .data_base64
+            .as_deref()
+            .and_then(|b| B64.decode(b).ok())
+            .or_else(|| req.text.map(String::into_bytes))
+            .unwrap_or_default();
+        self.state
+            .lock()
+            .expect("lock")
+            .inputs
+            .push((pane_id, bytes));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>> {
+        self.state
+            .lock()
+            .expect("lock")
+            .resizes
+            .push((pane_id, cols, rows));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn attach_pane_pty(&self, _pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>> {
+        let rx = self.state.lock().expect("lock").pty_tx.subscribe();
+        Box::pin(async move {
+            Ok(MuxPtyAttachment {
+                cols: 120,
+                rows: 36,
+                initial_state: b"\x1b[32minit\x1b[0m".to_vec(),
+                output_rx: rx,
+            })
+        })
+    }
+
+    fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>> {
+        let rx = self.state.lock().expect("lock").mux_tx.subscribe();
+        Box::pin(async move { Ok(rx) })
+    }
+
+    fn verify_hook_token(&self, _tab_id: &str, _token: &str) -> bool {
+        false
+    }
+
+    fn verify_tab_token(&self, _tab_id: &str, _token: &str) -> bool {
+        false
+    }
+
+    fn ingest_hook(
+        &self,
+        _tab_id: String,
+        _sub_id: Option<String>,
+        _body: HookIngestBody,
+    ) -> BoxFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn sub_list(&self, _tab_id: String) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn sub_spawn(
+        &self,
+        _tab_id: String,
+        _req: SubSpawnRequest,
+    ) -> BoxFuture<Result<SubagentPaneDto>> {
+        Box::pin(async { Err(HrnError::Auth("unsupported".to_owned())) })
+    }
+
+    fn sub_batch(
+        &self,
+        _tab_id: String,
+        _req: SubBatchRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        Box::pin(async { Err(HrnError::Auth("unsupported".to_owned())) })
+    }
+
+    fn sub_wait(
+        &self,
+        _tab_id: String,
+        _req: SubWaitRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        Box::pin(async { Err(HrnError::Auth("unsupported".to_owned())) })
+    }
+
+    fn sub_result(&self, _tab_id: String, _sub_id: String) -> BoxFuture<Result<SubResultDto>> {
+        Box::pin(async { Err(HrnError::Auth("unsupported".to_owned())) })
+    }
+}
+
+#[tokio::test]
+async fn mux_http_and_sse_routes_enforce_rbac_and_reject_query_token() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let backend = Arc::new(MockMobileBackend::with_mux(Some(
+        Arc::clone(&mux) as Arc<dyn MuxBackend>
+    )));
+    let handle =
+        MobileWebServer::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), backend)
+            .await
+            .expect("bind");
+    let addr = handle.addr();
+
+    let view = pair_as(&handle, MobileRole::View).await;
+    let ctrl = pair_as(&handle, MobileRole::Control).await;
+
+    // Query `?token=` MUST be rejected on HTTP API routes (only permitted for `/ws/pty/*`).
+    let q_denied = send_http(
+        addr,
+        Method::GET,
+        &format!("/api/mux/tabs?token={}", ctrl.token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(q_denied.status(), StatusCode::UNAUTHORIZED);
+
+    // View token can read tabs, snapshots, and SSE events, but cannot mutate.
+    let list_resp = send_http(addr, Method::GET, "/api/mux/tabs", Some(&view.token), None).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let tabs: Vec<TabDto> = serde_json::from_str(&body_text(list_resp).await).expect("tabs");
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].id, "tab_1");
+
+    let snap_resp = send_http(
+        addr,
+        Method::GET,
+        "/api/mux/panes/pane_1/snapshot",
+        Some(&view.token),
+        None,
+    )
+    .await;
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+
+    for (path, body, ok_status) in [
+        (
+            "/api/mux/tabs",
+            Some(r#"{"driver":"hrn","cwd":".","title":"mobile"}"#),
+            StatusCode::CREATED,
+        ),
+        (
+            "/api/mux/tabs/tab_1/prompt",
+            Some(r#"{"prompt":"check build"}"#),
+            StatusCode::ACCEPTED,
+        ),
+        ("/api/mux/tabs/tab_1/close", None, StatusCode::OK),
+    ] {
+        let denied = send_http(addr, Method::POST, path, Some(&view.token), body).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "view on {path}");
+        let ok = send_http(addr, Method::POST, path, Some(&ctrl.token), body).await;
+        assert_eq!(ok.status(), ok_status, "ctrl on {path}");
+    }
+
+    // SSE mux events stream works with view token.
+    let sse_resp = send_http(
+        addr,
+        Method::GET,
+        "/api/mux/events",
+        Some(&view.token),
+        None,
+    )
+    .await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())
+        .await
+        .expect("connected");
+    let _ = mux
+        .state
+        .lock()
+        .expect("lock")
+        .mux_tx
+        .send(MuxEventEnvelope {
+            seq: 7,
+            timestamp_ms: 1_700_000_000_000,
+            event: MuxEvent::TabClosed {
+                tab_id: "tab_9".to_owned(),
+            },
+        });
+    let ev_frame = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())
+        .await
+        .expect("mux sse timeout")
+        .expect("mux sse frame")
+        .expect("ok");
+    let ev_text = std::str::from_utf8(ev_frame.data_ref().expect("bytes")).expect("utf8");
+    assert!(ev_text.contains("event: mux"), "{ev_text}");
+    assert!(ev_text.contains("tab_9"), "{ev_text}");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mux_pty_websocket_enforces_view_readonly_and_control_rw() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let backend = Arc::new(MockMobileBackend::with_mux(Some(
+        Arc::clone(&mux) as Arc<dyn MuxBackend>
+    )));
+    let handle =
+        MobileWebServer::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), backend)
+            .await
+            .expect("bind");
+    let addr = handle.addr();
+
+    let view = pair_as(&handle, MobileRole::View).await;
+    let ctrl = pair_as(&handle, MobileRole::Control).await;
+
+    // View PTY WebSocket receives initial state + live output, but input/resize are ignored.
+    let mut view_ws = connect_ws(&format!("ws://{addr}/ws/pty/pane_1?token={}", view.token))
+        .await
+        .expect("view ws");
+    let init = view_ws.recv_binary().await.expect("init").expect("bytes");
+    assert_eq!(init, b"\x1b[32minit\x1b[0m");
+    let _ = mux
+        .state
+        .lock()
+        .expect("lock")
+        .pty_tx
+        .send(b"live-chunk".to_vec());
+    let chunk = view_ws.recv_binary().await.expect("live").expect("bytes");
+    assert_eq!(chunk, b"live-chunk");
+    view_ws.send_binary(b"blocked").await.expect("send");
+    view_ws
+        .send_text(&serde_json::to_string(&PtyWsControl::Resize { cols: 80, rows: 24 }).expect("j"))
+        .await
+        .expect("resize");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let st = mux.state.lock().expect("lock");
+        assert!(st.inputs.is_empty(), "view WS must stay read-only");
+        assert!(st.resizes.is_empty(), "view WS must not resize");
+    }
+    let _ = view_ws.send_close().await;
+
+    // Control PTY WebSocket receives initial state and forwards binary input + JSON resize.
+    let mut ctrl_ws = connect_ws(&format!("ws://{addr}/ws/pty/pane_1?token={}", ctrl.token))
+        .await
+        .expect("ctrl ws");
+    let _ = ctrl_ws.recv_binary().await.expect("init");
+    ctrl_ws.send_binary(b"ls\r").await.expect("send bin");
+    ctrl_ws
+        .send_text(
+            &serde_json::to_string(&PtyWsControl::Resize {
+                cols: 100,
+                rows: 30,
+            })
+            .expect("json"),
+        )
+        .await
+        .expect("send resize");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let st = mux.state.lock().expect("lock");
+        assert_eq!(st.inputs, vec![("pane_1".to_owned(), b"ls\r".to_vec())]);
+        assert_eq!(st.resizes, vec![("pane_1".to_owned(), 100, 30)]);
+    }
+    let _ = ctrl_ws.send_close().await;
+
+    handle.shutdown().await;
 }

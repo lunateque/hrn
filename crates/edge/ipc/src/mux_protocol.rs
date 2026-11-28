@@ -1,0 +1,546 @@
+//! Wire DTOs, events, and backend trait for `hrn-mux` dual-channel `ConPTY` tabs and scoped
+//! flat (`depth = 1`) leaf subagents.
+
+use hrn_kernel::{BoxFuture, Result};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use tokio::sync::broadcast;
+
+/// Supported native agent CLI drivers managed by `hrn-mux`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentDriverKind {
+    /// Anthropic Claude Code interactive CLI (`claude.exe`).
+    Claude,
+    /// OpenAI Codex native interactive CLI (`codex.exe`).
+    Codex,
+    /// Antigravity CLI (`agy.exe`).
+    Agy,
+    /// `hrn` interactive TUI (`hrn chat`) or in-process `NativeLoop`.
+    Hrn,
+}
+
+impl AgentDriverKind {
+    /// Lowercase canonical identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Hrn => "hrn",
+        }
+    }
+
+    /// Short display badge for TUI/Web sidebars.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE",
+            Self::Codex => "CODEX",
+            Self::Agy => "AGY",
+            Self::Hrn => "HRN",
+        }
+    }
+
+    /// All supported drivers in standard picker order.
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::Claude, Self::Codex, Self::Agy, Self::Hrn]
+    }
+}
+
+impl fmt::Display for AgentDriverKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentDriverKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" | "antigravity" => Ok(Self::Agy),
+            "hrn" | "harness" | "local" | "native" => Ok(Self::Hrn),
+            other => Err(format!(
+                "unknown driver `{other}` (expected one of: claude, codex, agy, hrn)"
+            )),
+        }
+    }
+}
+
+/// Lifecycle state of a top-level `hrn-mux` tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabStatus {
+    /// Process just spawned; awaiting `SessionStart` or initial ready state.
+    Starting,
+    /// Agent is idle and ready for the next user prompt.
+    Idle,
+    /// Agent is actively executing a turn.
+    Working,
+    /// Agent emitted a notification or permission/input prompt.
+    WaitingInput,
+    /// Child process exited cleanly.
+    Exited,
+    /// Child process exited with an error or failed to initialize.
+    Error,
+}
+
+/// Execution tier of a flat (`depth = 1`) leaf subagent inside a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTier {
+    /// In-daemon `hrn NativeLoop` (`local-aigw` / API, 0 PTY).
+    TierA,
+    /// Passively observed native same-family subagent (e.g. Claude `Task`).
+    TierB,
+    /// Cross-family child `ConPTY` pane nested inside the parent tab's `ProcessJob`.
+    TierC,
+}
+
+/// Lifecycle state of a leaf subagent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    /// Accepted and queued to start.
+    Queued,
+    /// Actively executing.
+    Running,
+    /// Finished successfully; summary and artifact are available.
+    Completed,
+    /// Failed with an error.
+    Failed,
+    /// Cancelled / terminated before completion.
+    Cancelled,
+}
+
+impl SubagentStatus {
+    /// Whether this subagent has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Structured chat turn entry surfaced in the Mobile PWA `Chat` view and tab summaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnEntry {
+    /// Speaker role (`"user"`, `"assistant"`, or `"system"`).
+    pub role: String,
+    /// Message text captured from prompts, hooks, or transcript tailing.
+    pub text: String,
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+}
+
+/// Snapshot of a single leaf subagent belonging to a parent tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentPaneDto {
+    /// Unique subagent identifier within its parent tab (e.g. `sub_01`).
+    pub id: String,
+    /// Owning top-level tab identifier.
+    pub tab_id: String,
+    /// Live PTY pane identifier if this is a Tier C inspectable child `ConPTY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    /// Role profile name (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+    pub role: String,
+    /// Resolved runtime label (`hrn`, `claude`, `codex`, `agy`, `native`).
+    pub runtime: String,
+    /// Optional model alias or override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Execution tier (Tier A in-process, Tier B native passive, Tier C child `ConPTY`).
+    pub tier: SubagentTier,
+    /// Current execution state.
+    pub status: SubagentStatus,
+    /// Concise preview of the delegated task prompt.
+    pub prompt_preview: String,
+    /// Concise final summary once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Path to the full markdown artifact inside the tab's private artifacts directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    /// Isolated git worktree directory if spawned with `worktree = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Start timestamp in Unix milliseconds.
+    pub started_at_ms: u64,
+    /// Completion timestamp in Unix milliseconds, if finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// Error message when `status == SubagentStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Wire snapshot of a top-level `hrn-mux` tab and its flat leaf subagents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDto {
+    /// Stable tab identifier (`tab_0` for Conductor, `tab_1`, `tab_2`, ...).
+    pub id: String,
+    /// Numeric display slot (`0` for Conductor, `1..` for isolated project tabs).
+    pub index: usize,
+    /// Human-readable tab title.
+    pub title: String,
+    /// CLI driver backing this tab's main `ConPTY`.
+    pub driver: AgentDriverKind,
+    /// Working directory of the tab.
+    pub cwd: String,
+    /// Main PTY pane identifier (used with `/v1/mux/panes/{pane_id}/ws`).
+    pub pane_id: String,
+    /// Whether this is the privileged Tab `#0` Control Room / Conductor (`HRN_HUB_ADMIN=1`).
+    #[serde(default)]
+    pub is_conductor: bool,
+    /// Current busy/idle lifecycle state.
+    pub status: TabStatus,
+    /// Optional model override passed to the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Vendor CLI session/thread UUID captured via `SessionStart` hook (e.g. for `codex queue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_id: Option<String>,
+    /// Path to the CLI's native JSONL transcript if reported by hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    /// Latest assistant message or status note extracted from hooks/transcripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// Structured chat history entries for Mobile PWA `Chat` view.
+    #[serde(default)]
+    pub chat_history: Vec<ChatTurnEntry>,
+    /// Current PTY column count.
+    pub cols: u16,
+    /// Current PTY row count.
+    pub rows: u16,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Last update timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+    /// OS process exit code if the main pane has exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Flat (`depth = 1`) leaf subagents belonging exclusively to this tab.
+    #[serde(default)]
+    pub subagents: Vec<SubagentPaneDto>,
+}
+
+/// Request body for `POST /v1/mux/tabs`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTabRequest {
+    /// Driver to launch inside the tab's `ConPTY`.
+    pub driver: AgentDriverKind,
+    /// Working directory path.
+    pub cwd: String,
+    /// Optional explicit tab title (defaults to directory basename or `"Conductor"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Spawn as the opt-in Tab `#0` Conductor granted `HRN_HUB_ADMIN=1`.
+    #[serde(default)]
+    pub is_conductor: bool,
+    /// Initial terminal width in columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Initial terminal height in rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Optional initial prompt submitted once the driver is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/prompt`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    /// Prompt text to inject using the driver's verified submit protocol.
+    pub prompt: String,
+}
+
+/// Request body for `POST /v1/mux/panes/{pane_id}/input`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PtyInputRequest {
+    /// Optional base64-encoded raw bytes to write directly to the PTY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Optional UTF-8 text payload to write (wrapped in bracketed paste when requested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Wrap `text` in `\x1b[200~` ... `\x1b[201~`.
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    /// Send a trailing `\r` after a short paste-commit delay.
+    #[serde(default)]
+    pub submit_enter: bool,
+}
+
+/// Request body for `POST /v1/mux/panes/{pane_id}/resize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyResizeRequest {
+    /// New width in columns.
+    pub cols: u16,
+    /// New height in rows.
+    pub rows: u16,
+}
+
+/// Text + ANSI state snapshot returned by `GET /v1/mux/panes/{pane_id}/snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSnapshotDto {
+    /// Pane identifier.
+    pub pane_id: String,
+    /// Width in columns.
+    pub cols: u16,
+    /// Height in rows.
+    pub rows: u16,
+    /// 0-based cursor row.
+    pub cursor_row: u16,
+    /// 0-based cursor column.
+    pub cursor_col: u16,
+    /// Whether the backing PTY child process is still running.
+    pub alive: bool,
+    /// Plain text contents of the current visible `vt100` screen.
+    pub screen_text: String,
+    /// Base64-encoded `vt100::Screen::state_formatted()` ANSI snapshot.
+    pub state_ansi_base64: String,
+}
+
+/// Normalized hook envelope posted by `hrn hook-sink` to `/api/hooks/{tab_id}[/{sub_id}]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookIngestBody {
+    /// Reporting driver (`claude`, `codex`, `agy`, `hrn`).
+    pub driver: String,
+    /// Hook event name (`SessionStart`, `UserPromptSubmit`, `Stop`, `turn_end`, ...).
+    pub event: String,
+    /// Original JSON payload read from the hook's stdin.
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/spawn`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubSpawnRequest {
+    /// Subagent role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+    pub role: String,
+    /// Task instructions for the leaf subagent.
+    pub prompt: String,
+    /// Optional explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Optional explicit model alias override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional explicit read-only override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Single entry inside a [`SubBatchRequest`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubBatchItem {
+    /// Subagent role profile.
+    pub role: String,
+    /// Task instructions for the leaf subagent.
+    pub prompt: String,
+    /// Optional explicit runtime override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Optional explicit model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Spawn inside an isolated git worktree.
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional explicit read-only override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/batch`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubBatchRequest {
+    /// Parallel leaf subagent definitions to fan out inside this tab.
+    pub items: Vec<SubBatchItem>,
+    /// Block until all spawned subagents finish (or `timeout_secs` elapses).
+    #[serde(default)]
+    pub wait: bool,
+    /// Optional wait timeout in seconds (defaults to 600s when `wait = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/wait`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubWaitRequest {
+    /// Subagent IDs belonging to this tab to wait for (empty = all running subagents in tab).
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Optional wait timeout in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Full result returned by `GET /v1/tabs/{tab_id}/sub/{sub_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubResultDto {
+    /// Subagent metadata and concise summary.
+    pub subagent: SubagentPaneDto,
+    /// Full markdown artifact contents if available on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_content: Option<String>,
+}
+
+/// JSON control message accepted on text frames of `/v1/mux/panes/{pane_id}/ws` and
+/// `/ws/pty/{pane_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PtyWsControl {
+    /// Resize the target PTY pane.
+    Resize {
+        /// New width in columns.
+        cols: u16,
+        /// New height in rows.
+        rows: u16,
+    },
+    /// Send UTF-8 text input to the target PTY pane (alternative to binary frames).
+    Input {
+        /// UTF-8 input string to write verbatim.
+        data: String,
+    },
+}
+
+/// Live multiplexer state-change event streamed over `GET /v1/mux/events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MuxEvent {
+    /// A new top-level tab was created.
+    TabCreated {
+        /// Full snapshot of the created tab.
+        tab: TabDto,
+    },
+    /// An existing tab changed state, title, metadata, or chat history.
+    TabUpdated {
+        /// Updated tab snapshot.
+        tab: TabDto,
+    },
+    /// A tab was closed and its `ProcessJob` terminated.
+    TabClosed {
+        /// Identifier of the closed tab.
+        tab_id: String,
+    },
+    /// A leaf subagent was created or changed state.
+    SubagentUpdated {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Updated subagent snapshot.
+        subagent: SubagentPaneDto,
+    },
+    /// A structured chat turn was recorded for a tab.
+    ChatMessage {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Recorded chat turn.
+        entry: ChatTurnEntry,
+    },
+    /// A native CLI hook arrived for a tab or child subagent.
+    HookReceived {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Child subagent identifier if sent by a Tier C leaf.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_id: Option<String>,
+        /// Driver name.
+        driver: String,
+        /// Hook event name.
+        event: String,
+    },
+}
+
+/// Monotonically sequenced SSE envelope emitted by `GET /v1/mux/events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MuxEventEnvelope {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Event payload.
+    pub event: MuxEvent,
+}
+
+/// Initial ANSI screen state + live raw output subscription returned when attaching a WebSocket
+/// client to a PTY pane.
+pub struct MuxPtyAttachment {
+    /// Current terminal width in columns.
+    pub cols: u16,
+    /// Current terminal height in rows.
+    pub rows: u16,
+    /// `vt100::Screen::state_formatted()` initial frame sent immediately on WebSocket connect.
+    pub initial_state: Vec<u8>,
+    /// Live raw PTY output byte stream.
+    pub output_rx: broadcast::Receiver<Vec<u8>>,
+}
+
+/// Backend port implemented by the `hrn` daemon's `MuxManager` to power `hrn-mux` HTTP, SSE,
+/// WebSocket PTY, hook ingestion, and horizontally-isolated subagent endpoints.
+pub trait MuxBackend: Send + Sync + 'static {
+    /// List all active tabs ordered by `index` (Conductor `#0` first, then `1..N`).
+    fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>>;
+    /// Fetch a single tab snapshot by `tab_id`.
+    fn get_tab(&self, tab_id: String) -> BoxFuture<Result<TabDto>>;
+    /// Spawn a new isolated top-level tab (or opt-in Conductor `#0`) with its own `ProcessJob`.
+    fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>>;
+    /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
+    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>>;
+    /// Gracefully close `tab_id`, terminate its `ProcessJob`, and clean up ephemeral resources.
+    fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>>;
+    /// Capture a text + formatted ANSI snapshot of any live PTY pane (`pane_id`).
+    fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>>;
+    /// Write raw input or bracketed-paste text into `pane_id`.
+    fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>>;
+    /// Resize `pane_id` to `(cols, rows)`.
+    fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>>;
+    /// Attach a bidirectional PTY WebSocket stream to `pane_id`.
+    fn attach_pane_pty(&self, pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>>;
+    /// Subscribe to live multiplexer SSE events across all tabs.
+    fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>>;
+    /// Verify a per-tab `hrn hook-sink` bearer token in constant time.
+    fn verify_hook_token(&self, tab_id: &str, token: &str) -> bool;
+    /// Process an authenticated native CLI hook event for `tab_id` (and optional child `sub_id`).
+    fn ingest_hook(
+        &self,
+        tab_id: String,
+        sub_id: Option<String>,
+        body: HookIngestBody,
+    ) -> BoxFuture<Result<()>>;
+    /// Verify a horizontally-isolated `HRN_TAB_TOKEN` scoped strictly to `tab_id`.
+    fn verify_tab_token(&self, tab_id: &str, token: &str) -> bool;
+    /// List all leaf subagents belonging to `tab_id`.
+    fn sub_list(&self, tab_id: String) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Spawn one flat (`depth = 1`) leaf subagent inside `tab_id`.
+    fn sub_spawn(&self, tab_id: String, req: SubSpawnRequest)
+    -> BoxFuture<Result<SubagentPaneDto>>;
+    /// Spawn a parallel batch of flat (`depth = 1`) leaf subagents inside `tab_id`.
+    fn sub_batch(
+        &self,
+        tab_id: String,
+        req: SubBatchRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Wait for one or more leaf subagents inside `tab_id` to reach terminal status.
+    fn sub_wait(
+        &self,
+        tab_id: String,
+        req: SubWaitRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Fetch full metadata and markdown artifact content for `sub_id` inside `tab_id`.
+    fn sub_result(&self, tab_id: String, sub_id: String) -> BoxFuture<Result<SubResultDto>>;
+}

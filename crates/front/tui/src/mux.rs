@@ -1,0 +1,183 @@
+//! Fullscreen interactive `hrn-mux` TUI entry point, backend port, and alternate-screen guard.
+
+use crate::mux_draw::draw;
+use crate::mux_state::{MuxAppState, MuxMode};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use crossterm::{cursor, execute};
+use hrn_edge_ipc::{CreateTabRequest, MuxEventEnvelope, SubResultDto, TabDto};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Exit reason returned by [`run_mux_tui`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuxExitAction {
+    /// User detached (`q` / `Ctrl+C`), leaving the background daemon and running tabs alive.
+    Detached,
+    /// User confirmed `Q` to stop the detached daemon and close all running tabs.
+    DaemonStopped,
+}
+
+/// Asynchronous updates pushed from the daemon SSE + active PTY WebSocket bridge into the UI.
+#[derive(Clone, Debug)]
+pub enum MuxUiUpdate {
+    /// Initial or refreshed full tab list.
+    TabsSnapshot(Vec<TabDto>),
+    /// Live multiplexer SSE event envelope.
+    MuxEvent(Box<MuxEventEnvelope>),
+    /// Initial formatted screen state received right after attaching to `pane_id`.
+    PtyReset {
+        /// Attached pane identifier.
+        pane_id: String,
+        /// Remote pane column count at attachment time.
+        cols: u16,
+        /// Remote pane row count at attachment time.
+        rows: u16,
+        /// Formatted VT100 state bytes (`vt100::Screen::state_formatted`).
+        initial_state: Vec<u8>,
+    },
+    /// Incremental raw PTY output bytes for `pane_id`.
+    PtyBytes {
+        /// Attached pane identifier.
+        pane_id: String,
+        /// Raw terminal output chunk.
+        bytes: Vec<u8>,
+    },
+    /// Active PTY WebSocket closed cleanly or dropped.
+    PtyClosed {
+        /// Pane identifier whose stream closed.
+        pane_id: String,
+    },
+    /// Non-fatal error banner displayed in the status footer.
+    Error(String),
+}
+
+/// Synchronous backend bridge invoked by the `hrn-mux` TUI loop to issue daemon API calls.
+pub trait MuxUiBackend: Send {
+    /// Fetch the current list of active multiplexer tabs.
+    fn list_tabs(&self) -> Result<Vec<TabDto>, String>;
+    /// Spawn a new agent tab (or Tab `#0` Conductor).
+    fn create_tab(&self, req: CreateTabRequest) -> Result<TabDto, String>;
+    /// Submit a prompt to `tab_id` via its driver's verified submit protocol.
+    fn send_prompt(&self, tab_id: &str, prompt: String) -> Result<(), String>;
+    /// Close `tab_id` and tear down its `ProcessJob`.
+    fn close_tab(&self, tab_id: &str) -> Result<(), String>;
+    /// Attach the live binary PTY WebSocket to `pane_id` and resize it to `(cols, rows)`.
+    fn attach_pane(&self, pane_id: &str, cols: u16, rows: u16) -> Result<(), String>;
+    /// Detach any currently active PTY WebSocket stream.
+    fn detach_pane(&self);
+    /// Write raw keyboard/paste bytes to the attached `pane_id`.
+    fn send_pty_bytes(&self, pane_id: &str, data: Vec<u8>) -> Result<(), String>;
+    /// Resize `pane_id` to `(cols, rows)`.
+    fn resize_pty(&self, pane_id: &str, cols: u16, rows: u16) -> Result<(), String>;
+    /// Load full result and markdown artifact for a Tier A/B leaf subagent.
+    fn sub_result(&self, tab_id: &str, sub_id: &str) -> Result<SubResultDto, String>;
+    /// Request graceful shutdown of the local detached `hrn daemon`.
+    fn shutdown_daemon(&self) -> Result<(), String>;
+}
+
+/// Launch options for [`run_mux_tui`].
+#[derive(Clone, Debug)]
+pub struct MuxTuiOptions {
+    /// Default working directory pre-filled in the New Tab modal and Conductor launch.
+    pub default_cwd: PathBuf,
+}
+
+struct AltScreenGuard;
+
+impl AltScreenGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut out = io::stdout();
+        if let Err(err) = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            cursor::Hide
+        ) {
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(
+            out,
+            DisableBracketedPaste,
+            cursor::Show,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Run the fullscreen `hrn-mux` TUI on the alternate screen until the user detaches (`q`) or stops
+/// the daemon (`Q`). Always restores the user's normal terminal screen on exit.
+///
+/// # Errors
+/// Returns an I/O error if raw mode, alternate screen, or terminal drawing fails.
+pub fn run_mux_tui(
+    backend: &dyn MuxUiBackend,
+    rx: &mpsc::Receiver<MuxUiUpdate>,
+    opts: MuxTuiOptions,
+) -> io::Result<MuxExitAction> {
+    let _guard = AltScreenGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+
+    let size = terminal.size()?;
+    let mut state = MuxAppState::new(opts.default_cwd, size.width, size.height);
+    match backend.list_tabs() {
+        Ok(tabs) => state.apply_update(MuxUiUpdate::TabsSnapshot(tabs), backend),
+        Err(err) => state.status_notice = Some(err),
+    }
+
+    let result = drive_loop(&mut terminal, &mut state, backend, rx);
+    backend.detach_pane();
+    result
+}
+
+fn drive_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut MuxAppState,
+    backend: &dyn MuxUiBackend,
+    rx: &mpsc::Receiver<MuxUiUpdate>,
+) -> io::Result<MuxExitAction> {
+    let mut dirty = true;
+    loop {
+        while let Ok(update) = rx.try_recv() {
+            state.apply_update(update, backend);
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|f| draw(f, state))?;
+            if state.mode == MuxMode::Attached && state.modal.is_none() {
+                let _ = terminal.show_cursor();
+            } else {
+                let _ = terminal.hide_cursor();
+            }
+            dirty = false;
+        }
+        if let Some(action) = state.exit_action {
+            return Ok(action);
+        }
+        if event::poll(POLL_INTERVAL)? {
+            let ev = event::read()?;
+            let size = terminal.size()?;
+            state.handle_terminal_event(ev, size.width, size.height, backend);
+            dirty = true;
+        }
+    }
+}

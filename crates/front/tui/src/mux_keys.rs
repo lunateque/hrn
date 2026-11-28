@@ -1,0 +1,230 @@
+//! Key-event to VT100/xterm byte-sequence encoder and mux shortcut classifier for `hrn-mux`.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// Special shortcut intercepted while attached directly to a live PTY pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachedShortcut {
+    /// `Ctrl+]` returns focus from live PTY input back to mux Navigation mode.
+    DetachToNav,
+    /// `Alt+0`..`Alt+9` switches directly to the corresponding tab index (or Conductor for `0`).
+    SwitchTabIndex(usize),
+}
+
+/// Check whether `key` is a reserved multiplexer shortcut in Attached PTY mode.
+pub(crate) fn classify_attached_shortcut(key: KeyEvent) -> Option<AttachedShortcut> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl && !alt && matches!(key.code, KeyCode::Char(']' | '\x1d')) {
+        return Some(AttachedShortcut::DetachToNav);
+    }
+    if !ctrl && !alt && matches!(key.code, KeyCode::Char('\x1d')) {
+        return Some(AttachedShortcut::DetachToNav);
+    }
+    if alt
+        && !ctrl
+        && let KeyCode::Char(ch @ '0'..='9') = key.code
+    {
+        let idx = usize::from(u8::try_from(ch as u32 - '0' as u32).unwrap_or(0));
+        return Some(AttachedShortcut::SwitchTabIndex(idx));
+    }
+    None
+}
+
+/// Encode a crossterm [`KeyEvent`] into raw VT100/xterm bytes suitable for writing to a PTY.
+pub(crate) fn encode_key_for_pty(key: KeyEvent) -> Vec<u8> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    let mut out = Vec::new();
+    match key.code {
+        KeyCode::Enter => {
+            if alt {
+                out.push(0x1b);
+            }
+            out.push(b'\r');
+        }
+        KeyCode::Tab => {
+            if shift {
+                out.extend_from_slice(b"\x1b[Z");
+            } else {
+                out.push(b'\t');
+            }
+        }
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace => {
+            if alt {
+                out.push(0x1b);
+            }
+            out.push(if ctrl { 0x08 } else { 0x7f });
+        }
+        KeyCode::Esc => out.push(0x1b),
+        KeyCode::Up => encode_csi_cursor(&mut out, b'A', shift, alt, ctrl),
+        KeyCode::Down => encode_csi_cursor(&mut out, b'B', shift, alt, ctrl),
+        KeyCode::Right => encode_csi_cursor(&mut out, b'C', shift, alt, ctrl),
+        KeyCode::Left => encode_csi_cursor(&mut out, b'D', shift, alt, ctrl),
+        KeyCode::Home => encode_csi_cursor(&mut out, b'H', shift, alt, ctrl),
+        KeyCode::End => encode_csi_cursor(&mut out, b'F', shift, alt, ctrl),
+        KeyCode::Insert => encode_csi_tilde(&mut out, 2, shift, alt, ctrl),
+        KeyCode::Delete => encode_csi_tilde(&mut out, 3, shift, alt, ctrl),
+        KeyCode::PageUp => encode_csi_tilde(&mut out, 5, shift, alt, ctrl),
+        KeyCode::PageDown => encode_csi_tilde(&mut out, 6, shift, alt, ctrl),
+        KeyCode::F(n) => encode_fn_key(&mut out, n, shift, alt, ctrl),
+        KeyCode::Char(c) => encode_char(&mut out, c, ctrl, alt),
+        _ => {}
+    }
+    out
+}
+
+/// Encode pasted text wrapped in ANSI bracketed-paste delimiters (`\x1b[200~`..`\x1b[201~`).
+pub(crate) fn encode_bracketed_paste(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+fn encode_char(out: &mut Vec<u8>, c: char, ctrl: bool, alt: bool) {
+    // Windows AltGr arrives as `CONTROL | ALT` — pass the produced Unicode character verbatim.
+    if ctrl && alt {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        return;
+    }
+    if alt {
+        out.push(0x1b);
+    }
+    if ctrl && let Some(byte) = ctrl_byte(c) {
+        out.push(byte);
+        return;
+    }
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+fn ctrl_byte(c: char) -> Option<u8> {
+    match c {
+        'a'..='z' => Some((c as u8) - b'a' + 1),
+        'A'..='Z' => Some((c as u8) - b'A' + 1),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' | '/' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
+    }
+}
+
+fn xterm_modifier(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2)
+}
+
+fn encode_csi_cursor(out: &mut Vec<u8>, suffix: u8, shift: bool, alt: bool, ctrl: bool) {
+    let m = xterm_modifier(shift, alt, ctrl);
+    if m == 1 {
+        out.extend_from_slice(&[0x1b, b'[', suffix]);
+    } else {
+        out.extend_from_slice(format!("\x1b[1;{m}{}", char::from(suffix)).as_bytes());
+    }
+}
+
+fn encode_csi_tilde(out: &mut Vec<u8>, code: u8, shift: bool, alt: bool, ctrl: bool) {
+    let m = xterm_modifier(shift, alt, ctrl);
+    if m == 1 {
+        out.extend_from_slice(format!("\x1b[{code}~").as_bytes());
+    } else {
+        out.extend_from_slice(format!("\x1b[{code};{m}~").as_bytes());
+    }
+}
+
+fn encode_fn_key(out: &mut Vec<u8>, n: u8, shift: bool, alt: bool, ctrl: bool) {
+    let m = xterm_modifier(shift, alt, ctrl);
+    match n {
+        1..=4 => {
+            let suffix = b'P' + (n - 1);
+            if m == 1 {
+                out.extend_from_slice(&[0x1b, b'O', suffix]);
+            } else {
+                out.extend_from_slice(format!("\x1b[1;{m}{}", char::from(suffix)).as_bytes());
+            }
+        }
+        5 => encode_csi_tilde(out, 15, shift, alt, ctrl),
+        6 => encode_csi_tilde(out, 17, shift, alt, ctrl),
+        7 => encode_csi_tilde(out, 18, shift, alt, ctrl),
+        8 => encode_csi_tilde(out, 19, shift, alt, ctrl),
+        9 => encode_csi_tilde(out, 20, shift, alt, ctrl),
+        10 => encode_csi_tilde(out, 21, shift, alt, ctrl),
+        11 => encode_csi_tilde(out, 23, shift, alt, ctrl),
+        12 => encode_csi_tilde(out, 24, shift, alt, ctrl),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn attached_shortcuts_detect_ctrl_bracket_and_alt_digits() {
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char(']'), KeyModifiers::CONTROL)),
+            Some(AttachedShortcut::DetachToNav)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('\x1d'), KeyModifiers::NONE)),
+            Some(AttachedShortcut::DetachToNav)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('0'), KeyModifiers::ALT)),
+            Some(AttachedShortcut::SwitchTabIndex(0))
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('3'), KeyModifiers::ALT)),
+            Some(AttachedShortcut::SwitchTabIndex(3))
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            None
+        );
+    }
+
+    #[test]
+    fn encodes_common_keys_ctrl_sequences_and_bracketed_paste() {
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Enter, KeyModifiers::NONE)),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Up, KeyModifiers::NONE)),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Right, KeyModifiers::CONTROL)),
+            b"\x1b[1;5C"
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            b"\x1b[Z"
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Char('ж'), KeyModifiers::NONE)),
+            "ж".as_bytes()
+        );
+        assert_eq!(
+            encode_bracketed_paste("hi\nthere"),
+            b"\x1b[200~hi\nthere\x1b[201~"
+        );
+    }
+}

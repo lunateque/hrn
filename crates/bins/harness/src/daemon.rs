@@ -1,9 +1,10 @@
 //! `hrn daemon` and `hrn attach`: multi-agent loopback HTTP+SSE daemon backed by `AgentRuntime`.
 
 use crate::config::Config;
+use crate::mcp;
 use crate::session_hub::{SessionHub, TurnIoOptions, session_summary_dto};
 use crate::term::{err_line, out};
-use crate::wiring::{Background, build_runtime_with_mcp, open_store};
+use crate::wiring::{Background, build_runtime_with_tools, open_store};
 use hrn_edge_ipc::auth::now_unix_ms;
 use hrn_edge_ipc::{
     ApproveRequest, CreateSessionRequest, DaemonBackend, DaemonEvent, DaemonServer, HostTrustStore,
@@ -11,6 +12,7 @@ use hrn_edge_ipc::{
     ensure_host_identity, generate_token, parse_remote_target, remove_run_file_if_owned,
     write_run_file,
 };
+use hrn_edge_mcp::{McpManager, McpToolSet};
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{
     AgentEvent, AgentStatus, BoxFuture, HrnError, PermissionMode, Result, SessionStore,
@@ -18,23 +20,30 @@ use hrn_kernel::{
 };
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 
 struct RuntimeDaemonBackend {
-    runtime: AgentRuntime,
+    runtime: Arc<RwLock<AgentRuntime>>,
     store: Arc<dyn SessionStore>,
     hub: SessionHub,
 }
 
 impl RuntimeDaemonBackend {
-    fn new(runtime: AgentRuntime, store: Arc<dyn SessionStore>) -> Self {
+    fn new(runtime: Arc<RwLock<AgentRuntime>>, store: Arc<dyn SessionStore>) -> Self {
         Self {
             runtime,
             store,
             hub: SessionHub::new(),
         }
+    }
+
+    fn current_runtime(&self) -> AgentRuntime {
+        self.runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -44,7 +53,7 @@ impl DaemonBackend for RuntimeDaemonBackend {
     }
 
     fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        let runtime = self.runtime.clone();
+        let runtime = self.current_runtime();
         Box::pin(async move {
             let cwd = PathBuf::from(&req.cwd);
             if !cwd.is_dir() {
@@ -65,7 +74,7 @@ impl DaemonBackend for RuntimeDaemonBackend {
     }
 
     fn start_turn(&self, session_id: String, req: StartTurnRequest) -> BoxFuture<Result<()>> {
-        let runtime = self.runtime.clone();
+        let runtime = self.current_runtime();
         let store = Arc::clone(&self.store);
         let chan = self.hub.channel(&session_id);
         Box::pin(async move {
@@ -111,7 +120,7 @@ impl DaemonBackend for RuntimeDaemonBackend {
         session_id: String,
         req: RestoreSessionRequest,
     ) -> BoxFuture<Result<bool>> {
-        let runtime = self.runtime.clone();
+        let runtime = self.current_runtime();
         let chan = self.hub.channel(&session_id);
         let already_running = self.hub.is_active(&session_id);
         Box::pin(async move {
@@ -156,23 +165,43 @@ pub(crate) async fn run_daemon(
     let token = generate_token()?;
     let store = open_store(db_path, false)?;
     let cwd = std::env::current_dir()?;
-    let mut cfg = cfg.clone();
+    let cfg = cfg.clone();
     let background = Background::new();
-    let (runtime, mcp_manager, warnings) =
-        build_runtime_with_mcp(&mut cfg, Arc::clone(&store), &cwd, &background).await?;
-    for warn in warnings {
-        err_line(&format!("warning: {warn}"));
-    }
+    // Build the initial runtime without waiting for slow/offline MCP servers so the daemon binds
+    // its loopback socket and writes `run.json` immediately; MCP warms up asynchronously below.
+    let initial_runtime = build_runtime_with_tools(
+        &cfg,
+        Arc::clone(&store),
+        &cwd,
+        &McpToolSet::default(),
+        &background,
+    )?;
+    let shared_runtime = Arc::new(RwLock::new(initial_runtime.clone()));
 
-    let backend = Arc::new(RuntimeDaemonBackend::new(runtime, store));
-    let handle = DaemonServer::bind(
+    let data_dir = run_file_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mux = Arc::new(crate::mux::MuxManager::new(
+        initial_runtime,
+        data_dir,
+        token.clone(),
+    ));
+    let backend = Arc::new(RuntimeDaemonBackend::new(
+        Arc::clone(&shared_runtime),
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+    ));
+    let handle = DaemonServer::bind_with_mux(
         listen_addr,
         token.clone(),
         identity.fingerprint.clone(),
         backend,
+        Some(Arc::new(crate::mux::MuxBackendHandle(Arc::clone(&mux)))
+            as Arc<dyn hrn_edge_ipc::MuxBackend>),
     )
     .await?;
     let bound = handle.addr();
+    mux.set_daemon_addr(bound);
+    let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
     let rf = RunFile {
         pid,
@@ -183,18 +212,72 @@ pub(crate) async fn run_daemon(
     };
     write_run_file(run_file_path, &rf)?;
 
+    let mcp_slot: Arc<tokio::sync::Mutex<Option<McpManager>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let mcp_task = spawn_daemon_mcp_warmup(
+        cfg,
+        Arc::clone(&store),
+        cwd,
+        background,
+        shared_runtime,
+        Arc::clone(&mcp_slot),
+    );
+
     out(&format!(
         "hrn daemon listening on {bound}\nhost-key: {}\nrun-file: {}\nPress Ctrl+C to stop.\n",
         identity.fingerprint,
         run_file_path.display()
     ));
 
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = shutdown_rx.changed() => {}
+    }
     out("\nshutting down hrn daemon...\n");
+    mcp_task.abort();
+    mux.shutdown_all().await;
     handle.shutdown().await;
-    mcp_manager.shutdown().await;
+    if let Some(mcp_manager) = mcp_slot.lock().await.take() {
+        mcp_manager.shutdown().await;
+    }
     remove_run_file_if_owned(run_file_path, pid);
     Ok(())
+}
+
+fn spawn_daemon_mcp_warmup(
+    cfg: Config,
+    store: Arc<hrn_edge_store::SqliteStore>,
+    cwd: PathBuf,
+    background: Background,
+    shared_runtime: Arc<RwLock<AgentRuntime>>,
+    mcp_slot: Arc<tokio::sync::Mutex<Option<McpManager>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (servers, mut warnings) = mcp::resolve_servers(&cfg, &cwd);
+        if servers.is_empty() {
+            for warn in warnings {
+                err_line(&format!("warning: {warn}"));
+            }
+            return;
+        }
+        let Ok(http) = hrn_edge_http::HttpClient::new() else {
+            return;
+        };
+        let cache = mcp::tool_cache();
+        let manager = McpManager::open(servers, http, cache.as_ref()).await;
+        background.set_mcp_resources(manager.resources());
+        warnings.extend(manager.warnings());
+        for warn in warnings {
+            err_line(&format!("warning: {warn}"));
+        }
+        let tools = manager.tool_set(cfg.mcp_tool_budget);
+        if let Ok(rebuilt) = build_runtime_with_tools(&cfg, store, &cwd, &tools, &background) {
+            *shared_runtime
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = rebuilt;
+        }
+        *mcp_slot.lock().await = Some(manager);
+    })
 }
 
 /// `hrn attach <session-or-ssh-url>`: stream live events and allow `/steer`, `/approve`, `/deny`,

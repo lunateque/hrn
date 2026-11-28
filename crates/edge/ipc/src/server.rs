@@ -6,9 +6,14 @@
 //! - Enforces a loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]`).
 //! - Requires a valid `Authorization: Bearer <token>` verified in constant time (`401`).
 
+use crate::auth::ct_eq;
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, is_loopback_host, json_error, json_ok,
     read_json, sse_response, verify_bearer,
+};
+use crate::mux_protocol::MuxBackend;
+use crate::mux_server::{
+    extract_bearer_or_query, handle_hook_request, handle_mux_admin_request, handle_tab_sub_request,
 };
 use crate::protocol::{
     ApproveRequest, CreateSessionRequest, DaemonEvent, HealthResponse, OkResponse,
@@ -57,14 +62,18 @@ pub trait DaemonBackend: Send + Sync + 'static {
 
 struct ServerState {
     backend: Arc<dyn DaemonBackend>,
+    mux: Option<Arc<dyn MuxBackend>>,
     token: String,
     host_key: String,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 /// Handle returned by [`DaemonServer::bind`] allowing graceful shutdown and address inspection.
 pub struct DaemonHandle {
     addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -74,6 +83,12 @@ impl DaemonHandle {
         self.addr
     }
 
+    /// Subscribe to graceful shutdown notifications (including `POST /v1/shutdown`).
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
     /// Trigger graceful shutdown and wait for the accept loop to exit.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
@@ -81,7 +96,7 @@ impl DaemonHandle {
     }
 }
 
-/// Loopback HTTP + SSE IPC server.
+/// Loopback HTTP + SSE (+ WebSocket PTY) IPC server.
 pub struct DaemonServer;
 
 impl DaemonServer {
@@ -92,6 +107,18 @@ impl DaemonServer {
         host_key: String,
         backend: Arc<dyn DaemonBackend>,
     ) -> Result<DaemonHandle> {
+        Self::bind_with_mux(listen_addr, token, host_key, backend, None).await
+    }
+
+    /// Bind and start serving on `listen_addr` with an optional [`MuxBackend`] enabling
+    /// `/v1/mux/*`, `/v1/tabs/{tab_id}/sub/*`, and `/api/hooks/{tab_id}` endpoints.
+    pub async fn bind_with_mux(
+        listen_addr: SocketAddr,
+        token: String,
+        host_key: String,
+        backend: Arc<dyn DaemonBackend>,
+        mux: Option<Arc<dyn MuxBackend>>,
+    ) -> Result<DaemonHandle> {
         if !listen_addr.ip().is_loopback() {
             return Err(HrnError::Auth(format!(
                 "refusing to bind daemon to non-loopback address `{listen_addr}` (use SSH tunneling for remote access)"
@@ -99,12 +126,16 @@ impl DaemonServer {
         }
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = Arc::new(ServerState {
             backend,
+            mux,
             token,
             host_key,
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
         });
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let handle_rx = shutdown_rx.clone();
 
         let task = tokio::spawn(async move {
             loop {
@@ -125,7 +156,10 @@ impl DaemonServer {
                                 let state = Arc::clone(&state);
                                 async move { Ok::<_, Infallible>(handle_request(state, req).await) }
                             });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                            let _ = http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .with_upgrades()
+                                .await;
                         });
                     }
                 }
@@ -135,6 +169,7 @@ impl DaemonServer {
         Ok(DaemonHandle {
             addr,
             shutdown_tx,
+            shutdown_rx: handle_rx,
             task,
         })
     }
@@ -151,19 +186,78 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
             "non-loopback Host header rejected",
         );
     }
-    if !verify_bearer(req.headers().get(header::AUTHORIZATION), &state.token) {
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if method == Method::POST && segs.get(..2) == Some(&["api", "hooks"]) {
+        return match &state.mux {
+            Some(mux) => handle_hook_request(mux, segs.as_slice(), req).await,
+            None => mux_disabled_response(),
+        };
+    }
+    if segs.first() == Some(&"v1")
+        && segs.get(1) == Some(&"tabs")
+        && matches!(segs.get(3), Some(&"sub" | &"hooks"))
+    {
+        return match &state.mux {
+            Some(mux) => {
+                handle_tab_sub_request(mux, &state.token, &method, segs.as_slice(), req).await
+            }
+            None => mux_disabled_response(),
+        };
+    }
+
+    if !verify_admin_auth(&state, &method, segs.as_slice(), &req) {
         return json_error(
             PROFILE,
             StatusCode::UNAUTHORIZED,
             "missing or invalid bearer token",
         );
     }
+    if segs.get(..2) == Some(&["v1", "mux"]) {
+        return match &state.mux {
+            Some(mux) => {
+                handle_mux_admin_request(mux, &state.shutdown_rx, &method, segs.as_slice(), req)
+                    .await
+            }
+            None => mux_disabled_response(),
+        };
+    }
+    route_daemon_v1(&state, &method, segs.as_slice(), req).await
+}
 
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+fn mux_disabled_response() -> Response<RespBody> {
+    json_error(
+        PROFILE,
+        StatusCode::NOT_IMPLEMENTED,
+        "mux backend is not enabled on this daemon",
+    )
+}
 
-    match (&method, segs.as_slice()) {
+fn verify_admin_auth(
+    state: &ServerState,
+    method: &Method,
+    segs: &[&str],
+    req: &Request<Incoming>,
+) -> bool {
+    let is_pty_ws = *method == Method::GET && matches!(segs, ["v1", "mux", "panes", _, "ws"]);
+    if is_pty_ws {
+        extract_bearer_or_query(req)
+            .is_some_and(|tok| ct_eq(tok.as_bytes(), state.token.as_bytes()))
+    } else {
+        verify_bearer(req.headers().get(header::AUTHORIZATION), &state.token)
+    }
+}
+
+async fn route_daemon_v1(
+    state: &ServerState,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match (method, segs) {
         (&Method::GET, ["v1", "health"]) => match state.backend.list_sessions().await {
             Ok(sessions) => json_ok(
                 PROFILE,
@@ -178,6 +272,10 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
             ),
             Err(err) => err_to_response(PROFILE, &err),
         },
+        (&Method::POST, ["v1", "shutdown"]) => {
+            let _ = state.shutdown_tx.send(true);
+            json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
+        }
         (&Method::GET, ["v1", "sessions"]) => match state.backend.list_sessions().await {
             Ok(list) => json_ok(PROFILE, StatusCode::OK, &list),
             Err(err) => err_to_response(PROFILE, &err),
@@ -189,14 +287,14 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     SseOptions {
                         event_name: "agent",
                         keepalive: None,
-                        shutdown_rx: None,
+                        shutdown_rx: Some(state.shutdown_rx.clone()),
                         profile: PROFILE,
                     },
                 ),
                 Err(err) => err_to_response(PROFILE, &err),
             }
         }
-        (&Method::POST, _) => route_post(&state, segs.as_slice(), req).await,
+        (&Method::POST, _) => route_post(state, segs, req).await,
         _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown daemon route"),
     }
 }

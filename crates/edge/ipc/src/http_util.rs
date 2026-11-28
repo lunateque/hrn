@@ -90,10 +90,20 @@ pub struct SseOptions {
 }
 
 /// Stream [`DaemonEvent`]s from `rx` as a Server-Sent Events HTTP response.
-pub fn sse_response(
-    mut rx: broadcast::Receiver<DaemonEvent>,
+pub fn sse_response(rx: broadcast::Receiver<DaemonEvent>, opts: SseOptions) -> Response<RespBody> {
+    sse_stream_response(rx, opts, |item| item.seq)
+}
+
+/// Stream any serializable broadcast event `T` from `rx` as a Server-Sent Events HTTP response.
+pub fn sse_stream_response<T, F>(
+    mut rx: broadcast::Receiver<T>,
     opts: SseOptions,
-) -> Response<RespBody> {
+    seq_fn: F,
+) -> Response<RespBody>
+where
+    T: Serialize + Clone + Send + 'static,
+    F: Fn(&T) -> u64 + Send + 'static,
+{
     let (tx, body_rx) = mpsc::channel::<Bytes>(64);
     let event_name = opts.event_name;
     let keepalive = opts.keepalive;
@@ -137,8 +147,9 @@ pub fn sse_response(
                 ev = rx.recv() => match ev {
                     Ok(item) => {
                         if let Ok(json) = serde_json::to_string(&item) {
+                            let id = seq_fn(&item);
                             let frame =
-                                format!("id: {}\nevent: {event_name}\ndata: {json}\n\n", item.seq);
+                                format!("id: {id}\nevent: {event_name}\ndata: {json}\n\n");
                             if tx.send(Bytes::from(frame)).await.is_err() {
                                 break;
                             }
@@ -276,6 +287,54 @@ pub fn extract_bearer(auth: Option<&HeaderValue>) -> Option<&str> {
 #[must_use]
 pub fn verify_bearer(auth: Option<&HeaderValue>, expected_token: &str) -> bool {
     extract_bearer(auth).is_some_and(|tok| ct_eq(tok.as_bytes(), expected_token.as_bytes()))
+}
+
+/// Extract a query parameter value by exact `key` from a URI query string (`a=1&token=xyz`).
+#[must_use]
+pub fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == key {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(percent_decode_simple(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes.get(idx) == Some(&b'%')
+            && let (Some(&hi), Some(&lo)) = (bytes.get(idx + 1), bytes.get(idx + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            idx += 3;
+            continue;
+        }
+        if let Some(&b) = bytes.get(idx) {
+            out.push(b);
+        }
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Return `true` iff `host` names a loopback interface (`127.0.0.1`, `localhost`, or `[::1]`).

@@ -30,6 +30,7 @@ mod main_dispatch;
 mod mcp;
 mod models;
 mod modules;
+mod mux;
 mod paths;
 mod probe;
 mod promptstats;
@@ -45,6 +46,7 @@ mod setup_wizard;
 #[cfg(feature = "collab")]
 mod share;
 mod stats;
+mod sub_cmd;
 mod task_isolation;
 mod term;
 mod toml_write;
@@ -184,9 +186,16 @@ const NO_SESSION_MSG: &str =
     "--no-session is a chat and exec option; this command reads the store anyway";
 
 /// `--no-session` is a chat and exec option; it has no meaning for a command that only reads
-/// the store.
+/// the store. Bare `hrn` defaults to `Command::Mux { command: None }`, while `hrn --no-session`
+/// keeps opening standalone chat.
 fn apply_no_session(command: Option<Command>, no_session: bool) -> Result<Command> {
-    let mut command = command.unwrap_or_else(|| Command::Chat(ChatArgs::default()));
+    let mut command = command.unwrap_or_else(|| {
+        if no_session {
+            Command::Chat(ChatArgs::default())
+        } else {
+            Command::Mux { command: None }
+        }
+    });
     if no_session {
         if !matches!(command, Command::Chat(_) | Command::Exec(_)) {
             return Err(hrn_kernel::HrnError::Config(NO_SESSION_MSG.to_owned()));
@@ -271,8 +280,18 @@ async fn daemon_command(overlays: &[PathBuf], listen: &str) -> Result {
     .await
 }
 
-fn apply_continue_flag(command: Command, continue_session: bool) -> Result<Command> {
+fn apply_continue_flag(
+    command: Command,
+    continue_session: bool,
+    was_bare: bool,
+) -> Result<Command> {
     match command {
+        Command::Mux { command: None } if continue_session && was_bare => {
+            Ok(Command::Chat(ChatArgs {
+                continue_session: true,
+                ..ChatArgs::default()
+            }))
+        }
         Command::Chat(mut args) => {
             if continue_session
                 && (args.resume.is_some()
@@ -295,14 +314,22 @@ fn apply_continue_flag(command: Command, continue_session: bool) -> Result<Comma
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let approval_override = cli.approval_mode_override();
+    let was_bare = cli.command.is_none();
     let command = apply_no_session(cli.command, cli.no_session)?;
-    let command = apply_continue_flag(command, cli.continue_session)?;
+    let command = apply_continue_flag(command, cli.continue_session, was_bare)?;
     match command {
+        Command::Mux { command } => {
+            mux::bootstrap::run_mux_command(command, &run_file_location()?).await?;
+        }
+        Command::Sub { command } => {
+            sub_cmd::run(command).await?;
+        }
         Command::Chat(args) => {
             return Box::pin(chat_command(&cli.config, approval_override, args)).await;
         }
         // dispatch_sync took it; reaching here means the CLI changed shape.
         Command::Tool { .. } => unreachable!("`hrn tool` is answered synchronously"),
+        Command::HookSink { .. } => unreachable!("`hrn hook-sink` is answered synchronously"),
         Command::Sessions { command } => sessions_command(command.as_ref())?,
         Command::Gc(args) => gc_command(&cli.config, &args)?,
         Command::Stats => stats_command(&cli.config)?,

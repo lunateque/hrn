@@ -100,6 +100,7 @@ pub struct PtyPane {
     /// terminating sibling processes when this pane closes.
     _shared_job: Option<Arc<ProcessJob>>,
     killed: Arc<AtomicBool>,
+    reply_queries: Arc<AtomicBool>,
     exit_rx: watch::Receiver<Option<PtyExitStatus>>,
 }
 
@@ -167,13 +168,14 @@ impl PtyPane {
         let (broadcast_tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
         let (exit_tx, exit_rx) = watch::channel(None);
         let terminated = Arc::new(AtomicBool::new(false));
+        let reply_queries = Arc::new(AtomicBool::new(config.reply_queries));
 
         let reader_thread = spawn_thread("hrn-pty-pane-read", {
             let parser = Arc::clone(&parser);
             let writer = Arc::clone(&writer);
             let broadcast_tx = broadcast_tx.clone();
-            let reply_queries = config.reply_queries;
-            move || read_loop(reader, &parser, &writer, &broadcast_tx, reply_queries)
+            let reply_queries = Arc::clone(&reply_queries);
+            move || read_loop(reader, &parser, &writer, &broadcast_tx, &reply_queries)
         })?;
 
         spawn_thread("hrn-pty-pane-wait", {
@@ -207,8 +209,15 @@ impl PtyPane {
             owned_job: Mutex::new(owned_job),
             _shared_job: shared_job,
             killed: terminated,
+            reply_queries,
             exit_rx,
         })
+    }
+
+    /// Enable or disable synchronous `TerminalQueryScanner` replies (`\x1b[6n`, `\x1b[c`,
+    /// `\x1b[?2026$p`) inside the PTY reader loop.
+    pub fn set_reply_queries(&self, enabled: bool) {
+        self.reply_queries.store(enabled, Ordering::Release);
     }
 
     /// Subscribe to the raw unmodified PTY output byte stream (ideal for `xterm.js` or relays).
@@ -272,6 +281,12 @@ impl PtyPane {
     /// Render the current visible screen text from the embedded `vt100` emulator.
     pub fn screen_text(&self) -> String {
         self.with_screen(vt100::Screen::contents)
+    }
+
+    /// Emit ANSI escape sequences reconstructing the full visible `vt100` screen state (colors,
+    /// attributes, cursor position, and terminal modes) for newly attached PTY clients.
+    pub fn screen_state_formatted(&self) -> Vec<u8> {
+        self.with_screen(vt100::Screen::state_formatted)
     }
 
     /// Current 0-based `(row, col)` cursor position tracked by the embedded `vt100` emulator.
@@ -468,7 +483,7 @@ fn read_loop(
     parser: &Mutex<vt100::Parser>,
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
     broadcast_tx: &broadcast::Sender<Vec<u8>>,
-    reply_queries: bool,
+    reply_queries: &AtomicBool,
 ) {
     let mut scanner = TerminalQueryScanner::new();
     let mut raw = [0u8; 4096];
@@ -477,9 +492,10 @@ fn read_loop(
             Ok(0) => break,
             Ok(n) => {
                 let chunk = raw.get(..n).unwrap_or_default();
+                let should_reply = reply_queries.load(Ordering::Acquire);
                 let replies = {
                     let mut guard = lock(parser);
-                    if reply_queries && (scanner.in_escape() || chunk.contains(&0x1B)) {
+                    if should_reply && (scanner.in_escape() || chunk.contains(&0x1B)) {
                         for &byte in chunk {
                             guard.process(&[byte]);
                             scanner.feed_byte_with_cursor(byte, || {

@@ -146,6 +146,7 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
             crate::remote_web::run_pair(
                 &cfg,
                 &database_location()?,
+                &run_file_location()?,
                 &crate::remote_web::PairOptions {
                     role,
                     bind,

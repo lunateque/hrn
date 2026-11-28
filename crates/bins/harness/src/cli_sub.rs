@@ -251,3 +251,154 @@ pub(crate) enum CompletionShell {
     /// PowerShell (`pwsh` / Windows PowerShell).
     Powershell,
 }
+
+/// `hrn mux <command>`: control the multi-agent `ConPTY` multiplexer daemon.
+#[derive(Debug, Subcommand)]
+pub(crate) enum MuxCommand {
+    /// List active top-level mux tabs and their subagent counts.
+    Ls {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a new top-level agent tab (`claude`, `codex`, `agy`, or `hrn`).
+    New {
+        /// Agent driver (`claude`, `codex`, `agy`, `hrn`).
+        #[arg(long, default_value = "hrn")]
+        driver: String,
+        /// Working directory for the tab (default: current directory).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Optional tab title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional model alias or override passed to the agent CLI.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt submitted once the tab is ready.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a prompt to an existing tab (`#0`/`conductor`, `1`, `tab_1`, or title).
+    Send {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// Prompt text to submit.
+        prompt: String,
+    },
+    /// Capture the current virtual terminal screen of a tab.
+    Screen {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// Emit ANSI SGR escape sequences instead of plain text.
+        #[arg(long)]
+        ansi: bool,
+    },
+    /// Close a tab and terminate its entire `ProcessJob` tree.
+    Close {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+    },
+    /// Spawn or return the opt-in Tab `#0` Conductor (`HRN_HUB_ADMIN=1`).
+    Conductor {
+        /// Agent driver for Tab `#0` (`hrn`, `claude`, `codex`, `agy`).
+        #[arg(long, default_value = "hrn")]
+        driver: String,
+        /// Working directory for the Conductor (default: current directory).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Optional model alias or override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt for the Conductor.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully shut down the local `hrn` daemon and all active tabs.
+    Stop,
+}
+
+/// `hrn sub <command>`: flat (`depth = 1`) leaf subagents scoped horizontally to the calling tab.
+#[derive(Debug, Subcommand)]
+pub(crate) enum SubCommand {
+    /// List leaf subagents owned by the current tab.
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a single flat leaf subagent (Tier A `hrn` in-process or Tier C cross-family `ConPTY`).
+    Spawn {
+        /// Role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+        #[arg(long)]
+        role: String,
+        /// Task prompt for the leaf subagent.
+        #[arg(long)]
+        prompt: String,
+        /// Explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Optional model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
+        #[arg(long)]
+        worktree: bool,
+        /// Restrict Tier A leaf to read-only tools.
+        #[arg(long)]
+        read_only: bool,
+        /// Block until the spawned leaf completes.
+        #[arg(long)]
+        wait: bool,
+        /// Wait timeout in seconds (when `--wait` is set).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a parallel batch of leaf subagents from a JSON array.
+    Batch {
+        /// Inline JSON array of subagent items (`[{"role":"scout","prompt":"..."}]`).
+        #[arg(long = "json", value_name = "JSON", conflicts_with = "file")]
+        json_spec: Option<String>,
+        /// Path to a JSON file containing the batch array.
+        #[arg(long, value_name = "PATH", conflicts_with = "json_spec")]
+        file: Option<PathBuf>,
+        /// Wait for all items in the batch to finish before returning.
+        #[arg(long)]
+        wait: bool,
+        /// Wait timeout in seconds (when `--wait` is set).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON results.
+        #[arg(long = "output-json")]
+        json: bool,
+    },
+    /// Block until the specified (or all) leaf subagents in this tab finish.
+    Wait {
+        /// Optional subagent ids to wait for (omit to wait for all in this tab).
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+        /// Wait timeout in seconds.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch the final summary and markdown artifact of one leaf subagent.
+    Result {
+        /// Leaf subagent identifier (e.g. `sub_01`).
+        id: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
