@@ -25,10 +25,6 @@ const BLOCKED_OAUTH_CLIENT_PREFIXES: &[&str] = &[
     "1071006060591-", // Antigravity / Code Assist OAuth client
 ];
 
-/// Plain API keys the owner issued himself; omp keeps them, but they are not a CLI login: the
-/// gateway token files and the dotenv file of provider keys.
-const ALLOWED_KEY_SEGMENTS: &[&str] = &["/.omp/agent/auth-gateway-tokens/", "/.omp/agent/.env/"];
-
 const GEMINI_OFFICIAL_HOST: &str = "generativelanguage.googleapis.com";
 
 /// Validate any outbound URL at the shared HTTP client boundary.
@@ -87,13 +83,6 @@ pub fn check_gemini_base_url(base_url: &str) -> Result {
 /// Reject any credential/token file path pointing into consumer CLI stores.
 pub fn check_token_path(path: &str) -> Result {
     let normalized = format!("/{}/", path.replace('\\', "/").to_ascii_lowercase());
-    if ALLOWED_KEY_SEGMENTS
-        .iter()
-        .any(|seg| normalized.contains(seg))
-        && !normalized.contains("/../")
-    {
-        return Ok(());
-    }
     for seg in BLOCKED_CRED_SEGMENTS {
         if normalized.contains(seg) {
             return Err(HrnError::Config(format!(
@@ -243,8 +232,10 @@ mod tests {
         assert!(check_token_path(r"C:\Users\alice\.claude\credentials.json").is_err());
         assert!(check_token_path(r"C:\Users\alice\AppData\Local\harness\provider.json").is_ok());
         assert!(
-            check_token_path("C:/Users/alice/.omp/agent/auth-gateway-tokens/gateway.token").is_ok()
+            check_token_path("C:/Users/alice/.omp/agent/auth-gateway-tokens/gateway.token")
+                .is_err()
         );
+        assert!(check_token_path("C:/Users/alice/.omp/agent/.env").is_err());
         assert!(check_token_path("C:/Users/alice/.omp/agent/agent.db").is_err());
         assert!(
             check_token_path("C:/Users/alice/.omp/agent/auth-gateway-tokens/../agent.db").is_err()

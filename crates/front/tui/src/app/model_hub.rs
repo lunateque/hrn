@@ -1,7 +1,7 @@
 //! Roles Hub (`/model`, `Alt+M`), searchable Temporary Picker (`/switch`, `Alt+P`), and Preset
 //! Picker (`/modelpreset`) orchestration on [`App`].
 
-use super::App;
+use super::{App, Overlay};
 use crate::modelhub::{HubAction, ModelHub};
 use crate::port::{ModelInfo, RoleAssignment};
 use crate::transcript::Level;
@@ -81,14 +81,14 @@ impl App {
             return;
         }
         let session_only = self.backend.is_session_only_hub();
-        self.model_hub = Some(ModelHub::roles_hub(
+        self.open_overlay(Overlay::ModelHub(Box::new(ModelHub::roles_hub(
             roles,
             models,
             presets,
             &self.settings.model,
             self.settings.thinking,
             session_only,
-        ));
+        ))));
     }
 
     /// Open the searchable `/switch` / `Alt+P` (`app.model.selectTemporary`) temporary model picker.
@@ -98,12 +98,12 @@ impl App {
             self.notice(Level::Info, "no models configured");
             return;
         }
-        self.model_hub = Some(ModelHub::temporary_picker(
+        self.open_overlay(Overlay::ModelHub(Box::new(ModelHub::temporary_picker(
             models,
             &self.settings.model,
             self.settings.thinking,
             initial_query,
-        ));
+        ))));
     }
 
     /// `/switch [query]`: bare opens the searchable temporary picker; with an argument switches
@@ -118,12 +118,12 @@ impl App {
             if models.is_empty() {
                 self.notice(Level::Warn, format!("unknown model `{raw}`"));
             } else {
-                self.model_hub = Some(ModelHub::temporary_picker(
+                self.open_overlay(Overlay::ModelHub(Box::new(ModelHub::temporary_picker(
                     models,
                     &self.settings.model,
                     self.settings.thinking,
                     Some(raw),
-                ));
+                ))));
             }
         }
     }
@@ -162,21 +162,21 @@ impl App {
             self.handle_modelpreset(Some("list"));
             return;
         }
-        self.model_hub = Some(ModelHub::preset_picker(
+        self.open_overlay(Overlay::ModelHub(Box::new(ModelHub::preset_picker(
             presets,
             &self.settings.model,
             self.settings.thinking,
-        ));
+        ))));
     }
 
-    /// Route one keystroke into the open [`ModelHub`]; returns `true` when consumed.
-    pub(super) fn model_hub_key(&mut self, key: KeyEvent) -> bool {
-        let Some(hub) = &mut self.model_hub else {
-            return false;
+    /// Route one keystroke into the open [`ModelHub`].
+    pub(super) fn model_hub_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::ModelHub(hub)) = &mut self.overlay else {
+            return;
         };
         match hub.key(key, self.overlay_area) {
             HubAction::Stay => {}
-            HubAction::Close => self.model_hub = None,
+            HubAction::Close => self.close_overlay(),
             HubAction::AssignRole {
                 role,
                 target,
@@ -191,7 +191,7 @@ impl App {
                         Ok(msg) => Some((msg, false)),
                         Err(err) => Some((err, true)),
                     };
-                    if let Some(hub) = &mut self.model_hub {
+                    if let Some(Overlay::ModelHub(hub)) = &mut self.overlay {
                         hub.refresh(
                             roles,
                             models,
@@ -202,7 +202,7 @@ impl App {
                         );
                     }
                 } else {
-                    self.model_hub = None;
+                    self.close_overlay();
                     match outcome {
                         Ok(report) => self.flash(report),
                         Err(err) => self.notice(Level::Error, err),
@@ -210,19 +210,18 @@ impl App {
                 }
             }
             HubAction::SwitchTemporary(alias) => {
-                self.model_hub = None;
+                self.close_overlay();
                 self.apply_temporary_switch(&alias);
             }
             HubAction::SavePreset(name) => {
-                self.model_hub = None;
+                self.close_overlay();
                 self.handle_modelpreset(Some(&format!("save {name}")));
             }
             HubAction::SwitchPreset(name) => {
-                self.model_hub = None;
+                self.close_overlay();
                 self.handle_modelpreset(Some(&format!("switch {name}")));
             }
         }
-        true
     }
 
     fn assign_role_from_hub(&mut self, role: &str, target: &str) -> Result<String, String> {

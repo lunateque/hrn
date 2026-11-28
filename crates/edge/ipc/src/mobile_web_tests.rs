@@ -1,7 +1,10 @@
 use super::*;
-use hrn_edge_http::SseParser;
-use hrn_kernel::{AgentEvent, AgentStatus, Choice, DagPayload, Field, Form, Item, Kind, Msg};
-use http_body_util::Full;
+use crate::http_util::upgrade_websocket;
+use hrn_edge_http::{SseParser, WsEvent, connect_ws, split_upgraded_ws};
+use hrn_kernel::{
+    AgentEvent, AgentStatus, Choice, DagPayload, Field, Form, HrnError, Item, Kind, Msg,
+};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1 as client_http1;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -538,4 +541,69 @@ async fn sse_streams_daemon_events_over_authenticated_fetch() {
     );
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http1_server_supports_websocket_upgrades_with_text_and_binary() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_http1_with_upgrades(stream, |req| async move {
+            if req.uri().path() == "/ws/pty/pane-1" {
+                match upgrade_websocket(req, HeaderProfile::Web) {
+                    Ok((resp, on_upgrade)) => {
+                        tokio::spawn(async move {
+                            let Ok(upgraded) = on_upgrade.await else {
+                                return;
+                            };
+                            let (mut reader, mut writer) = split_upgraded_ws(upgraded, 64 * 1024);
+                            while let Ok(ev) = reader.next_event().await {
+                                match ev {
+                                    WsEvent::Text(t) => {
+                                        let _ = writer.send_text(&format!("pty:{t}")).await;
+                                    }
+                                    WsEvent::Binary(b) => {
+                                        let _ = writer.send_binary(&b).await;
+                                    }
+                                    WsEvent::Ping(p) => {
+                                        let _ = writer.send_pong(&p).await;
+                                    }
+                                    WsEvent::Closed => {
+                                        let _ = writer.send_close().await;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        return resp;
+                    }
+                    Err(resp) => return *resp,
+                }
+            }
+            json_error(HeaderProfile::Web, StatusCode::NOT_FOUND, "not found")
+        })
+        .await;
+    });
+
+    let mut ws = connect_ws(&format!("ws://{addr}/ws/pty/pane-1"))
+        .await
+        .expect("ws upgrade");
+    ws.send_text("ls -la").await.expect("send text");
+    assert_eq!(
+        ws.recv_text().await.expect("recv text").as_deref(),
+        Some("pty:ls -la")
+    );
+
+    let bin = vec![0x1Bu8, b'[', b'3', b'2', b'm', b'o', b'k'];
+    ws.send_binary(&bin).await.expect("send bin");
+    assert_eq!(
+        ws.recv_binary().await.expect("recv bin").as_deref(),
+        Some(bin.as_slice())
+    );
+    ws.send_close().await.expect("send close");
+    assert_eq!(ws.next_event().await.expect("closed"), WsEvent::Closed);
+
+    srv.await.expect("server task");
 }

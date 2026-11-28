@@ -25,11 +25,7 @@ impl App {
         if !matches!(self.task, Task::Idle)
             || self.quit
             || self.background.held
-            || self.picker.is_some()
-            || self.tree.is_some()
-            || self.login.is_some()
-            || self.agent_hub.is_some()
-            || self.agents_hub.is_some()
+            || self.overlay.is_some()
             || self.focused_agent.is_some()
         {
             return;

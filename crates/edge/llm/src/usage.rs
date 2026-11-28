@@ -303,7 +303,7 @@ fn bar(percent: f64) -> String {
 /// The report as text for the terminal and the `/usage` notice.
 pub fn render_usage(report: &UsageReport) -> String {
     if report.providers.is_empty() {
-        return "No subscription is logged in. Run `/login` (or `hrn login claude|chatgpt|kimi-code|agy`) \
+        return "No subscription is logged in. Run `/login` (or `hrn login claude|chatgpt|kimi-code`) \
                 to see provider usage limits.\n"
             .to_owned();
     }

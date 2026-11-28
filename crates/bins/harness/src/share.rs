@@ -15,7 +15,7 @@ use bytes::Bytes;
 use hrn_edge_http::redact::redact_json;
 use hrn_edge_http::seal::{KEY_LEN, encode_key, format_share_url, generate_key, is_valid_id, seal};
 use hrn_edge_http::{HttpClient, guard};
-use hrn_edge_proc::{RunSpec, run_streaming};
+use hrn_edge_proc::{RunSpec, TempFileGuard, run_streaming};
 use hrn_kernel::{CancelFlag, DagNode, DagPayload, HrnError, Result, SessionStore, Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -273,15 +273,6 @@ pub(crate) async fn publish_blob(
     format_share_url(base, id, key)
 }
 
-/// RAII guard guaranteeing temporary share files are deleted even on cancellation or early error.
-struct TempFileGuard(std::path::PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn write_private_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut opts = std::fs::OpenOptions::new();
@@ -308,7 +299,7 @@ pub(crate) async fn publish_gist(sealed: &[u8], key: &[u8; KEY_LEN]) -> Result<S
     let tmp_path = tmp_dir.join(format!("hrn-share-{rand_id}.sealed.b64"));
     let encoded = B64.encode(sealed);
     write_private_new_file(&tmp_path, encoded.as_bytes())?;
-    let _guard = TempFileGuard(tmp_path.clone());
+    let _guard = TempFileGuard::new(tmp_path.clone());
 
     let spec = RunSpec {
         program: "gh".to_owned(),
@@ -545,7 +536,7 @@ mod tests {
         write_private_new_file(&path, b"sealed").expect("create new");
         assert!(write_private_new_file(&path, b"dup").is_err());
         {
-            let _guard = TempFileGuard(path.clone());
+            let _guard = TempFileGuard::new(path.clone());
             assert!(path.exists());
         }
         assert!(!path.exists(), "RAII guard must delete temp file on drop");

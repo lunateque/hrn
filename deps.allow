@@ -1,8 +1,7 @@
 # One direct external dependency per line: <crate-name> <reason>.
 # `crates/kernel` may only use `serde` and `serde_json` (canonical wire IR).
 # `crates/harness` may use `serde` and `serde_json` + `hrn-kernel` only (zero IO/async crates).
-# `crates/modules/*` use no external crate at all (serde, serde_json and tokio come through `hrn-kernel` and `hrn-edge-rt`),
-# except `rusqlite` in `crates/modules/memory` (its own SQLite file).
+# `crates/modules/*` use no external crate at all (serde, serde_json and tokio come through `hrn-kernel` and `hrn-edge-rt`).
 # Other external crates are strictly confined to `crates/edge/*`, `crates/front/*`, `crates/bins/*`, and `xtask`.
 aes-gcm AES-256-GCM authenticated encryption for sealed share links and live collab frames
 arboard OS clipboard text and RGBA image read for TUI Ctrl+V image paste
@@ -30,18 +29,19 @@ portable-pty ConPTY (Windows) / openpty (Unix) pseudo-terminals for `bash` with 
 process-wrap child-wrapper traits, CREATE_NO_WINDOW flags and Unix ProcessGroup (its snapshot-based Win32 JobObject is disabled: ~135 ms per spawn)
 pulldown-cmark CommonMark parser for custom TUI markdown renderer
 ratatui terminal UI layout and widget framework
-rusqlite bundled SQLite (WAL) for DAG session persistence and the memory module's FTS5 store
+rusqlite bundled SQLite (WAL) for DAG session persistence
 rustls pure-Rust TLS client (ring backend)
 rustls-platform-verifier OS native certificate store verification (Windows Cert Store + Linux)
 serde serialization/deserialization for canonical IR, config, and wire payloads
 serde_json JSON encoding/decoding for LLM wire protocols, tool schemas, and MCP JSON-RPC
-sha2 FIPS 180-4 SHA-256 hashing for OAuth2 PKCE S256 and subscription request shaping
+sha2 FIPS 180-4 SHA-256 hashing for OAuth2 PKCE S256, subscription request shaping, and daemon/IPC host-key & CSP hashing
 similar Myers/patience diff engine for `edit` unified diffs and TUI rendering
 tokio async runtime, channels, timers, and process IO
 tokio-rustls async TLS stream adapter for hyper
 toml typed configuration parsing
 toml_edit comment-preserving TOML editor for hrn config set/reset, preset saves, and provider setup
 unicode-width terminal display width of text for TUI wrapping, truncation and cursor placement
+vt100 virtual terminal screen emulator for ConPTY/PTY panes and cursor-position tracking
 win32job safe Win32 job objects: per-tree kill-on-close job and hrn-wide kill-on-close job without unsafe and without process-wrap's all-threads snapshot
 ast-grep-core AST pattern matching and rewriting engine behind `ast_grep` / `ast_edit`
 tree-sitter-rust Rust grammar for the ast tools

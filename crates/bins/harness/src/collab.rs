@@ -1,18 +1,25 @@
-//! Live collaboration host broadcaster bridge and headless `hrn join <link>` CLI driver.
+//! Live collaboration host broadcaster bridge and (under `feature = "collab"`) headless
+//! `hrn join <link>` CLI driver.
 
+#[cfg(feature = "collab")]
 use crate::cli::JoinArgs;
+#[cfg(feature = "collab")]
 use crate::config::Config;
+#[cfg(feature = "collab")]
 use crate::term::{err_line, out};
+#[cfg(feature = "collab")]
 use hrn_edge_http::seal::CollabLink;
-use hrn_edge_ipc::collab::{
-    CollabGuest, CollabHost, GuestEvent, ReplicaConfig, sanitize_guest_name,
-};
-use hrn_kernel::{
-    AgentEvent, BoxFuture, DagNode, DagPayload, EventSink, Result, Role, SessionStore,
-};
+use hrn_edge_ipc::collab::CollabHost;
+#[cfg(feature = "collab")]
+use hrn_edge_ipc::collab::{CollabGuest, GuestEvent, ReplicaConfig, sanitize_guest_name};
+use hrn_kernel::{AgentEvent, BoxFuture, DagNode, EventSink, SessionStore};
+#[cfg(feature = "collab")]
+use hrn_kernel::{DagPayload, Result, Role};
 use std::collections::HashSet;
+#[cfg(feature = "collab")]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "collab")]
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// Active host room bridge tracking which DAG nodes have already been broadcast to guests.
@@ -102,6 +109,7 @@ impl EventSink for CollabEventSink {
 }
 
 /// Resolve a sanitized default guest display name from the local environment.
+#[cfg(feature = "collab")]
 pub(crate) fn default_guest_name() -> String {
     let raw = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -110,6 +118,7 @@ pub(crate) fn default_guest_name() -> String {
 }
 
 /// CLI entry point for `hrn join <link> [--name <name>]`.
+#[cfg(feature = "collab")]
 pub(crate) async fn run_join_cli(
     cfg: &Config,
     store: Arc<dyn SessionStore>,
@@ -176,6 +185,7 @@ pub(crate) async fn run_join_cli(
 }
 
 /// Render one [`GuestEvent`] to stdout/stderr; returns `true` when the room ended.
+#[cfg(feature = "collab")]
 fn render_guest_event(ev: &GuestEvent) -> bool {
     match ev {
         GuestEvent::SnapshotReady {
@@ -216,6 +226,7 @@ fn render_guest_event(ev: &GuestEvent) -> bool {
     }
 }
 
+#[cfg(feature = "collab")]
 fn print_node_line(node: &DagNode) {
     if let DagPayload::Message { msg, .. } = &node.payload {
         let label = match msg.role {
@@ -230,6 +241,7 @@ fn print_node_line(node: &DagNode) {
     }
 }
 
+#[cfg(feature = "collab")]
 fn render_agent_event(ev: &AgentEvent) {
     match ev {
         AgentEvent::TurnStart { user_text, .. } => out(&format!("\n[user] {user_text}\n")),

@@ -553,30 +553,3 @@ fn session_grants_are_isolated_per_session() {
         ApprovalResolution::Prompt { .. }
     ));
 }
-
-#[test]
-fn eval_load_magic_extracts_target_and_triggers_restricted_folder() {
-    let args = serde_json::json!({
-        "language": "py",
-        "code": "%load /secret/foo.py"
-    });
-    assert_eq!(extract_targets("eval", &args), vec!["/secret/foo.py"]);
-
-    let quoted = serde_json::json!({
-        "language": "py",
-        "code": "x = 1\n%load '/secret/bar.py'"
-    });
-    assert_eq!(extract_targets("eval", &quoted), vec!["/secret/bar.py"]);
-
-    let (_, restricted) =
-        normalized_targets_for_call("eval", &args, Path::new("/repo"), None, None);
-    let hit = matching_restricted_folder_for_tool(
-        "eval",
-        &["/secret".to_owned()],
-        &restricted,
-        Path::new("/repo"),
-        None,
-        None,
-    );
-    assert_eq!(hit.as_deref(), Some("/secret"));
-}

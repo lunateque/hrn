@@ -6,7 +6,8 @@
 //!   is embedded data in `hrn-edge-ast` (`languages.json`). The tree-sitter grammars themselves
 //!   live in the `hrn-ast` sidecar binary (full language set, found next to `hrn.exe`), so
 //!   `hrn` never links a parser and pays nothing for them at startup.
-//! - Both tools are discoverable (found through `tool_search`) unless `[ast] discover = false`.
+//! - All AST tools (`ast_grep`, `ast_edit`, `resolve`, `reject`) are discoverable (found
+//!   through `tool_search`) unless `[ast] discover = false`.
 //!
 //! ```toml
 //! [ast]
@@ -17,7 +18,6 @@
 //!
 //! Removable with `cargo xtask module remove ast`.
 
-mod client;
 mod edit;
 mod grep;
 mod staged;
@@ -118,7 +118,8 @@ pub(crate) fn tags_of(cwd: &Path) -> impl Fn(&str) -> Option<String> {
     move |shown| content_tag(&hrn_edge_tools::paths::resolve(&cwd, shown))
 }
 
-/// Register `resolve` / `reject` eagerly and the two search tools per `[ast] discover`.
+/// Register `ast_grep`, `ast_edit`, `resolve`, and `reject` according to `[ast] discover`
+/// (deferred behind `tool_search` under the `ast` group by default, or eager when `false`).
 ///
 /// # Errors
 ///
@@ -128,9 +129,12 @@ pub fn register(registry: &mut Registry) -> Result {
     let staged = staged::shared(registry)?;
     let grep: Arc<dyn Tool> = Arc::new(grep::AstGrepTool::new(config.clone()));
     let edit: Arc<dyn Tool> = Arc::new(edit::AstEditTool::new(config.clone(), Arc::clone(&staged)));
+    let resolve: Arc<dyn Tool> =
+        Arc::new(edit::ResolveTool::new(config.clone(), Arc::clone(&staged)));
+    let reject: Arc<dyn Tool> = Arc::new(edit::RejectTool::new(staged));
     if config.discover {
         registry.deferred(
-            [grep, edit]
+            [grep, edit, resolve, reject]
                 .into_iter()
                 .map(|tool| hrn_kernel::DeferredTool {
                     group: "ast".to_owned(),
@@ -142,11 +146,8 @@ pub fn register(registry: &mut Registry) -> Result {
     } else {
         registry.tool(grep)?;
         registry.tool(edit)?;
+        registry.tool(resolve)?;
+        registry.tool(reject)?;
     }
-    registry.tool(Arc::new(edit::ResolveTool::new(
-        config,
-        Arc::clone(&staged),
-    )))?;
-    registry.tool(Arc::new(edit::RejectTool::new(staged)))?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! `/commit` modal and `/git [revision]` workbench handlers on [`App`].
 
-use super::App;
+use super::{App, Overlay};
 use crate::commit_modal::{CommitModal, CommitModalAction};
 use crate::git_ui::{GitUiAction, GitWorkbench};
 use crate::git_ui_ops::{find_repo_root, validate_revision};
@@ -20,7 +20,7 @@ impl App {
         }
         match self.backend.prepare_commit_preview() {
             Ok(preview) => {
-                self.commit_modal = Some(CommitModal::new(preview));
+                self.open_overlay(Overlay::CommitModal(Box::new(CommitModal::new(preview))));
             }
             Err(err) => self.notice(Level::Error, err.to_string()),
         }
@@ -45,35 +45,34 @@ impl App {
             }
         };
         match GitWorkbench::open(repo_dir, rev) {
-            Ok(wb) => self.git_ui = Some(wb),
+            Ok(wb) => self.open_overlay(Overlay::GitUi(Box::new(wb))),
             Err(err) => self.notice(Level::Error, err),
         }
     }
 
-    pub(super) fn commit_modal_key(&mut self, key: KeyEvent) -> bool {
-        let Some(modal) = &mut self.commit_modal else {
-            return false;
+    pub(super) fn commit_modal_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::CommitModal(modal)) = &mut self.overlay else {
+            return;
         };
         match modal.key(key) {
             CommitModalAction::Stay => {}
             CommitModalAction::Cancel => {
-                self.commit_modal = None;
+                self.close_overlay();
                 self.flash("commit cancelled");
             }
             CommitModalAction::Confirm { message, changelog } => {
-                self.commit_modal = None;
+                self.close_overlay();
                 match self.backend.execute_commit(&message, changelog) {
                     Ok(summary) => self.notice(Level::Info, summary),
                     Err(err) => self.notice(Level::Error, err.to_string()),
                 }
             }
         }
-        true
     }
 
-    pub(super) fn git_ui_key(&mut self, key: KeyEvent) -> bool {
-        let Some(mut wb) = self.git_ui.take() else {
-            return false;
+    pub(super) fn git_ui_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::GitUi(mut wb)) = self.overlay.take() else {
+            return;
         };
         let action = {
             let backend = &mut self.backend;
@@ -86,16 +85,15 @@ impl App {
         };
         match action {
             GitUiAction::Stay => {
-                self.git_ui = Some(wb);
+                self.overlay = Some(Overlay::GitUi(wb));
             }
             GitUiAction::Close => {
                 self.flash("closed git workbench");
             }
             GitUiAction::Committed(summary) => {
-                self.git_ui = Some(wb);
+                self.overlay = Some(Overlay::GitUi(wb));
                 self.flash(summary);
             }
         }
-        true
     }
 }

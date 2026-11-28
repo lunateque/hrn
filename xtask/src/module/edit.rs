@@ -15,6 +15,8 @@ const TUI_ROOT_DEP: &str = "hrn-tui = { path = \"crates/front/tui\" }";
 const KERNEL_BINARY_DEP: &str = "hrn-kernel.workspace = true";
 const MEMBERS_ANCHOR: &str = "    \"crates/front/tui\",";
 const MEMBERS_PREFIX: &str = "    \"crates/modules/";
+/// Optional modules kept in the workspace as opt-in features (excluded from `default`).
+const OPT_IN_MODULES: &[&str] = &["checkpoint"];
 
 pub(crate) fn root_dependency(id: &str) -> String {
     format!("hrn-mod-{id} = {{ path = \"crates/modules/{id}\" }}")
@@ -29,7 +31,11 @@ pub(crate) fn feature(id: &str) -> String {
 }
 
 pub(crate) fn default_line(ids: &[String]) -> String {
-    let quoted: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+    let quoted: Vec<String> = ids
+        .iter()
+        .filter(|id| !OPT_IN_MODULES.contains(&id.as_str()))
+        .map(|id| format!("\"{id}\""))
+        .collect();
     format!("default = [{}]", quoted.join(", "))
 }
 

@@ -35,9 +35,6 @@ pub(crate) async fn login(config_path: &Path, auth_dir: &Path, args: &LoginArgs)
         None
     };
     if let Some(provider) = args.provider.as_deref() {
-        if provider.eq_ignore_ascii_case("agy") {
-            return crate::auth_agy::login_agy_cli(config_path, existing_cfg.as_ref(), args).await;
-        }
         if let Some(cfg) = &existing_cfg
             && cfg.oauth_logins.contains_key(provider)
         {
@@ -380,7 +377,7 @@ pub(crate) fn status(config_path: &Path, auth_dir: &Path) {
     }
     if let Some(bin) = hrn_edge_llm::agy_acp::discover_agy_binary(None) {
         out(&format!(
-            "agy\t-\t-\t-\tcli installed ({}; run `hrn doctor` for live auth status)\n",
+            "\nagy CLI installed ({}; run `hrn doctor` for version check)\n",
             bin.display()
         ));
     }
@@ -388,14 +385,6 @@ pub(crate) fn status(config_path: &Path, auth_dir: &Path) {
 
 /// Non-secret auth description reused by both `hrn auth status` and `hrn config check`.
 pub(crate) fn provider_key_report(entry: &ProviderEntry) -> std::result::Result<String, String> {
-    if entry.kind == ProviderKind::AgyAcp || entry.auth_mode == AuthMode::Agy {
-        return match hrn_edge_llm::agy_acp::discover_agy_binary(entry.agy.binary.as_deref()) {
-            Some(path) => Ok(format!("agy CLI ({})", path.display())),
-            None => Err(
-                "`agy` CLI not found; install Antigravity CLI >= 1.5.0 or set `binary`".to_owned(),
-            ),
-        };
-    }
     if let Some(kind) = entry.auth_mode.subscription() {
         let file = entry.token_file.as_deref().unwrap_or_default();
         let statuses = subscription_accounts_status(kind, Path::new(file));
@@ -486,7 +475,6 @@ fn describe_auth(entry: &ProviderEntry) -> (&'static str, String) {
         AuthMode::Claude => "claude",
         AuthMode::Chatgpt => "chatgpt",
         AuthMode::KimiCode => "kimi_code",
-        AuthMode::Agy => "agy",
     };
     let state = match provider_key_report(entry) {
         Ok(ok) => ok,
@@ -501,7 +489,6 @@ fn kind_label(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenaiResponses => "openai_responses",
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Gemini => "gemini",
-        ProviderKind::AgyAcp => "agy_acp",
     }
 }
 

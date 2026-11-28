@@ -169,29 +169,72 @@ pub struct StoredArtifact {
     pub meta: Option<ArtifactRecord>,
 }
 
-/// Filesystem-backed artifact store rooted at `<data>/sessions/<root>/artifacts/`.
+#[derive(Clone, Debug)]
+enum ArtifactLayout {
+    /// Traditional session-tree layout: `<data_dir>/sessions/<root>/artifacts/`.
+    SessionsDir(PathBuf),
+    /// Fixed artifact directory (e.g. `.hrn/tabs/<tab_id>/artifacts/`).
+    FixedRoot(PathBuf),
+}
+
+/// Filesystem-backed artifact store rooted either at `<data>/sessions/<root>/artifacts/`
+/// ([`ArtifactStore::new`]) or at a fixed directory ([`ArtifactStore::at_root`] /
+/// [`ArtifactStore::for_tab`]).
 #[derive(Clone, Debug)]
 pub struct ArtifactStore {
-    data_dir: PathBuf,
+    layout: ArtifactLayout,
 }
 
 impl ArtifactStore {
     /// Create a store rooted under `data_dir` (artifacts live at `<data_dir>/sessions/<root>/artifacts/`).
+    #[must_use]
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            layout: ArtifactLayout::SessionsDir(data_dir),
+        }
     }
 
-    /// The configured data directory.
+    /// Create a store writing directly into `root_dir` regardless of the `root` session argument
+    /// (useful for fixed per-tab directories such as `.hrn/tabs/<tab_id>/artifacts/`).
+    #[must_use]
+    pub fn at_root(root_dir: PathBuf) -> Self {
+        Self {
+            layout: ArtifactLayout::FixedRoot(root_dir),
+        }
+    }
+
+    /// Create a per-tab artifact store rooted at `<base_dir>/tabs/<sanitized_tab_id>/artifacts/`.
+    #[must_use]
+    pub fn for_tab(base_dir: &Path, tab_id: &str) -> Self {
+        Self::at_root(
+            base_dir
+                .join("tabs")
+                .join(sanitize_segment(tab_id))
+                .join("artifacts"),
+        )
+    }
+
+    /// The configured base or root directory.
+    #[must_use]
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        match &self.layout {
+            ArtifactLayout::SessionsDir(dir) | ArtifactLayout::FixedRoot(dir) => dir,
+        }
     }
 
-    /// Directory holding artifacts for `root`: `<data>/sessions/<root>/artifacts`.
+    /// Directory holding artifacts for `root`.
+    ///
+    /// Returns `<data>/sessions/<root>/artifacts` for [`ArtifactStore::new`], or the fixed
+    /// directory configured via [`ArtifactStore::at_root`] / [`ArtifactStore::for_tab`].
+    #[must_use]
     pub fn artifacts_dir(&self, root: &str) -> PathBuf {
-        self.data_dir
-            .join("sessions")
-            .join(sanitize_segment(root))
-            .join("artifacts")
+        match &self.layout {
+            ArtifactLayout::SessionsDir(data_dir) => data_dir
+                .join("sessions")
+                .join(sanitize_segment(root))
+                .join("artifacts"),
+            ArtifactLayout::FixedRoot(root_dir) => root_dir.clone(),
+        }
     }
 
     /// Path to `<id>.md` (final output) for `root`.
@@ -517,6 +560,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn at_root_and_for_tab_store_artifacts_in_fixed_directory() {
+        let dir = temp_dir("tab");
+        let tab_store = ArtifactStore::for_tab(&dir, "tab/01 main");
+        assert!(
+            tab_store
+                .data_dir()
+                .ends_with(Path::new("tabs/tab_01_main/artifacts"))
+        );
+
+        let md = tab_store
+            .write_output(
+                "ignored-root",
+                "scout",
+                "# Findings",
+                Some(&json!({"ok": true})),
+            )
+            .expect("write tab output");
+        assert_eq!(md, tab_store.data_dir().join("scout.md"));
+        assert_eq!(
+            tab_store.read_md("other-root", "scout").unwrap().as_deref(),
+            Some("# Findings")
+        );
+        assert_eq!(
+            tab_store.read_json("other-root", "scout").unwrap(),
+            Some(json!({"ok": true}))
+        );
+        let listed = tab_store.list_for_root("tab_01_main").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "scout");
+        // Fixed-root stores do not participate in `<data_dir>/sessions/*` orphan pruning.
+        assert!(tab_store.scan_orphans(&[]).unwrap().is_empty());
+        assert_eq!(tab_store.prune_orphans(&[]).unwrap(), 0);
+
+        let custom = ArtifactStore::at_root(dir.join("custom-artifacts"));
+        let patch = custom
+            .write_patch("any", "worker", "diff --git a/x b/x\n")
+            .expect("write custom patch");
+        assert_eq!(patch, dir.join("custom-artifacts/worker.patch"));
+        assert_eq!(
+            custom.read_patch("any", "worker").unwrap().as_deref(),
+            Some("diff --git a/x b/x\n")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 // ===== merged from artifacts_gc.rs =====
@@ -612,7 +702,9 @@ impl ArtifactStore {
         &self,
         live_session_ids: &[String],
     ) -> Result<Option<(PathBuf, HashSet<String>)>> {
-        let data_dir = self.data_dir();
+        let ArtifactLayout::SessionsDir(data_dir) = &self.layout else {
+            return Ok(None);
+        };
         if !data_dir.exists() {
             return Ok(None);
         }

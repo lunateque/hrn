@@ -239,7 +239,7 @@ pub fn load_session_attribution(
 }
 
 /// Normalize a tool path argument or diff header path relative to `cwd` using forward slashes.
-/// Returns `None` for internal URL schemes (`cfg://`, `out://`, ...) or paths escaping `cwd`.
+/// Returns `None` for internal URL schemes (`local://`, `out://`, ...) or paths escaping `cwd`.
 pub fn normalize_rel_path(cwd: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || UrlRouter::split(trimmed).is_some() {

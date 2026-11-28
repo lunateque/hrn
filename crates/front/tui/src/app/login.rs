@@ -1,7 +1,7 @@
 //! `/login`, `/logout`, and `/setup` TUI workflows: in-TUI OAuth/device-code flows, redirect URL
 //! completion, probed API-key submission, credential logout, and the 3-step onboarding wizard.
 
-use super::App;
+use super::{App, Overlay};
 use crate::login::{LoginAction, LoginView};
 use crate::logout::{LogoutAction, LogoutView};
 use crate::port::{LoginOutcome, LoginSubmission, LoginUiEvent};
@@ -97,7 +97,10 @@ impl App {
             .cloned()
         {
             let start_id = choice.is_oauth.then(|| choice.id.clone());
-            self.login = Some(LoginView::for_provider(providers, choice));
+            self.open_overlay(Overlay::Login {
+                view: Box::new(LoginView::for_provider(providers, choice)),
+                return_to_setup: None,
+            });
             if let Some(id) = start_id {
                 self.start_oauth_login(&id);
             }
@@ -114,18 +117,53 @@ impl App {
         }
     }
 
+    fn login_mut(&mut self) -> Option<&mut LoginView> {
+        match &mut self.overlay {
+            Some(Overlay::Login { view, .. }) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn close_login_overlay(&mut self, refresh_setup_only: bool) {
+        let return_to_setup = match self.overlay.take() {
+            Some(Overlay::Login {
+                return_to_setup, ..
+            }) => return_to_setup,
+            other => {
+                self.overlay = other;
+                None
+            }
+        };
+        if let Some(mut setup) = return_to_setup {
+            if refresh_setup_only {
+                setup.refresh_info(self.backend.setup_info());
+            }
+            self.overlay = Some(Overlay::Setup(setup));
+        }
+    }
+
     fn open_login_picker(&mut self) {
         let providers = self.backend.login_providers();
         if providers.is_empty() {
             self.notice(Level::Warn, "no login providers available in this backend");
             return;
         }
-        self.login = Some(LoginView::new(providers));
+        let return_to_setup = match self.overlay.take() {
+            Some(Overlay::Setup(setup)) => Some(setup),
+            other => {
+                self.overlay = other;
+                None
+            }
+        };
+        self.open_overlay(Overlay::Login {
+            view: Box::new(LoginView::new(providers)),
+            return_to_setup,
+        });
     }
 
     fn start_oauth_login(&mut self, provider_id: &str) {
         if is_blocked_google_oauth(provider_id) {
-            if let Some(login) = &mut self.login {
+            if let Some(login) = self.login_mut() {
                 login.on_event(&LoginUiEvent::Finished(Err(
                     "Google / Antigravity OAuth is blocked by ToS guard".to_owned(),
                 )));
@@ -133,7 +171,7 @@ impl App {
             return;
         }
         if let Err(err) = self.backend.start_login(provider_id)
-            && let Some(login) = &mut self.login
+            && let Some(login) = self.login_mut()
         {
             login.on_event(&LoginUiEvent::Finished(Err(err.to_string())));
         }
@@ -150,17 +188,17 @@ impl App {
     fn submit_modal_login(&mut self, submission: LoginSubmission) {
         match self.backend.start_key_login(submission) {
             Ok(Some(outcome)) => {
-                self.login = None;
+                self.close_login_overlay(false);
                 self.apply_login_outcome(outcome);
             }
             Ok(None) => {
-                if let Some(login) = &mut self.login {
+                if let Some(login) = self.login_mut() {
                     login.set_validating("Validating API key…");
                 }
             }
             Err(err) => {
                 // Keep the modal open on key entry with the sanitized error so the user can retry.
-                if let Some(login) = &mut self.login {
+                if let Some(login) = self.login_mut() {
                     login.set_form_error(err.to_string());
                 } else {
                     self.notice(Level::Error, err.to_string());
@@ -180,7 +218,7 @@ impl App {
         }
         self.flash(format!("logged in · {}", outcome.provider));
         self.notice(Level::Info, outcome.summary);
-        if let Some(setup) = &mut self.setup {
+        if let Some(Overlay::Setup(setup)) = &mut self.overlay {
             setup.refresh_and_advance(self.backend.setup_info());
         }
     }
@@ -189,61 +227,59 @@ impl App {
         match event {
             LoginUiEvent::Finished(Ok(outcome)) => {
                 self.backend.finish_login();
-                self.login = None;
+                self.close_login_overlay(false);
                 self.apply_login_outcome(outcome);
             }
             LoginUiEvent::ProbeFailed(err) => {
-                if let Some(login) = &mut self.login {
+                if let Some(login) = self.login_mut() {
                     login.set_form_error(err);
                 } else {
                     self.notice(Level::Error, err);
                 }
             }
             LoginUiEvent::Finished(Err(err)) => {
-                if let Some(login) = &mut self.login {
+                if let Some(login) = self.login_mut() {
                     login.on_event(&LoginUiEvent::Finished(Err(err)));
                 } else {
                     self.notice(Level::Error, err);
                 }
             }
             other => {
-                if let Some(login) = &mut self.login {
+                if let Some(login) = self.login_mut() {
                     login.on_event(&other);
                 }
             }
         }
     }
 
-    pub(super) fn login_key(&mut self, key: KeyEvent, burst: bool) -> bool {
-        let Some(login) = &mut self.login else {
-            return false;
+    pub(super) fn login_key(&mut self, key: KeyEvent, burst: bool) {
+        let Some(login) = self.login_mut() else {
+            return;
         };
         match login.key_with_burst(key, burst) {
             LoginAction::Stay => {}
-            LoginAction::Close => {
-                self.login = None;
-                if let Some(setup) = &mut self.setup {
-                    setup.refresh_info(self.backend.setup_info());
-                }
-            }
+            LoginAction::Close => self.close_login_overlay(true),
             LoginAction::StartOAuth(provider) => self.start_oauth_login(&provider),
             LoginAction::SubmitCode(code) => {
                 if let Err(err) = self.backend.submit_login_code(&code)
-                    && let Some(login) = &mut self.login
+                    && let Some(login) = self.login_mut()
                 {
                     login.on_event(&LoginUiEvent::Finished(Err(err.to_string())));
                 }
             }
             LoginAction::CancelOAuth => {
                 self.backend.cancel_login();
-                if self.login.as_ref().is_some_and(LoginView::is_oauth_active) {
-                    self.login = None;
+                let oauth_active = matches!(
+                    self.overlay,
+                    Some(Overlay::Login { ref view, .. }) if view.is_oauth_active()
+                );
+                if oauth_active {
+                    self.close_login_overlay(true);
                 }
                 self.flash("login cancelled");
             }
             LoginAction::Submit(sub) => self.submit_modal_login(sub),
         }
-        true
     }
 
     pub(super) fn handle_logout(&mut self, arg: Option<&str>) {
@@ -263,21 +299,23 @@ impl App {
                 );
                 return;
             };
-            self.logout = Some(LogoutView::confirm_single(choice));
+            self.open_overlay(Overlay::Logout(Box::new(LogoutView::confirm_single(
+                choice,
+            ))));
             return;
         }
-        self.logout = Some(LogoutView::new(choices));
+        self.open_overlay(Overlay::Logout(Box::new(LogoutView::new(choices))));
     }
 
-    pub(super) fn logout_key(&mut self, key: KeyEvent) -> bool {
-        let Some(view) = &mut self.logout else {
-            return false;
+    pub(super) fn logout_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Logout(view)) = &mut self.overlay else {
+            return;
         };
         match view.key(key) {
             LogoutAction::Stay => {}
-            LogoutAction::Close => self.logout = None,
+            LogoutAction::Close => self.close_overlay(),
             LogoutAction::Confirm(provider) => {
-                self.logout = None;
+                self.close_overlay();
                 match self.backend.logout_provider(&provider) {
                     Ok(summary) => {
                         self.context_window = self.backend.context_window(&self.settings.model);
@@ -288,21 +326,20 @@ impl App {
                 }
             }
         }
-        true
     }
 
     pub(super) fn handle_setup(&mut self) {
         let info = self.backend.setup_info();
-        self.setup = Some(SetupWizardView::new(info));
+        self.open_overlay(Overlay::Setup(Box::new(SetupWizardView::new(info))));
     }
 
-    pub(super) fn setup_key(&mut self, key: KeyEvent) -> bool {
-        let Some(view) = &mut self.setup else {
-            return false;
+    pub(super) fn setup_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Setup(view)) = &mut self.overlay else {
+            return;
         };
         match view.key(key) {
             SetupAction::Stay => {}
-            SetupAction::Close => self.setup = None,
+            SetupAction::Close => self.close_overlay(),
             SetupAction::OpenLogin => self.open_login_picker(),
             SetupAction::SetDefaultRole(alias) => match self.backend.assign_role("default", &alias)
             {
@@ -310,43 +347,42 @@ impl App {
                     self.backend.pull_goal(&mut self.settings);
                     self.context_window = self.backend.context_window(&self.settings.model);
                     self.notice(Level::Info, report);
-                    if let Some(setup) = &mut self.setup {
+                    if let Some(Overlay::Setup(setup)) = &mut self.overlay {
                         setup.refresh_info(self.backend.setup_info());
                         setup.advance_to(SetupStep::Theme);
                     }
                 }
                 Err(err) => {
-                    if let Some(setup) = &mut self.setup {
+                    if let Some(Overlay::Setup(setup)) = &mut self.overlay {
                         setup.set_error(err.to_string());
                     }
                 }
             },
             SetupAction::ApplyTheme(theme_name) => {
                 if let Some(problem) = theme::install_or_default(Some(&theme_name)) {
-                    if let Some(setup) = &mut self.setup {
+                    if let Some(Overlay::Setup(setup)) = &mut self.overlay {
                         setup.set_error(problem);
                     }
-                    return true;
+                    return;
                 }
                 self.flow.replay = true;
                 match self.backend.apply_setup_theme(&theme_name) {
                     Ok(msg) => {
-                        self.setup = None;
+                        self.close_overlay();
                         self.flash(format!("setup complete · theme {theme_name}"));
                         self.notice(Level::Info, msg);
                     }
                     Err(err) => {
-                        if let Some(setup) = &mut self.setup {
+                        if let Some(Overlay::Setup(setup)) = &mut self.overlay {
                             setup.set_error(err.to_string());
                         }
                     }
                 }
             }
             SetupAction::Finish => {
-                self.setup = None;
+                self.close_overlay();
                 self.flash("setup complete");
             }
         }
-        true
     }
 }

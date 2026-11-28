@@ -14,7 +14,6 @@ mod conflicts;
 mod dir_tree;
 mod edit_flags;
 mod edit_ladder;
-pub mod eval_flags;
 mod find;
 mod fs_edit;
 mod fs_read;
@@ -53,9 +52,6 @@ pub use checkpoint::{Change, Checkpoints, Kind, Restored, Snapshot};
 pub use conflicts::{read as conflict_read, write as conflict_write};
 pub use edit_flags::{EditModeHint, match_generated_glob, parse_toml_to_json};
 pub use edit_ladder::DEFAULT_FUZZY_THRESHOLD;
-pub use eval_flags::{
-    DEFAULT_EVAL_MAX_CONCURRENCY, DynamicToolLookup, EvalDynamicToolsSlot, EvalRuntimeHints,
-};
 pub use find::{Chunk, FindOpts, Prefilter, prefilter};
 pub use fs_edit::{
     EditOpts, check_generated_guard, edit_file_sync, edit_file_sync_with_opts, unified_diff,

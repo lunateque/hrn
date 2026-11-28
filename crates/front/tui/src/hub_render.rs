@@ -366,7 +366,7 @@ fn format_roster_row(
         Span::styled(tail_trunc, theme::muted()),
     ];
     if is_sel {
-        pad_selection(&mut spans, width);
+        crate::list_util::pad_selected_row(&mut spans, width);
     }
     Line::from(spans)
 }
@@ -411,17 +411,7 @@ fn format_activity_row(
         Span::styled(body_trunc, theme::muted()),
     ];
     if is_sel {
-        pad_selection(&mut spans, width);
+        crate::list_util::pad_selected_row(&mut spans, width);
     }
     Line::from(spans)
-}
-
-fn pad_selection(spans: &mut Vec<Span<'static>>, width: usize) {
-    let used: usize = spans.iter().map(Span::width).sum();
-    if width > used {
-        spans.push(Span::raw(" ".repeat(width - used)));
-    }
-    for span in spans.iter_mut() {
-        span.style = span.style.bg(theme::SELECTED_BG);
-    }
 }

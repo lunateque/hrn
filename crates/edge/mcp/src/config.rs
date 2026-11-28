@@ -1,5 +1,4 @@
-//! MCP server configuration types and `.mcp.json` / `.harness/mcp.json` / omp `mcp.json`
-//! auto-discovery.
+//! MCP server configuration types and `.mcp.json` / `.harness/mcp.json` auto-discovery.
 
 use hrn_kernel::{HrnError, Result, WorkspaceFs};
 use serde::Deserialize;
@@ -126,9 +125,6 @@ struct RawJsonServer {
     deny_tools: Vec<String>,
     #[serde(rename = "timeoutSecs", alias = "timeout_secs", default)]
     timeout_secs: Option<u64>,
-    /// omp spelling: milliseconds.
-    #[serde(default)]
-    timeout: Option<u64>,
     #[serde(rename = "autoApprove", alias = "auto_approve", default)]
     auto_approve: Option<bool>,
     #[serde(rename = "readOnly", alias = "read_only", default)]
@@ -160,49 +156,23 @@ fn expand_env_str(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String 
     out
 }
 
-/// How a secret-bearing value (`env`, `headers`) is resolved.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dialect {
-    /// `${VAR}` expansion only.
-    Hrn,
-    /// Also omp's rule: a value that is exactly the name of a set, non-empty environment variable
-    /// is replaced by that variable's value (`"TOKEN": "TOKEN"` copies it from the shell), so the
-    /// file itself holds no secret.
-    Omp,
-}
-
-fn expand_value(raw: &str, dialect: Dialect, lookup: &dyn Fn(&str) -> Option<String>) -> String {
-    let expanded = expand_env_str(raw, lookup);
-    if dialect == Dialect::Omp
-        && let Some(val) = lookup(expanded.trim()).filter(|v| !v.is_empty())
-    {
-        return val;
-    }
-    expanded
-}
-
 fn expand_map(
     map: BTreeMap<String, String>,
-    dialect: Dialect,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, String> {
     map.into_iter()
-        .map(|(k, v)| {
-            let v = expand_value(&v, dialect, lookup);
-            (k, v)
-        })
+        .map(|(k, v)| (k, expand_env_str(&v, lookup)))
         .collect()
 }
 
 /// Parse a standard `.mcp.json` / `.harness/mcp.json` document into [`McpServerConfig`] entries.
 pub fn parse_mcp_json(text: &str, source: &str) -> Result<Vec<McpServerConfig>> {
-    parse_mcp_json_with_env(text, source, Dialect::Hrn, &|k| std::env::var(k).ok())
+    parse_mcp_json_with_env(text, source, &|k| std::env::var(k).ok())
 }
 
 fn parse_mcp_json_with_env(
     text: &str,
     source: &str,
-    dialect: Dialect,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<McpServerConfig>> {
     let raw: RawMcpJson = serde_json::from_str(text)
@@ -228,11 +198,11 @@ fn parse_mcp_json_with_env(
                     .cwd
                     .filter(|c| !c.trim().is_empty())
                     .map(|c| PathBuf::from(expand_env_str(&c, lookup))),
-                env: expand_map(entry.env, dialect, lookup),
+                env: expand_map(entry.env, lookup),
             },
             (None, Some(url)) => McpTransport::Http {
                 url: expand_env_str(&url, lookup),
-                headers: expand_map(entry.headers, dialect, lookup),
+                headers: expand_map(entry.headers, lookup),
                 header_envs: entry.header_envs,
             },
             (Some(_), Some(_)) => {
@@ -257,11 +227,7 @@ fn parse_mcp_json_with_env(
             enabled,
             allow_tools: entry.allow_tools,
             deny_tools: entry.deny_tools,
-            timeout_secs: entry
-                .timeout_secs
-                .or_else(|| entry.timeout.map(|ms| ms.div_ceil(1000)))
-                .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                .max(1),
+            timeout_secs: entry.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
             auto_approve: entry.auto_approve.unwrap_or(true),
             read_only: entry.read_only.unwrap_or(false),
             source: source.to_owned(),
@@ -272,11 +238,10 @@ fn parse_mcp_json_with_env(
 
 /// Merge MCP servers from all sources in precedence order (lowest -> highest):
 ///
-/// 1. `~/.omp/agent/mcp.json` (oh-my-pi's file, a fallback so its servers work unchanged)
-/// 2. `~/.harness/mcp.json`
-/// 3. `[[mcp]]` entries from `config.toml`
-/// 4. `<cwd>/.mcp.json`
-/// 5. `<cwd>/.harness/mcp.json`
+/// 1. `~/.harness/mcp.json`
+/// 2. `[[mcp]]` entries from `config.toml`
+/// 3. `<cwd>/.mcp.json`
+/// 4. `<cwd>/.harness/mcp.json`
 ///
 /// Parse warnings for optional JSON files are returned alongside the merged server list instead
 /// of aborting startup.
@@ -289,21 +254,11 @@ pub fn discover_mcp_configs(
     let mut warnings = Vec::new();
 
     if let Some(home) = fs.home_dir() {
-        let omp_json = home.join(".omp").join("agent").join("mcp.json");
-        load_optional_json(
-            fs,
-            &omp_json,
-            "~/.omp/agent/mcp.json",
-            Dialect::Omp,
-            &mut merged,
-            &mut warnings,
-        );
         let global_json = home.join(".harness").join("mcp.json");
         load_optional_json(
             fs,
             &global_json,
             "~/.harness/mcp.json",
-            Dialect::Hrn,
             &mut merged,
             &mut warnings,
         );
@@ -314,21 +269,13 @@ pub fn discover_mcp_configs(
     }
 
     let project_mcp = cwd.join(".mcp.json");
-    load_optional_json(
-        fs,
-        &project_mcp,
-        ".mcp.json",
-        Dialect::Hrn,
-        &mut merged,
-        &mut warnings,
-    );
+    load_optional_json(fs, &project_mcp, ".mcp.json", &mut merged, &mut warnings);
 
     let project_hrn = cwd.join(".harness").join("mcp.json");
     load_optional_json(
         fs,
         &project_hrn,
         ".harness/mcp.json",
-        Dialect::Hrn,
         &mut merged,
         &mut warnings,
     );
@@ -340,22 +287,18 @@ fn load_optional_json(
     fs: &dyn WorkspaceFs,
     path: &Path,
     source_label: &str,
-    dialect: Dialect,
     merged: &mut BTreeMap<String, McpServerConfig>,
     warnings: &mut Vec<String>,
 ) {
     match fs.read_to_string(path) {
-        Ok(Some(text)) => {
-            match parse_mcp_json_with_env(&text, source_label, dialect, &|k| std::env::var(k).ok())
-            {
-                Ok(servers) => {
-                    for s in servers {
-                        merged.insert(s.name.clone(), s);
-                    }
+        Ok(Some(text)) => match parse_mcp_json(&text, source_label) {
+            Ok(servers) => {
+                for s in servers {
+                    merged.insert(s.name.clone(), s);
                 }
-                Err(err) => warnings.push(err.to_string()),
             }
-        }
+            Err(err) => warnings.push(err.to_string()),
+        },
         Ok(None) => {}
         Err(err) => warnings.push(format!("cannot read `{source_label}`: {err}")),
     }
@@ -391,8 +334,7 @@ mod tests {
             "API_KEY" => Some("k123".to_owned()),
             _ => None,
         };
-        let list =
-            parse_mcp_json_with_env(json, ".mcp.json", Dialect::Hrn, &lookup).expect("parse");
+        let list = parse_mcp_json_with_env(json, ".mcp.json", &lookup).expect("parse");
         assert_eq!(list.len(), 2);
 
         let local = list.iter().find(|s| s.name == "local").expect("local");
@@ -415,31 +357,6 @@ mod tests {
         assert!(remote.allows_tool("search"));
         assert!(!remote.allows_tool("delete"));
         assert!(!remote.allows_tool("other"));
-    }
-
-    #[test]
-    fn omp_file_resolves_env_names_and_millisecond_timeouts() {
-        let json = r#"{
-            "mcpServers": {
-                "tg": {
-                    "type": "stdio",
-                    "command": "npx",
-                    "env": { "API_ID": "API_ID", "UNSET": "UNSET", "LIT": "x", "D": "${NOPE:-dflt}" },
-                    "timeout": 120000
-                }
-            }
-        }"#;
-        let lookup = |k: &str| (k == "API_ID").then(|| "42".to_owned());
-        let list = parse_mcp_json_with_env(json, "omp", Dialect::Omp, &lookup).expect("parse");
-        let tg = list.first().expect("tg");
-        assert_eq!(tg.timeout_secs, 120);
-        let McpTransport::Stdio { env, .. } = &tg.transport else {
-            unreachable!("omp stdio entry parsed as stdio");
-        };
-        assert_eq!(env.get("API_ID").map(String::as_str), Some("42"));
-        assert_eq!(env.get("UNSET").map(String::as_str), Some("UNSET"));
-        assert_eq!(env.get("LIT").map(String::as_str), Some("x"));
-        assert_eq!(env.get("D").map(String::as_str), Some("dflt"));
     }
 
     #[test]

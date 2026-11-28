@@ -9,7 +9,6 @@ mod auto_probe;
 mod blobs;
 mod rooms;
 mod server;
-mod ws_server;
 
 pub use auto::{AutoRelay, AutoRelayMode, cloudflared_available, parse_trycloudflare_url};
 

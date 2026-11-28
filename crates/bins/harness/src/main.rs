@@ -2,7 +2,6 @@
 //! exposes the interactive chat (the default), the headless `exec`, `sessions`, and `config`.
 
 mod auth;
-mod auth_agy;
 mod auth_input;
 mod chat;
 mod chat_info;
@@ -19,7 +18,6 @@ mod daemon;
 mod dispatch_sync;
 mod doctor;
 mod dry_balance;
-mod eval_host;
 mod exec;
 mod export;
 mod external;
@@ -30,11 +28,8 @@ mod import_cmd;
 mod logout;
 mod main_dispatch;
 mod mcp;
-mod mcp_urls;
 mod models;
 mod modules;
-mod omp_config;
-mod omp_import;
 mod paths;
 mod probe;
 mod promptstats;
@@ -42,11 +37,12 @@ mod remote;
 mod remote_web;
 mod resume;
 mod roles;
-mod rpc;
+mod session_hub;
 mod session_lock;
 mod settings_schema;
 mod setup;
 mod setup_wizard;
+#[cfg(feature = "collab")]
 mod share;
 mod stats;
 mod task_isolation;
@@ -62,18 +58,19 @@ mod worktree;
 #[cfg(test)]
 mod compaction_native_tests;
 #[cfg(test)]
+#[cfg(feature = "collab")]
 mod share_collab_tests;
 
 use clap::Parser;
-use cli::{AuthCommand, ChatArgs, Cli, Command, ServeArgs, ServeMode, UsageCommand};
+use cli::{AuthCommand, ChatArgs, Cli, Command, UsageCommand};
 use config::Config;
 use config_layers::{LayerInput, MergedConfig};
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{Result, WorkspaceFs};
 use main_dispatch::{
     commit_command, config_subcommand, dispatch_remote, dry_balance_command, gc_command,
-    git_command, mcp_command, models_command, providers_command, sessions_command, stats_command,
-    update_command, worktree_command,
+    git_command, mcp_command, models_command, sessions_command, stats_command, update_command,
+    worktree_command,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -196,13 +193,10 @@ fn apply_no_session(command: Option<Command>, no_session: bool) -> Result<Comman
         }
         match &mut command {
             Command::Chat(args) => {
-                if args.restore.is_some()
-                    || args.from_claude.is_some()
-                    || args.from_codex.is_some()
-                    || args.from_omp.is_some()
+                if args.restore.is_some() || args.from_claude.is_some() || args.from_codex.is_some()
                 {
                     return Err(hrn_kernel::HrnError::Config(
-                        "--restore, --from-claude, --from-codex, and --from-omp cannot be combined with --no-session".to_owned(),
+                        "--restore, --from-claude, and --from-codex cannot be combined with --no-session".to_owned(),
                     ));
                 }
                 args.no_session = true;
@@ -219,28 +213,6 @@ fn apply_no_session(command: Option<Command>, no_session: bool) -> Result<Comman
         }
     }
     Ok(command)
-}
-
-/// `--mode rpc|rpc-ui|acp`: the same servers the `rpc`/`rpc-ui`/`acp` subcommands run.
-async fn serve_mode(
-    mode: ServeMode,
-    overlays: &[PathBuf],
-    approval_override: Option<hrn_kernel::PermissionMode>,
-    args: ServeArgs,
-) -> Result<ExitCode> {
-    let (mut cfg, mut input, merged, global, discovered) =
-        wiring::load_config_with_discovery(overlays).await?;
-    cfg.apply_output_default(&merged, false);
-    if let Some(m) = approval_override {
-        cfg.approval_mode = m;
-    }
-    crate::config::apply_prompt_flags(&mut cfg, &args);
-    crate::config::apply_no_lsp(&mut cfg, Some(&mut input), args.no_lsp);
-    match mode {
-        ServeMode::Rpc => rpc::serve(&cfg, input, merged, global, args, false, discovered).await,
-        ServeMode::RpcUi => rpc::serve(&cfg, input, merged, global, args, true, discovered).await,
-        ServeMode::Acp => rpc::serve_acp(&cfg, input, merged, global, args, discovered).await,
-    }
 }
 
 /// The interactive chat: load the layered config, apply launch source flags, start the TUI.
@@ -306,11 +278,10 @@ fn apply_continue_flag(command: Command, continue_session: bool) -> Result<Comma
                 && (args.resume.is_some()
                     || args.restore.is_some()
                     || args.from_claude.is_some()
-                    || args.from_codex.is_some()
-                    || args.from_omp.is_some())
+                    || args.from_codex.is_some())
             {
                 return Err(hrn_kernel::HrnError::Config(
-                    "--continue cannot be combined with --resume, --restore, --from-claude, --from-codex, or --from-omp"
+                    "--continue cannot be combined with --resume, --restore, --from-claude, or --from-codex"
                         .to_owned(),
                 ));
             }
@@ -324,9 +295,6 @@ fn apply_continue_flag(command: Command, continue_session: bool) -> Result<Comma
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let approval_override = cli.approval_mode_override();
-    if let Some(mode) = cli.mode {
-        return serve_mode(mode, &cli.config, approval_override, cli.serve).await;
-    }
     let command = apply_no_session(cli.command, cli.no_session)?;
     let command = apply_continue_flag(command, cli.continue_session)?;
     match command {
@@ -339,7 +307,6 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Gc(args) => gc_command(&cli.config, &args)?,
         Command::Stats => stats_command(&cli.config)?,
         Command::Models => models_command(&cli.config).await?,
-        Command::Providers { command } => providers_command(&command)?,
         Command::Usage { command } => match command {
             None => usage::run(&auth_location()?).await?,
             Some(UsageCommand::Accounts) => usage::accounts(&auth_location()?)?,
@@ -377,21 +344,14 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let input = layer_input(&cli.config, &dir)?;
             promptstats::command(&input, cwd, fixture)?;
         }
-        Command::Rpc(args) => {
-            return serve_mode(ServeMode::Rpc, &cli.config, approval_override, args).await;
-        }
-        Command::RpcUi(args) => {
-            return serve_mode(ServeMode::RpcUi, &cli.config, approval_override, args).await;
-        }
-        Command::Acp(args) => {
-            return serve_mode(ServeMode::Acp, &cli.config, approval_override, args).await;
-        }
         Command::External(args) => return external::run(args).await,
         Command::Daemon { listen } => daemon_command(&cli.config, &listen).await?,
         Command::Attach { target } => {
             daemon::attach(&target, &run_file_location()?, &remote_hosts_location()?).await?;
         }
+        #[cfg(feature = "collab")]
         Command::Share(args) => dispatch_share(&cli.config, &args).await?,
+        #[cfg(feature = "collab")]
         Command::Join(args) => dispatch_join(&cli.config, &args).await?,
         Command::Worktree { command } => worktree_command(command).await?,
         Command::Remote { command } => dispatch_remote(&cli.config, command).await?,
@@ -404,12 +364,14 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(feature = "collab")]
 async fn dispatch_share(config_overlays: &[PathBuf], args: &cli::ShareArgs) -> Result<()> {
     let (cfg, ..) = load_config(config_overlays)?;
     let store = wiring::open_store(&database_location()?, false)?;
     share::run_cli(store.as_ref(), &cfg, &std::env::current_dir()?, args).await
 }
 
+#[cfg(feature = "collab")]
 async fn dispatch_join(config_overlays: &[PathBuf], args: &cli::JoinArgs) -> Result<()> {
     let (cfg, ..) = load_config(config_overlays)?;
     let store = wiring::open_store(&database_location()?, false)?;

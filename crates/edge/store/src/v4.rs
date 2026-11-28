@@ -238,7 +238,7 @@ impl SqliteStore {
     /// creating or mutating `-shm`/`-wal` sidecars, or touching disk timestamps (used by `hrn gc`
     /// dry-run).
     pub fn open_read_only(path: &std::path::Path) -> Result<Self> {
-        let uri = crate::import::codex::readonly_immutable_uri(path);
+        let uri = crate::tail::readonly_immutable_uri(path);
         let conn = rusqlite::Connection::open_with_flags(
             &uri,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY

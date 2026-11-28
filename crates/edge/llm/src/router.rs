@@ -114,7 +114,6 @@ pub struct LlmRouter {
     pub(crate) oauth: OAuthManager,
     pub(crate) pool: Arc<CredentialPool>,
     pub(crate) overrides: RouterOverrides,
-    pub(crate) agy_runtimes: Arc<Mutex<HashMap<String, crate::router_agy::AgyRuntimeEntry>>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
@@ -131,7 +130,6 @@ impl LlmRouter {
             oauth: self.oauth.clone(),
             pool: Arc::clone(&self.pool),
             overrides: self.overrides.clone(),
-            agy_runtimes: Arc::clone(&self.agy_runtimes),
             cooldowns: Mutex::new(HashMap::new()),
         }
     }
@@ -146,7 +144,6 @@ impl LlmRouter {
             oauth,
             pool,
             overrides: RouterOverrides::default(),
-            agy_runtimes: Arc::new(Mutex::new(HashMap::new())),
             cooldowns: Mutex::new(HashMap::new()),
         })
     }
@@ -182,9 +179,6 @@ impl LlmRouter {
 
     pub(crate) async fn resolve_static_credential(&self, prov: &ProviderEntry) -> Result<String> {
         match prov.auth_mode {
-            AuthMode::Agy => Err(HrnError::Config(
-                "auth_mode = agy delegates credentials to the `agy` CLI runtime".into(),
-            )),
             AuthMode::OauthJson => {
                 let oauth_cfg = prov.oauth.as_ref().ok_or_else(|| {
                     HrnError::Config("auth_mode = oauth_json requires [oauth] table".into())
@@ -252,9 +246,6 @@ impl LlmRouter {
             ProviderKind::Gemini => {
                 crate::gemini::stream(http, prov, model_id, token, req, cancel, sink).await
             }
-            ProviderKind::AgyAcp => Err(HrnError::Config(
-                "provider kind `agy_acp` is dispatched through the ACP runtime".into(),
-            )),
         }
     }
 }
@@ -400,18 +391,7 @@ impl LlmProvider for LlmRouter {
                     &effective_id,
                 );
 
-                let outcome = if prov.kind == ProviderKind::AgyAcp {
-                    self.attempt_agy_candidate(
-                        alias,
-                        &preset.provider,
-                        prov,
-                        &effective_id,
-                        &effective_req,
-                        cancel,
-                        sink,
-                    )
-                    .await
-                } else if let Some(kind) = prov.auth_mode.subscription() {
+                let outcome = if let Some(kind) = prov.auth_mode.subscription() {
                     self.attempt_subscription_pool(
                         alias,
                         prov,
@@ -501,10 +481,8 @@ impl LlmProvider for LlmRouter {
         ProviderCapabilities {
             tools: true,
             thinking: preset.is_none_or(|p| p.reasoning != Some(false)),
-            prompt_cache: prov.is_some_and(|p| {
-                p.prompt_cache
-                    || matches!(p.kind, ProviderKind::OpenaiResponses | ProviderKind::AgyAcp)
-            }),
+            prompt_cache: prov
+                .is_some_and(|p| p.prompt_cache || p.kind == ProviderKind::OpenaiResponses),
             context_window,
             max_context_window: max_window,
         }

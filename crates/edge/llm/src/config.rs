@@ -23,8 +23,6 @@ pub enum ProviderKind {
     Anthropic,
     /// Official Gemini Developer API (`generativelanguage.googleapis.com`).
     Gemini,
-    /// Official Antigravity CLI over ACP v1 (`agy acp --stdio`) + loopback MCP bridge.
-    AgyAcp,
 }
 
 /// Authentication mechanism for a provider.
@@ -47,8 +45,6 @@ pub enum AuthMode {
     /// Kimi Code subscription login (`hrn login kimi-code`); `/coding/v1` transport.
     #[serde(alias = "kimi-code")]
     KimiCode,
-    /// Antigravity CLI managed subscription authentication (`hrn login agy`); `agy_acp` only.
-    Agy,
 }
 
 impl AuthMode {
@@ -58,7 +54,7 @@ impl AuthMode {
             Self::Claude => Some(Subscription::Claude),
             Self::Chatgpt => Some(Subscription::Chatgpt),
             Self::KimiCode => Some(Subscription::KimiCode),
-            Self::Default | Self::ApiKey | Self::Bearer | Self::OauthJson | Self::Agy => None,
+            Self::Default | Self::ApiKey | Self::Bearer | Self::OauthJson => None,
         }
     }
 }
@@ -80,7 +76,7 @@ pub struct ProviderEntry {
     #[serde(default)]
     pub token_envs: Vec<String>,
     /// Dotenv file consulted for `token_env` when the process environment does not set it
-    /// (omp's `~/.omp/agent/.env`).
+    /// (e.g. `~/.harness/.env`).
     pub env_file: Option<String>,
     /// File path carrying the API key/token (never a consumer CLI store); for a subscription
     /// mode, the credential file written by `hrn login`.
@@ -101,9 +97,6 @@ pub struct ProviderEntry {
     pub api_format: KimiApiFormat,
     /// Request timeout in seconds (default 180).
     pub timeout_secs: Option<u64>,
-    /// Antigravity CLI (`agy_acp`) provider settings.
-    #[serde(default)]
-    pub agy: crate::agy_acp::AgyProviderConfig,
 }
 
 impl ProviderEntry {
@@ -124,7 +117,6 @@ impl ProviderEntry {
             ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => "https://api.openai.com/v1",
             ProviderKind::Anthropic => "https://api.anthropic.com",
             ProviderKind::Gemini => "https://generativelanguage.googleapis.com",
-            ProviderKind::AgyAcp => "acp://stdio",
         }
     }
 
@@ -190,22 +182,21 @@ pub struct ModelPreset {
     pub id: String,
     /// Optional default thinking effort for this preset.
     pub thinking: Option<ThinkingLevel>,
-    /// omp's `thinking: { efforts, defaultLevel, effortBudgets }`: the levels this model
-    /// accepts, what `auto` resolves to, and the per-level reasoning token budgets.
+    /// Supported thinking efforts, `auto` default level, and per-level reasoning token budgets.
     #[serde(default)]
     pub thinking_budgets: Option<hrn_kernel::ThinkingBudgets>,
     /// Context window size in tokens (default `200_000`).
     pub context_window: Option<u64>,
-    /// Optional extended context ceiling (omp `maxContextWindow`, consumed by 10d/10e).
+    /// Optional extended context ceiling (`maxContextWindow`).
     #[serde(default)]
     pub max_context_window: Option<u64>,
-    /// Optional target selector for context-overflow promotion (omp `contextPromotionTarget`).
+    /// Optional target selector for context-overflow promotion (`contextPromotionTarget`).
     #[serde(default)]
     pub context_promotion_target: Option<String>,
-    /// Optional maximum output tokens advertised by the model (omp `maxTokens`).
+    /// Optional maximum output tokens advertised by the model (`maxTokens`).
     #[serde(default)]
     pub max_tokens: Option<u32>,
-    /// Display name (omp's `name:`), when it differs from the id.
+    /// Display name, when it differs from the id.
     pub name: Option<String>,
     /// Whether the model reasons; `Some(false)` sends no reasoning effort.
     pub reasoning: Option<bool>,
@@ -229,7 +220,7 @@ pub struct ModelPreset {
     /// Session cache header name sent on requests when `session_id` is set (e.g. `x-grok-conv-id`).
     #[serde(default)]
     pub prompt_cache_session_header: Option<String>,
-    /// Optional per-model stream idle timeout in milliseconds (omp `compat.streamIdleTimeoutMs`).
+    /// Optional per-model stream idle timeout in milliseconds (`compat.streamIdleTimeoutMs`).
     #[serde(default)]
     pub stream_idle_timeout_ms: Option<u64>,
 }
@@ -245,7 +236,7 @@ pub enum RoleStorage {
     Project,
 }
 
-/// Display badge attached to a model or role (omp's `modelTags`).
+/// Display badge attached to a model or role (`modelTags`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ModelTag {
     /// Short badge label shown next to the model or role.
@@ -267,12 +258,12 @@ pub struct LlmConfig {
     pub roles: BTreeMap<String, String>,
     /// Ordered fallback chains keyed by preset alias, role name, or `<provider>/*` wildcard.
     pub fallback_chains: BTreeMap<String, Vec<String>>,
-    /// Display badges keyed by preset alias or role name (omp `modelTags`).
+    /// Display badges keyed by preset alias or role name (`modelTags`).
     #[serde(default)]
     pub model_tags: BTreeMap<String, ModelTag>,
     /// Ordered cycle list (role names or preset aliases) for quick model switching in TUI.
     pub cycle_order: Vec<String>,
-    /// Named role bundles (omp's `modelPresets`): a snapshot of `[roles]` plus a default
+    /// Named role bundles (`modelPresets`): a snapshot of `[roles]` plus a default
     /// thinking level, switched as one unit with `/modelpreset` or `--preset`.
     #[serde(default)]
     pub role_presets: BTreeMap<String, RolePreset>,
@@ -305,21 +296,21 @@ pub struct LlmConfig {
     pub kimi: LlmKimiConfig,
 }
 
-/// One named model-preset bundle: omp's `modelPresets.<name>` = `{ modelRoles,
-/// defaultThinkingLevel }`, applied atomically by `/modelpreset switch`.
+/// One named model-preset bundle (`modelPresets.<name>` = `{ modelRoles, defaultThinkingLevel }`),
+/// applied atomically by `/modelpreset switch`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default, rename_all = "camelCase")]
 pub struct RolePreset {
-    /// omp's `modelRoles`: the role assignments the bundle applies (role -> model selector,
-    /// a `:level` suffix on the default role sets the level too).
+    /// Role assignments the bundle applies (role -> model selector; a `:level` suffix on the
+    /// default role sets the thinking level too).
     #[serde(default)]
     pub model_roles: BTreeMap<String, String>,
-    /// omp's `defaultThinkingLevel`: the thinking level the bundle switches the session to.
+    /// Thinking level the bundle switches the session to.
     #[serde(default)]
     pub default_thinking_level: Option<ThinkingLevel>,
 }
 
-/// Validate the entire `[llm]` section at startup against `ToS` / Antigravity guardrails.
+/// Validate the entire `[llm]` section at startup against `ToS` / outbound guardrails.
 pub fn validate_config(cfg: &LlmConfig) -> Result {
     for (name, prov) in &cfg.providers {
         validate_provider(name, prov)?;
@@ -357,35 +348,6 @@ pub fn validate_config(cfg: &LlmConfig) -> Result {
 
 /// One provider against the guardrails.
 pub(crate) fn validate_provider(name: &str, prov: &ProviderEntry) -> Result {
-    if prov.kind == ProviderKind::AgyAcp {
-        if !matches!(prov.auth_mode, AuthMode::Agy | AuthMode::Default) {
-            return Err(HrnError::Config(format!(
-                "provider `{name}`: kind = \"agy_acp\" only accepts auth_mode = \"agy\""
-            )));
-        }
-        if prov
-            .base_url
-            .as_deref()
-            .is_some_and(|u| !u.trim().is_empty())
-            || prov.token_env.is_some()
-            || !prov.token_envs.is_empty()
-            || prov.env_file.is_some()
-            || prov.token_file.is_some()
-            || prov.oauth.is_some()
-            || !prov.header_envs.is_empty()
-        {
-            return Err(HrnError::Config(format!(
-                "provider `{name}`: kind = \"agy_acp\" delegates authentication and transport to \
-                 the `agy` CLI; remove `base_url`, API keys, headers, and `oauth`"
-            )));
-        }
-        return prov.agy.validate(name);
-    }
-    if prov.auth_mode == AuthMode::Agy {
-        return Err(HrnError::Config(format!(
-            "provider `{name}`: auth_mode = \"agy\" requires kind = \"agy_acp\""
-        )));
-    }
     let base = prov.effective_base_url();
     guard::check_outbound_url(base)?;
     if prov.kind == ProviderKind::Gemini {
@@ -433,10 +395,7 @@ pub(crate) fn validate_preset(alias: &str, preset: &ModelPreset, prov: &Provider
                 "model `{alias}`: price entries must be finite, non-negative numbers"
             )));
         }
-        if prov.auth_mode.subscription().is_some()
-            || prov.kind == ProviderKind::AgyAcp
-            || prov.auth_mode == AuthMode::Agy
-        {
+        if prov.auth_mode.subscription().is_some() {
             return Err(HrnError::Config(format!(
                 "model `{alias}`: a subscription login has no per-token billing; remove `price`"
             )));
@@ -622,51 +581,51 @@ mod tests {
     }
 
     #[test]
-    fn validate_agy_acp_provider_and_preset_invariants() {
-        let valid = ProviderEntry {
-            kind: ProviderKind::AgyAcp,
-            auth_mode: AuthMode::Agy,
+    fn validate_provider_checks_oauth_and_gemini_invariants() {
+        let valid_api = ProviderEntry {
+            kind: ProviderKind::Anthropic,
+            token_env: Some("ANTHROPIC_API_KEY".into()),
             ..ProviderEntry::default()
         };
-        assert!(validate_provider("agy", &valid).is_ok());
+        assert!(validate_provider("anthropic", &valid_api).is_ok());
 
-        let with_key = ProviderEntry {
-            token_env: Some("AGY_KEY".into()),
-            ..valid.clone()
-        };
-        assert!(validate_provider("agy", &with_key).is_err());
-
-        let with_url = ProviderEntry {
-            base_url: Some("https://example.com".into()),
-            ..valid.clone()
-        };
-        assert!(validate_provider("agy", &with_url).is_err());
-
-        let wrong_auth_on_openai = ProviderEntry {
+        let missing_oauth = ProviderEntry {
             kind: ProviderKind::OpenaiChat,
-            auth_mode: AuthMode::Agy,
+            auth_mode: AuthMode::OauthJson,
             ..ProviderEntry::default()
         };
-        assert!(validate_provider("openai", &wrong_auth_on_openai).is_err());
+        assert!(validate_provider("corp", &missing_oauth).is_err());
 
-        let priced = ModelPreset {
-            provider: "agy".into(),
-            id: "claude-sonnet-4-6".into(),
-            price: Some(ModelPrice {
-                input: 3.0,
-                output: 15.0,
-                cache_read: None,
-                cache_write: None,
+        let blocked_client = ProviderEntry {
+            kind: ProviderKind::Anthropic,
+            auth_mode: AuthMode::OauthJson,
+            oauth: Some(OAuthConfig {
+                token_file: "/tmp/hrn-auth/corp.json".into(),
+                token_url: "https://auth.example.com/oauth/token".into(),
+                client_id:
+                    "681255809395-oo8ft2opdrnp9e3pb8hucqhvud1ki36n.apps.googleusercontent.com"
+                        .into(),
+                scope: None,
+                refresh_skew_secs: 300,
+                json_body: false,
             }),
-            ..ModelPreset::default()
+            ..ProviderEntry::default()
         };
-        assert!(validate_preset("agy-sonnet", &priced, &valid).is_err());
+        assert!(validate_provider("blocked", &blocked_client).is_err());
 
-        let free_preset = ModelPreset {
-            provider: "agy".into(),
-            id: "claude-sonnet-4-6".into(),
-            ..ModelPreset::default()
+        let gemini_oauth = ProviderEntry {
+            kind: ProviderKind::Gemini,
+            auth_mode: AuthMode::OauthJson,
+            oauth: Some(OAuthConfig {
+                token_file: "/tmp/hrn-auth/g.json".into(),
+                token_url: "https://auth.example.com/oauth/token".into(),
+                client_id: "custom-client".into(),
+                scope: None,
+                refresh_skew_secs: 300,
+                json_body: false,
+            }),
+            ..ProviderEntry::default()
         };
-        assert!(validate_preset("agy-sonnet", &free_preset, &valid).is_ok());
+        assert!(validate_provider("gemini", &gemini_oauth).is_err());
     }
 }

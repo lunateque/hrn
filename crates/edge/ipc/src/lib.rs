@@ -1,9 +1,10 @@
-//! Loopback multi-agent HTTP+SSE daemon IPC, git worktree manager, and SSH-tunneled remoting.
+//! Loopback multi-agent HTTP+SSE daemon IPC and SSH-tunneled remoting.
 
 pub mod auth;
 pub mod bridge;
 pub mod client;
 pub mod collab;
+pub mod http_util;
 pub mod mobile_web;
 pub mod mobile_web_auth;
 pub mod native_msg;
@@ -13,7 +14,6 @@ pub mod relay;
 pub mod relay_ws;
 pub mod remote;
 pub mod server;
-pub mod worktree;
 
 pub use auth::{
     HostIdentity, RunFile, ct_eq, ensure_host_identity, generate_token, read_run_file,
@@ -42,12 +42,8 @@ pub use relay_ws::{
     ws_accept_key,
 };
 pub use remote::{
-    DoctorReport, HostTrustStore, MAX_SSH_READ_BYTES, RemoteFileRead, RemoteTarget, SshTunnel,
-    TrustedHost, doctor_remote, fetch_remote_host_key, fetch_remote_run_file, list_dir, list_hosts,
-    parse_host_spec, parse_remote_target, posix_single_quote, read_file, validate_fingerprint,
+    DoctorReport, HostTrustStore, RemoteTarget, SshTunnel, TrustedHost, doctor_remote,
+    fetch_remote_host_key, fetch_remote_run_file, parse_host_spec, parse_remote_target,
+    validate_fingerprint,
 };
 pub use server::{DaemonBackend, DaemonHandle, DaemonServer};
-pub use worktree::{
-    WorktreeInfo, add_worktree, add_worktree_on_branch, apply_patch, capture_patch, changed_files,
-    check_diff_scope, commit_worktree_branch, is_onedrive_path, list_worktrees, remove_worktree,
-};

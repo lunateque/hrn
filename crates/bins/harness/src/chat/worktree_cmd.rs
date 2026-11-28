@@ -2,14 +2,12 @@
 //! carrying tracked (`git diff HEAD --binary`) and untracked non-ignored files into the new
 //! worktree, and capturing the previous checkout state.
 
-use hrn_edge_ipc::add_worktree_on_branch;
+use hrn_edge_proc::git::{git_output_bytes, git_output_text, git_run_with_stdin};
+use hrn_edge_proc::{add_worktree_on_branch, slug_from_branch, validate_branch_name};
 use hrn_kernel::{HrnError, Result};
 use hrn_tui::WorktreeOutcome;
 use std::path::{Component, Path};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 /// Create a worktree from `old_cwd`, carry uncommitted tracked and untracked changes into it,
 /// and return the relocation summary.
@@ -56,55 +54,15 @@ pub(super) fn resolve_slug_and_branch(
         let branch = format!("wt/{slug}");
         return Ok((slug, branch));
     };
-    validate_requested_branch(raw)?;
+    validate_branch_name(raw)?;
     let slug = slug_from_branch(raw)?;
     Ok((slug, raw.to_owned()))
 }
 
-fn validate_requested_branch(branch: &str) -> Result {
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.ends_with('.')
-        || branch.contains("..")
-        || branch.contains("//")
-        || branch.contains('\0')
-        || !branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
-    {
-        return Err(HrnError::Config(format!(
-            "invalid worktree branch name `{branch}`: use ASCII letters, digits, `.`, `_`, `-`, `/` without leading `-` or `..`"
-        )));
-    }
-    Ok(())
-}
-
-fn slug_from_branch(branch: &str) -> Result<String> {
-    let slug: String = branch
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = slug.trim_matches(['-', '.']);
-    if trimmed.is_empty() {
-        return Err(HrnError::Config(format!(
-            "cannot derive worktree directory slug from branch `{branch}`"
-        )));
-    }
-    Ok(trimmed.to_owned())
-}
-
 async fn describe_checkout(cwd: &Path) -> String {
-    let branch_out = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let branch_out = git_output_text(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     let label = match branch_out {
-        Ok(b) if b.trim() == "HEAD" => git_output(cwd, &["rev-parse", "--short", "HEAD"])
+        Ok(b) if b.trim() == "HEAD" => git_output_text(cwd, &["rev-parse", "--short", "HEAD"])
             .await
             .map_or_else(
                 |_| "detached".to_owned(),
@@ -113,7 +71,7 @@ async fn describe_checkout(cwd: &Path) -> String {
         Ok(b) if !b.trim().is_empty() => b.trim().to_owned(),
         _ => "unknown".to_owned(),
     };
-    let dirty_count = git_output(cwd, &["status", "--porcelain"])
+    let dirty_count = git_output_text(cwd, &["status", "--porcelain"])
         .await
         .map_or(0, |s| s.lines().filter(|l| !l.trim().is_empty()).count());
     let state = if dirty_count == 0 {
@@ -125,34 +83,16 @@ async fn describe_checkout(cwd: &Path) -> String {
 }
 
 async fn carry_tracked_diff(old_cwd: &Path, wt_path: &Path) -> Result<usize> {
-    let names = git_output(old_cwd, &["diff", "HEAD", "--name-only"]).await?;
+    let names = git_output_text(old_cwd, &["diff", "HEAD", "--name-only"]).await?;
     let count = names.lines().filter(|l| !l.trim().is_empty()).count();
     if count == 0 {
         return Ok(0);
     }
-    let diff = git_bytes(old_cwd, &["diff", "HEAD", "--binary"]).await?;
+    let diff = git_output_bytes(old_cwd, &["diff", "HEAD", "--binary"]).await?;
     if diff.is_empty() {
         return Ok(0);
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(wt_path)
-        .args(["apply", "--whitespace=nowarn"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| HrnError::Io(format!("spawn `git apply`: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&diff)
-            .await
-            .map_err(|e| HrnError::Io(format!("write patch to `git apply`: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| HrnError::Io(format!("wait `git apply`: {e}")))?;
+    let out = git_run_with_stdin(wt_path, &["apply", "--whitespace=nowarn"], &diff).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(HrnError::Io(format!(
@@ -167,7 +107,7 @@ async fn carry_untracked_files(
     wt_path: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
-    let raw = git_bytes(
+    let raw = git_output_bytes(
         old_cwd,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
@@ -231,31 +171,6 @@ fn is_safe_rel_path(rel_str: &str) -> bool {
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
-}
-
-async fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| HrnError::Io(format!("run `git {}`: {e}", args.join(" "))))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(HrnError::Io(format!(
-            "`git {}` failed: {stderr}",
-            args.join(" ")
-        )));
-    }
-    Ok(out.stdout)
-}
-
-async fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
-    let bytes = git_bytes(cwd, args).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

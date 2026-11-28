@@ -2,7 +2,7 @@
 //! bookkeeping (tokens, cost, usage), interruption and the settlement of finished tasks
 //! (steers back into the editor, follow-ups sent, session reload after compaction).
 
-use super::{App, Task};
+use super::{App, Overlay, Task};
 use crate::git;
 use crate::port::{TaskEnd, TurnOutcome, UiEvent};
 use crate::render;
@@ -403,7 +403,9 @@ impl App {
         self.cwd = PathBuf::from(&meta.cwd);
         self.transcript
             .load_with_tray_running(nodes, &mut self.images, &self.cwd, running);
-        self.image_modal = None;
+        if matches!(self.overlay, Some(Overlay::ImageModal(_))) {
+            self.close_overlay();
+        }
         self.restart_screen(false);
         self.title = Some(meta.title.clone()).filter(|t| !t.trim().is_empty());
         self.todo = latest_todo_board(nodes);

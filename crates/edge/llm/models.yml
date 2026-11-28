@@ -1,12 +1,14 @@
-# Built-in models, in the shape of omp's ~/.omp/agent/models.yml: a provider block copies
-# between the two files unchanged. Values are omp's own catalog for its subscription logins.
+# Built-in model catalog for subscription OAuth logins and official API-key providers.
 #
 # `auth: oauth` marks a subscription provider: it exists only while `hrn login claude` /
-# `hrn login chatgpt` has written its credentials, and a subscription has no per-token
-# billing, so `cost` is informational there (hrn computes no dollars for it).
+# `hrn login chatgpt` / `hrn login kimi-code` has written its credentials, and a subscription
+# has no per-token billing, so `cost` is informational there (hrn computes no dollars for it).
 #
-# Layers, highest priority first: `[models.*]` in config.toml, ~/.harness/models.yml (this
-# shape), ~/.omp/agent/models.yml (imported), this file. Models are named <provider>/<id>.
+# API-key providers activate automatically when their `apiKey` environment variable is set
+# in the process environment or `~/.harness/.env`.
+#
+# Layers, highest priority first: `[models.*]` in `config.toml`, `~/.harness/models.yml`, this
+# file. Models are named `<provider>/<id>`.
 providers:
   anthropic:
     api: anthropic-messages
@@ -234,6 +236,51 @@ providers:
         compat:
           replayReasoningContent: true
           thinkingFormat: zai
+  openai:
+    baseUrl: https://api.openai.com/v1
+    api: openai-responses
+    apiKey: OPENAI_API_KEY
+    models:
+      - id: gpt-5.3-codex
+        name: GPT-5.3 Codex
+        reasoning: true
+        input: [text, image]
+        contextWindow: 400000
+        maxTokens: 128000
+        cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }
+      - id: gpt-5.4
+        name: GPT-5.4
+        reasoning: true
+        input: [text, image]
+        contextWindow: 400000
+        maxTokens: 128000
+        cost: { input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 }
+      - id: gpt-5.4-mini
+        name: GPT-5.4 Mini
+        reasoning: true
+        input: [text, image]
+        contextWindow: 400000
+        maxTokens: 128000
+        cost: { input: 0.4, output: 1.6, cacheRead: 0.04, cacheWrite: 0 }
+  gemini:
+    baseUrl: https://generativelanguage.googleapis.com
+    api: google-generative-ai
+    apiKey: GEMINI_API_KEY
+    models:
+      - id: gemini-2.5-pro
+        name: Gemini 2.5 Pro
+        reasoning: true
+        input: [text, image]
+        contextWindow: 1048576
+        maxTokens: 65536
+        cost: { input: 1.25, output: 10, cacheRead: 0.31, cacheWrite: 0 }
+      - id: gemini-2.5-flash
+        name: Gemini 2.5 Flash
+        reasoning: true
+        input: [text, image]
+        contextWindow: 1048576
+        maxTokens: 65536
+        cost: { input: 0.15, output: 0.6, cacheRead: 0.0375, cacheWrite: 0 }
   groq:
     baseUrl: https://api.groq.com/openai/v1
     api: openai-completions
@@ -370,15 +417,18 @@ providers:
         compat:
           thinkingFormat: openrouter
 
-# Short names accepted wherever a model is (`/model opus`, `--model sonnet`), as omp's
-# config.yml `modelRoles`. `claude` and `chatgpt` are what `hrn login` points `default` at.
+# Short role names accepted wherever a model is (`/model opus`, `--model sonnet`).
+# `claude`, `chatgpt`, and `kimi-code` are what `hrn login` points `default` at.
 modelRoles:
+  anthropic: anthropic/claude-opus-5-5
   claude: anthropic/claude-opus-5-5
   opus: anthropic/claude-opus-5-5
   sonnet: anthropic/claude-sonnet-5-5
   haiku: anthropic/claude-haiku-5-5
   chatgpt: openai-codex/gpt-6.2-sol
   kimi-code: kimi-code/kimi-for-coding
+  openai: openai/gpt-5.3-codex
+  gemini: gemini/gemini-2.5-pro
   groq: groq/openai/gpt-oss-120b
   xai: xai/grok-4.6
   grok: xai/grok-4.6

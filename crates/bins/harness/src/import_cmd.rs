@@ -1,4 +1,4 @@
-//! CLI and TUI bridge for read-only Claude Code, Codex CLI, and OMP transcript import.
+//! CLI and TUI bridge for read-only Claude Code and Codex CLI transcript import.
 
 use crate::cli::{ImportArgs, ImportSourceArg};
 use crate::commands::format_utc;
@@ -6,16 +6,12 @@ use crate::term::out;
 use hrn_edge_store::import::sanitize_display_text;
 use hrn_edge_store::{
     ExternalSession, ImportSource, SqliteStore, default_claude_dir, default_codex_dir,
-    default_omp_dir, discover_all_with_omp, discover_claude, discover_codex, discover_omp_limited,
-    import_claude, import_codex, import_omp,
+    discover_all, discover_claude, discover_codex, import_claude, import_codex,
 };
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{HrnError, Result, WorkspaceFs};
 use hrn_tui::ExternalSessionRow;
 use std::path::PathBuf;
-
-/// Maximum OMP transcripts scanned for interactive/CLI listing (newest by mtime).
-const OMP_DISCOVER_LIMIT: usize = 200;
 
 fn resolve_source_dir(source: ImportSource, override_dir: Option<&PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = override_dir {
@@ -25,7 +21,6 @@ fn resolve_source_dir(source: ImportSource, override_dir: Option<&PathBuf>) -> R
     let dir = match source {
         ImportSource::Claude => default_claude_dir(home.as_deref()),
         ImportSource::Codex => default_codex_dir(home.as_deref()),
-        ImportSource::Omp => default_omp_dir(home.as_deref()),
     };
     dir.ok_or_else(|| {
         HrnError::Config(format!(
@@ -59,19 +54,17 @@ fn format_external_row(s: &ExternalSession) -> String {
     )
 }
 
-/// `hrn sessions import claude|codex|omp [--latest] [--id <source_id>] [--dir <path>]`.
+/// `hrn sessions import claude|codex [--latest] [--id <source_id>] [--dir <path>]`.
 pub(crate) fn run_sessions_import(store: &SqliteStore, args: &ImportArgs) -> Result {
     let source = match args.source {
         ImportSourceArg::Claude => ImportSource::Claude,
         ImportSourceArg::Codex => ImportSource::Codex,
-        ImportSourceArg::Omp => ImportSource::Omp,
     };
     let dir = resolve_source_dir(source, args.dir.as_ref())?;
     if !args.latest && args.id.is_none() {
         let sessions = match source {
             ImportSource::Claude => discover_claude(&dir)?,
             ImportSource::Codex => discover_codex(&dir)?,
-            ImportSource::Omp => discover_omp_limited(&dir, OMP_DISCOVER_LIMIT)?,
         };
         if sessions.is_empty() {
             out(&format!(
@@ -100,7 +93,6 @@ pub(crate) fn run_sessions_import(store: &SqliteStore, args: &ImportArgs) -> Res
     let outcome = match source {
         ImportSource::Claude => import_claude(store, &dir, wanted)?,
         ImportSource::Codex => import_codex(store, &dir, wanted)?,
-        ImportSource::Omp => import_omp(store, &dir, wanted)?,
     };
     out(&format!(
         "imported {} session {} -> {} ({} node(s))\nresume with: hrn chat --resume {}\n",
@@ -113,7 +105,7 @@ pub(crate) fn run_sessions_import(store: &SqliteStore, args: &ImportArgs) -> Res
     Ok(())
 }
 
-/// `hrn chat --from-claude|--from-codex|--from-omp [id_or_latest]`.
+/// `hrn chat --from-claude|--from-codex [id_or_latest]`.
 pub(crate) fn import_for_chat(
     store: &SqliteStore,
     source: ImportSource,
@@ -126,33 +118,26 @@ pub(crate) fn import_for_chat(
     let outcome = match source {
         ImportSource::Claude => import_claude(store, &dir, wanted)?,
         ImportSource::Codex => import_codex(store, &dir, wanted)?,
-        ImportSource::Omp => import_omp(store, &dir, wanted)?,
     };
     Ok(outcome.session.id)
 }
 
-/// Discover Claude, Codex, and OMP sessions for the TUI `/sessions` import sub-view (`I`).
+/// Discover Claude and Codex sessions for the TUI `/sessions` import sub-view (`I`).
 pub(crate) fn discover_for_tui() -> Vec<ExternalSessionRow> {
     let home = StdWorkspaceFs.home_dir();
     let claude_dir = default_claude_dir(home.as_deref());
     let codex_dir = default_codex_dir(home.as_deref());
-    let omp_dir = default_omp_dir(home.as_deref());
-    discover_all_with_omp(
-        claude_dir.as_deref(),
-        codex_dir.as_deref(),
-        omp_dir.as_deref(),
-        Some(OMP_DISCOVER_LIMIT),
-    )
-    .into_iter()
-    .map(|s| ExternalSessionRow {
-        source: s.source.as_str().to_owned(),
-        id: sanitize_display_text(&s.id),
-        title: sanitize_display_text(&s.title),
-        cwd: sanitize_display_text(&s.cwd),
-        updated_at_ms: s.updated_at_ms,
-        archived: s.archived,
-    })
-    .collect()
+    discover_all(claude_dir.as_deref(), codex_dir.as_deref())
+        .into_iter()
+        .map(|s| ExternalSessionRow {
+            source: s.source.as_str().to_owned(),
+            id: sanitize_display_text(&s.id),
+            title: sanitize_display_text(&s.title),
+            cwd: sanitize_display_text(&s.cwd),
+            updated_at_ms: s.updated_at_ms,
+            archived: s.archived,
+        })
+        .collect()
 }
 
 /// Import one external session selected inside the TUI `/sessions` import sub-view.

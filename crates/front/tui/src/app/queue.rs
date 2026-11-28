@@ -30,14 +30,6 @@ impl App {
             | Command::Commit(_)
             | Command::Review(_)
             | Command::Retry => true,
-            Command::Memory(Some(arg)) => {
-                let sub = arg
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                matches!(sub.as_str(), "clear" | "enqueue")
-            }
             Command::Todo(Some(arg)) => arg.trim().eq_ignore_ascii_case("edit"),
             _ => false,
         };

@@ -64,7 +64,7 @@ pub(crate) fn resolve_promotion_target(cfg: &LlmConfig, model: Option<&str>) -> 
     }
 }
 
-/// Synchronous usability check mirroring [`crate::LlmRouter::resolve_credential`] without network I/O.
+/// Synchronous usability check mirroring [`crate::LlmRouter::resolve_static_credential`] without network I/O.
 fn has_usable_credential(prov: &ProviderEntry) -> bool {
     if prov.auth_mode.subscription().is_some() {
         return prov
@@ -73,7 +73,6 @@ fn has_usable_credential(prov: &ProviderEntry) -> bool {
             .is_some_and(|p| Path::new(p).is_file());
     }
     match prov.auth_mode {
-        AuthMode::Agy => crate::agy_acp::discover_agy_binary(prov.agy.binary.as_deref()).is_some(),
         AuthMode::OauthJson => prov
             .oauth
             .as_ref()

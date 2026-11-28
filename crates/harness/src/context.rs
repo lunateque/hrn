@@ -222,7 +222,7 @@ fn parse_git_head(head: &str) -> Option<String> {
 }
 
 /// Discover custom slash commands across global (`~/.agents`, `~/.agent`, `~/.codex`,
-/// `~/.claude`, `~/.omp/agent`, `~/.harness`) and project (`.claude`, `.agent`, `.harness`)
+/// `~/.claude`, `~/.harness`) and project (`.claude`, `.agent`, `.harness`)
 /// `commands/` directories (later layers win). Command names are lower-cased because
 /// [`parse_slash`] lower-cases what the user types.
 ///

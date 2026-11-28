@@ -1,6 +1,6 @@
 //! Multi-provider LLM wire adapters (Anthropic Messages, `OpenAI` `/responses`,
 //! `OpenAI` `/chat/completions`, Gemini Developer API) + usage-aware fallback router, plus the
-//! Claude Pro/Max and `ChatGPT` Plus/Pro subscription transports.
+//! Claude Pro/Max, `ChatGPT` Plus/Pro, and Kimi Code subscription transports.
 
 pub mod agy_acp;
 mod anthropic;
@@ -25,7 +25,6 @@ mod prompt_variant;
 mod provider_env;
 mod remote_compact;
 mod router;
-mod router_agy;
 mod router_keys;
 mod router_pool;
 mod sub_auth;
@@ -39,10 +38,9 @@ mod xxhash;
 pub mod yaml;
 
 pub use agy_acp::{
-    AgyAcpRuntime, AgyAuthMethod, AgyDoctorReport, AgyProviderConfig, AgyToolMode,
-    discover_agy_models, doctor_agy, login_agy,
+    DEFAULT_USAGE_TIMEOUT, MIN_AGY_VERSION, discover_agy_binary, fetch_agy_usage,
+    is_supported_version, parse_agy_usage_json, probe_agy_version,
 };
-
 pub use candidates::{
     CycleEntry, ResolvedSelector, effective_cycle_entries, enabled_presets, expand_selector,
     is_preset_enabled, resolve_alias, standard_role_names,
@@ -57,8 +55,7 @@ pub use config_pool::{
     default_extended_context,
 };
 pub use discover::{
-    AGY_CACHE_TTL, DEFAULT_OLLAMA_TIMEOUT, build_agy_catalog, default_agy_provider,
-    discover_ollama, discover_openrouter, discover_provider, discover_startup, load_cached_catalog,
+    DEFAULT_OLLAMA_TIMEOUT, discover_provider, discover_startup, load_cached_catalog,
     openai_models_list, save_cached_catalog,
 };
 pub use overflow::is_context_overflow;

@@ -63,7 +63,6 @@ pub(crate) fn provider_family(prov: &ProviderEntry, model_id: &str) -> ProviderF
                 ProviderFamily::Other
             }
         }
-        ProviderKind::AgyAcp => ProviderFamily::Other,
     }
 }
 

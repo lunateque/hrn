@@ -1,7 +1,7 @@
 //! `hrn worktree add | list | rm`: git worktree management with `OneDrive` guard.
 
 use crate::term::out;
-use hrn_edge_ipc::{add_worktree, list_worktrees, remove_worktree};
+use hrn_edge_proc::{add_worktree, list_worktrees, remove_worktree};
 use hrn_kernel::Result;
 use std::path::Path;
 

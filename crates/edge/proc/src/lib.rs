@@ -1,19 +1,26 @@
-//! Process execution with per-tree Win32 Job Objects (`KILL_ON_JOB_CLOSE`, see `tree_guard`) /
-//! `process-wrap` Unix `ProcessGroup`, `PATHEXT` + `.cmd` resolution, Git Bash discovery, bounded output capture, and
-//! persistent shell sessions.
+//! Process execution with per-tree Win32 Job Objects (`KILL_ON_JOB_CLOSE`, see [`ProcessJob`]) /
+//! `process-wrap` Unix `ProcessGroup`, interactive `ConPTY`/PTY panes ([`PtyPane`]), terminal query
+//! scanning ([`TerminalQueryScanner`]), git worktrees, `PATHEXT` + `.cmd` resolution, Git Bash
+//! discovery, bounded output capture, and persistent shell sessions.
 
 mod ansi;
 mod capture;
+pub mod git;
 mod jobs;
 mod jobs_proc;
 mod pool;
+pub mod process_job;
+pub mod pty_pane;
 mod session;
 #[cfg(test)]
 mod session_tests;
 mod session_wire;
 mod shell;
+pub mod temp;
+pub mod terminal_query;
 #[cfg(windows)]
 mod tree_guard;
+pub mod worktree;
 
 use capture::{Capture, Utf8Chunker};
 use hrn_kernel::{CancelFlag, HrnError, Result};
@@ -33,9 +40,18 @@ pub use jobs::{
     Adopted, JobChunk, JobFeed, JobHandle, JobInfo, JobManager, JobSpec, JobStatus, terminal_input,
 };
 pub use pool::ShellPool;
+pub use process_job::ProcessJob;
 pub use process_wrap::tokio::ChildWrapper;
+pub use pty_pane::{PtyExitStatus, PtyPane, PtyPaneConfig};
 pub use session::{ShellCall, ShellResult, ShellSession};
 pub use shell::{Shell, resolve_on_path, resolve_program, resolve_shell, set_shell_path};
+pub use temp::TempFileGuard;
+pub use terminal_query::{DA1_REPLY, DECRQM_SYNC_OUTPUT_REPLY, TerminalQueryScanner};
+pub use worktree::{
+    WorktreeInfo, add_worktree, add_worktree_on_branch, apply_patch, capture_patch, changed_files,
+    check_diff_scope, commit_worktree_branch, is_onedrive_path, list_worktrees, remove_worktree,
+    sanitize_worktree_slug, slug_from_branch, validate_branch_name, validate_slug,
+};
 
 /// How long to wait for a killed leader to be reaped.
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);

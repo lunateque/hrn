@@ -1,4 +1,4 @@
-//! The YAML subset omp writes its `models.yml` and `config.yml` in: block maps and sequences,
+//! Minimal YAML subset parser for `models.yml`: block maps and sequences,
 //! flow `[a, b]` / `{ k: v }` collections, plain, single- and double-quoted scalars, comments.
 //! Anchors, tags, multi-document files and multi-line plain scalars are not supported (a line
 //! that is not `key: value` is skipped), which keeps this far smaller than a full YAML crate.

@@ -1,6 +1,6 @@
 //! Interactive `/settings` overlay lifecycle and live config delta application.
 
-use super::App;
+use super::{App, Overlay};
 use crate::port::SettingUpdate;
 use crate::settings_ui::{SettingsAction, SettingsUi};
 use crossterm::event::KeyEvent;
@@ -15,20 +15,24 @@ impl App {
             self.open_view("settings", &text);
             return;
         }
-        self.settings_ui = Some(SettingsUi::new(items));
+        self.open_overlay(Overlay::SettingsUi(Box::new(SettingsUi::new(items))));
     }
 
-    pub(super) fn settings_ui_key(&mut self, key: KeyEvent) -> bool {
-        let Some(ui) = &mut self.settings_ui else {
-            return false;
+    pub(super) fn settings_ui_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::SettingsUi(ui)) = &mut self.overlay else {
+            return;
         };
         let was_previewing = ui.is_previewing_theme();
         let action = ui.key(key);
         match action {
             SettingsAction::Stay => {}
             SettingsAction::Close => {
-                self.settings_ui = None;
-                if was_previewing {
+                let still_previewing = matches!(
+                    self.overlay,
+                    Some(Overlay::SettingsUi(ref ui)) if ui.is_previewing_theme()
+                );
+                self.close_overlay();
+                if was_previewing && !still_previewing {
                     self.apply_appearance(self.appearance.clone(), false);
                 }
             }
@@ -45,7 +49,7 @@ impl App {
                     if was_previewing {
                         self.apply_appearance(self.appearance.clone(), false);
                     }
-                    if let Some(ui) = &mut self.settings_ui {
+                    if let Some(Overlay::SettingsUi(ui)) = &mut self.overlay {
                         ui.set_status(err.to_string(), true);
                     }
                 }
@@ -53,20 +57,19 @@ impl App {
             SettingsAction::Reset(k) => match self.backend.reset_setting(&k) {
                 Ok(update) => self.finish_setting_change(update),
                 Err(err) => {
-                    if let Some(ui) = &mut self.settings_ui {
+                    if let Some(Overlay::SettingsUi(ui)) = &mut self.overlay {
                         ui.set_status(err.to_string(), true);
                     }
                 }
             },
         }
-        true
     }
 
     fn finish_setting_change(&mut self, update: SettingUpdate) {
         let msg = update.message.clone();
         self.apply_setting_update(update);
         let items = self.backend.settings_items();
-        if let Some(ui) = &mut self.settings_ui {
+        if let Some(Overlay::SettingsUi(ui)) = &mut self.overlay {
             ui.refresh(items, Some((msg, false)));
         }
     }

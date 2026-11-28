@@ -500,9 +500,7 @@ fn draw_setting_row(
         spans.push(Span::styled(tag_str, theme::dim()));
     }
     if is_sel {
-        for span in &mut spans {
-            span.style = span.style.bg(theme::SELECTED_BG);
-        }
+        crate::list_util::pad_selected_row(&mut spans, w);
     }
     buf.set_line(row.x, row.y, &Line::from(spans), row.width);
 }

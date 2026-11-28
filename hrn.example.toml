@@ -2,8 +2,8 @@
 #
 # Security note:
 #   hrn never reads third-party CLI secret files and refuses the Google Gemini CLI /
-#   Antigravity OAuth clients. Claude Pro/Max and ChatGPT Plus/Pro work through
-#   `hrn login claude` / `hrn login chatgpt` (its own token store), for example:
+#   Antigravity OAuth clients. Claude Pro/Max, ChatGPT Plus/Pro, and Kimi Code work through
+#   `hrn login claude` / `hrn login chatgpt` / `hrn login kimi-code` (its own token store), e.g.:
 #     [[providers]]
 #     name = "claude"
 #     kind = "anthropic"
@@ -63,24 +63,6 @@ api_key_env = "GATEWAY_API_KEY"
 # [providers.header_envs]
 # X-Tenant-Id = "GATEWAY_TENANT"
 
-# Official Antigravity CLI subscription provider (delegates auth & inference to `agy acp --stdio`
-# over a loopback MCP bridge; hrn never reads or stores Antigravity OAuth tokens).
-# Run `hrn login agy` and `hrn doctor` to verify CLI >= 1.5.0 and discovered model IDs.
-# [[providers]]
-# name = "agy"
-# kind = "agy_acp"
-# tool_mode = "hrn"                  # "hrn" (default loopback MCP bridge) or "native"
-# handoff_threshold_tokens = 12000   # rewind/fork above this uses Smart Handoff via `handoff_model`
-# handoff_model = "smol"
-#
-# [models.agy]
-# provider = "agy"
-# id = "claude-sonnet-4-6"           # or claude-opus-4-6-thinking, gemini-3.1-pro-high, ...
-# context_window = 200000
-# thinking = "medium"
-# NOTE: Do NOT bind cheap background roles (`smol`, `title`, `compaction`) to expensive `agy_acp`
-# models; keep a fast API/local preset on `fast`/`smol` for compaction and Smart Handoff summaries.
-
 # Example: Generic RFC 8252 OAuth2 PKCE provider (run `hrn login corp_oidc`)
 # [[providers]]
 # name = "corp_oidc"
@@ -94,11 +76,11 @@ api_key_env = "GATEWAY_API_KEY"
 
 # ── Model Presets ────────────────────────────────────────────────────────────
 
-# Models normally need no entry here: the built-in models.yml (Claude / Codex subscriptions after
-# `hrn login`), ~/.harness/models.yml and ~/.omp/agent/models.yml supply `<provider>/<id>` models
-# exactly as omp names them (see `hrn models`). An entry here wins over those; name it
-# "<provider>/<id>" to override one, or give it a short key. Optional: `name = "Display name"`,
-# `reasoning = false` (never send a thinking effort).
+# Models normally need no entry here: the built-in models.yml (Claude / Codex / Kimi Code
+# subscriptions after `hrn login`, plus API-key providers when their env var is set) and
+# ~/.harness/models.yml supply `<provider>/<id>` models automatically (see `hrn models`). An entry
+# here wins over those; name it "<provider>/<id>" to override one, or give it a short key.
+# Optional: `name = "Display name"`, `reasoning = false` (never send a thinking effort).
 
 [models.opus]
 provider = "anthropic"
@@ -108,18 +90,18 @@ thinking = "high"
 
 [models.codex]
 provider = "openai"
-id = "gpt-6.2-sol"
-context_window = 500000
+id = "gpt-5.3-codex"
+context_window = 400000
 thinking = "medium"
 
 [models.flash]
 provider = "gemini"
 id = "gemini-2.5-flash"
-context_window = 1000000
+context_window = 1048576
 thinking = "low"
 # Optional price in USD per million tokens; it turns on the `$` segment, the cost in `hrn exec`'s
 # summary and the COST column of `hrn stats`. `cache_read` / `cache_write` default to `input`.
-# Not allowed on a subscription login (claude / chatgpt): those show tokens only.
+# Not allowed on a subscription login (claude / chatgpt / kimi-code): those show tokens only.
 # price = { input = 0.30, output = 2.50, cache_read = 0.03 }
 
 # ── Semantic Roles ───────────────────────────────────────────────────────────
@@ -132,11 +114,11 @@ fast = "flash"
 plan = "opus"
 reviewer = "codex"
 
-# ── Model-Preset Role Bundles (omp's `modelPresets`) ─────────────────────────
+# ── Model-Preset Role Bundles ───────────────────────────────────────────────
 # Named snapshots of `[roles]` (+ an optional default thinking level), switched as one unit with
 # `/modelpreset save|switch <name>` or `--preset <name>`. The same `thinking: { efforts,
 # defaultLevel, effortBudgets }` block per model clamps `:level` requests to what the model
-# serves in models.yml (~/.harness/models.yml, ~/.omp/agent/models.yml).
+# serves in models.yml (~/.harness/models.yml).
 
 # [modelPresets.thorough]
 # modelRoles = { default = "opus", fast = "flash", plan = "opus" }
@@ -167,7 +149,7 @@ codex = ["opus", "flash"]
 # [checkpoint]
 # auto = true
 # timeout_secs = 60
-# tools = ["edit", "write", "apply_patch", "bash", "eval"]
+# tools = ["edit", "write", "apply_patch", "bash"]
 # exclude = [".git/", ".hg/", ".svn/", "node_modules/", "target/", ".venv/",
 #            "__pycache__/", ".harness/wt/"]   # this is the default
 
@@ -227,10 +209,10 @@ codex = ["opus", "flash"]
 # searxng_url = "https://searx.example.com"
 
 # ── User hooks and custom tools (module `hooks`, optional) ──────────────────
-# Executables in `<dir>/hooks` of any discovery layer (~/.harness, ~/.omp/agent, ~/.claude,
-# .harness, .omp, .claude, .agent, .agents, .codex) run on every event; so does every command
-# listed here. Each gets one JSON object on stdin (`hook_event_name`, `session_id`, `cwd`, plus
-# the event's data) and answers with JSON on stdout:
+# Executables in `<dir>/hooks` of any discovery layer (~/.harness, ~/.claude, .harness, .claude,
+# .agent, .agents, .codex) run on every event; so does every command listed here. Each gets one
+# JSON object on stdin (`hook_event_name`, `session_id`, `cwd`, plus the event's data) and answers
+# with JSON on stdout:
 #   {"blocked": true, "reason": "…"}          block / stop
 #   {"args": {…}}                             run the tool with these arguments instead
 #   {"context": "…"}                          add a trusted note the model must see
@@ -262,10 +244,9 @@ codex = ["opus", "flash"]
 # min_score = 0.15       # hits below this are dropped
 
 # ── Native MCP Servers (Optional) ────────────────────────────────────────────
-# hrn also auto-discovers ~/.omp/agent/mcp.json (oh-my-pi's file, lowest precedence; env values
-# that name an environment variable are resolved from it), ~/.harness/mcp.json, .mcp.json, and
-# .harness/mcp.json. Tool lists are cached in ~/.harness/mcp-cache.json, so a server only starts
-# on its first tool call; `hrn mcp ping [server]` refreshes the cache.
+# hrn also auto-discovers ~/.harness/mcp.json, .mcp.json, and .harness/mcp.json. Tool lists are
+# cached in ~/.harness/mcp-cache.json, so a server only starts on its first tool call; `hrn mcp
+# ping [server]` refreshes the cache.
 # MCP tools default to auto_approve = true (set auto_approve = false to gate them).
 #
 # MCP tool schemas are sent with every request, so they have a token budget. Servers are loaded
@@ -291,30 +272,3 @@ codex = ["opus", "flash"]
 # Browser (module `browser`):
 #   HRN_BROWSER_BIN      = path to chrome.exe / msedge.exe / brave.exe
 #   HRN_BROWSER_CDP_URL  = attach to an existing local CDP endpoint (e.g. http://127.0.0.1:9222)
-# Antigravity Bridge (module `agy`):
-#   HRN_AGY_BIN          = explicit path to `agy` CLI binary
-
-# ── Debug adapter module (`debug`) ───────────────────────────────────────────
-# Per-request timeout in seconds, clamped to 5..=300 (default 30).
-# [debug]
-# timeout_secs = 30
-#
-# Adapters are detected on PATH (`gdb`, `lldb-dap`, `codelldb`, `dlv`, ...) or, for
-# `debugpy`, as an importable Python module. Add or override a descriptor under
-# [debug.adapters.<id>]; keys merge over the built-in one:
-#   command / args        adapter argv (`${port}` = reserved loopback port for connect="tcp")
-#   connect               "stdio" (default) or "tcp"
-#   languages / fileTypes / rootMarkers      auto-selection metadata
-#   accepts_directory     the adapter debugs a package directory (dlv)
-#   attach_port / attach_connect            attach by port; send host/port in a `connect` object
-#   python_module         require an importable module before the adapter is offered
-#   locate_env / locate_paths               find the adapter at a path (env var wins)
-#   launch / attach       default DAP arguments for each request
-#   launch_for.file / launch_for.directory / launch_for.extension."<ext>"
-#   request arguments keyed by the target's kind
-# [debug.adapters.custom-jvm]
-# command = "kotlin-debug-adapter"
-# args = ["--stdio"]
-# languages = ["java", "kotlin"]
-# fileTypes = ["java", "kt", "kts"]
-# rootMarkers = ["pom.xml", "build.gradle"]

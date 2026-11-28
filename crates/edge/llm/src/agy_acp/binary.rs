@@ -190,3 +190,33 @@ pub fn merged_no_proxy_from(
         ("no_proxy".to_owned(), joined),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_and_no_proxy_helpers() {
+        assert_eq!(parse_semver("1.5.18"), Some((1, 5, 18)));
+        assert_eq!(parse_semver("agy v1.5.0-rc1"), Some((1, 5, 0)));
+        assert_eq!(parse_semver("not-a-version"), None);
+
+        assert!(!is_supported_version("1.4.9"));
+        assert!(is_supported_version("1.5.0"));
+        assert!(is_supported_version("1.5.18"));
+        assert!(is_supported_version("agy 2.0.0"));
+
+        let merged = merged_no_proxy_from(
+            Some("corp.internal,127.0.0.1"),
+            Some("LOCALHOST,staging.local"),
+        );
+        let upper = merged.get("NO_PROXY").map_or("", String::as_str);
+        let lower = merged.get("no_proxy").map_or("", String::as_str);
+        assert_eq!(upper, lower);
+        assert!(upper.contains("corp.internal"));
+        assert!(upper.contains("staging.local"));
+        assert!(upper.contains("127.0.0.1"));
+        assert!(upper.contains("::1"));
+        assert_eq!(upper.matches("127.0.0.1").count(), 1);
+    }
+}

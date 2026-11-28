@@ -1,28 +1,24 @@
-//! Read-only transcript import from Claude Code (`~/.claude`), Codex CLI (`~/.codex`), and OMP (`~/.omp/agent`).
+//! Read-only transcript import from Claude Code (`~/.claude`) and Codex CLI (`~/.codex`).
 //!
 //! Security & immutability invariants:
-//! - Only invoked explicitly by the user (`hrn sessions import`, `hrn chat --from-claude|--from-codex|--from-omp`,
+//! - Only invoked explicitly by the user (`hrn sessions import`, `hrn chat --from-claude|--from-codex`,
 //!   or `I` / `Import` in the `/sessions` picker).
 //! - Source directories, JSONL logs, and Codex `state_*.sqlite` files are NEVER modified and NEVER
 //!   opened for writing (`SQLITE_OPEN_READ_ONLY` + `immutable=1` + `PRAGMA query_only = ON`).
-//! - Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.gemini`,
-//!   `auth-gateway-tokens/`, `.env`, `agent.db`, etc.) are strictly forbidden and refused before opening.
+//! - Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.gemini`, `~/.omp`,
+//!   `.env`, etc.) are strictly forbidden and refused before opening.
 //! - Discovery scans read at most 64 KiB per JSONL file; full imports cap line and file sizes.
 //! - Every import assigns fresh `hrn` session/node IDs and commits in a single `SQLite` transaction.
 
 pub mod claude;
-mod claude_parse;
+pub(crate) mod claude_parse;
 pub mod codex;
 mod codex_discover;
 mod commit;
-mod io;
-pub mod omp;
-mod omp_parse;
+pub(crate) mod io;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_omp;
 #[cfg(test)]
 mod tests_security;
 
@@ -40,28 +36,24 @@ pub enum ImportSource {
     Claude,
     /// OpenAI Codex CLI (`~/.codex/sessions/**`, `~/.codex/archived_sessions/**`).
     Codex,
-    /// OMP (`~/.omp/agent/sessions/<slug>/*.jsonl`).
-    Omp,
 }
 
 impl ImportSource {
-    /// Lowercase display/CLI identifier (`"claude"`, `"codex"`, or `"omp"`).
+    /// Lowercase display/CLI identifier (`"claude"` or `"codex"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Omp => "omp",
         }
     }
 
-    /// Parse a source name (`"claude"`, `"codex"`, or `"omp"`, case-insensitive).
+    /// Parse a source name (`"claude"` or `"codex"`, case-insensitive).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
-            "omp" => Some(Self::Omp),
             _ => None,
         }
     }
@@ -174,20 +166,6 @@ pub fn default_codex_dir(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|h| h.join(".codex"))
 }
 
-/// Resolve the default OMP agent directory (`OMP_CODING_AGENT_DIR` / `OMP_AGENT_DIR` else `<home>/.omp/agent`).
-#[must_use]
-pub fn default_omp_dir(home: Option<&Path>) -> Option<PathBuf> {
-    for var in ["OMP_CODING_AGENT_DIR", "OMP_AGENT_DIR"] {
-        if let Ok(raw) = std::env::var(var) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-    }
-    home.map(|h| h.join(".omp").join("agent"))
-}
-
 /// Discover Claude Code sessions under `claude_dir` (newest first).
 ///
 /// # Errors
@@ -204,36 +182,9 @@ pub fn discover_codex(codex_dir: &Path) -> Result<Vec<ExternalSession>> {
     codex::discover(codex_dir)
 }
 
-/// Discover all OMP sessions under `omp_dir` (newest first).
-///
-/// # Errors
-/// Returns an error if `omp_dir` is a forbidden path or cannot be read.
-pub fn discover_omp(omp_dir: &Path) -> Result<Vec<ExternalSession>> {
-    omp::discover(omp_dir, None)
-}
-
-/// Discover at most `limit` newest OMP sessions under `omp_dir` (fast mtime pre-truncation).
-///
-/// # Errors
-/// Returns an error if `omp_dir` is a forbidden path or cannot be read.
-pub fn discover_omp_limited(omp_dir: &Path, limit: usize) -> Result<Vec<ExternalSession>> {
-    omp::discover(omp_dir, Some(limit))
-}
-
 /// Discover sessions from both optional Claude and Codex roots, sorted newest first.
 #[must_use]
 pub fn discover_all(claude_dir: Option<&Path>, codex_dir: Option<&Path>) -> Vec<ExternalSession> {
-    discover_all_with_omp(claude_dir, codex_dir, None, None)
-}
-
-/// Discover sessions across optional Claude, Codex, and OMP roots, sorted newest first.
-#[must_use]
-pub fn discover_all_with_omp(
-    claude_dir: Option<&Path>,
-    codex_dir: Option<&Path>,
-    omp_dir: Option<&Path>,
-    omp_limit: Option<usize>,
-) -> Vec<ExternalSession> {
     let mut out = Vec::new();
     if let Some(dir) = claude_dir
         && let Ok(list) = discover_claude(dir)
@@ -242,11 +193,6 @@ pub fn discover_all_with_omp(
     }
     if let Some(dir) = codex_dir
         && let Ok(list) = discover_codex(dir)
-    {
-        out.extend(list);
-    }
-    if let Some(dir) = omp_dir
-        && let Ok(list) = omp::discover(dir, omp_limit)
     {
         out.extend(list);
     }
@@ -314,33 +260,6 @@ pub fn import_codex_file(
     jsonl_path: &Path,
 ) -> Result<ImportOutcome> {
     let transcript = codex::parse_session(codex_dir, jsonl_path, None, None)?;
-    commit_import(store, transcript)
-}
-
-/// Import an OMP session (latest when `session_id` is `None`, else exact or unique prefix)
-/// into `store` inside one `SQLite` transaction.
-///
-/// # Errors
-/// Returns an error if no matching session exists, the source fails security checks, or `SQLite` fails.
-pub fn import_omp(
-    store: &SqliteStore,
-    omp_dir: &Path,
-    session_id: Option<&str>,
-) -> Result<ImportOutcome> {
-    let path = omp::resolve_session_path(omp_dir, session_id)?;
-    import_omp_file(store, omp_dir, &path)
-}
-
-/// Import a specific OMP JSONL file under `omp_dir` into `store` in one transaction.
-///
-/// # Errors
-/// Returns an error if `jsonl_path` escapes `omp_dir`, targets a forbidden file, or `SQLite` fails.
-pub fn import_omp_file(
-    store: &SqliteStore,
-    omp_dir: &Path,
-    jsonl_path: &Path,
-) -> Result<ImportOutcome> {
-    let transcript = omp::parse_session(omp_dir, jsonl_path)?;
     commit_import(store, transcript)
 }
 

@@ -1,43 +1,42 @@
-//! Opt-in Mobile Pocket Supervision HTTP/1.1 + SSE server.
+//! Opt-in Mobile Pocket Supervision HTTP/1.1 + SSE (+ WebSocket upgrade) server.
 //!
 //! Unlike the loopback-only [`crate::DaemonServer`], [`MobileWebServer`] explicitly permits
 //! binding to `0.0.0.0`, Tailscale, or LAN interfaces when started by `hrn remote pair` /
 //! `hrn remote web` / `/remote`. Access is gated by single-use 256-bit pairing codes exchanged
 //! for constant-time-verified bearer session tokens with explicit `view` vs `control` RBAC.
 
+use crate::http_util::{
+    HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,
+    read_json, sse_response,
+};
 use crate::mobile_web_auth::{MobileRole, PairingStore};
 use crate::protocol::{
-    CreateSessionRequest, DaemonEvent, ErrorResponse, OkResponse, SessionSummaryDto,
-    StartTurnRequest, SteerRequest,
+    CreateSessionRequest, DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest,
+    SteerRequest,
 };
 use bytes::Bytes;
 use hrn_kernel::{
-    ApprovalRequest, AskRequest, BoxFuture, DagNode, HrnError, PermissionMode, Result,
-    ThinkingLevel,
+    ApprovalRequest, AskRequest, BoxFuture, DagNode, PermissionMode, Result, ThinkingLevel,
 };
 use http::{Method, Request, Response, StatusCode, header};
-use http_body::{Body, Frame};
-use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 /// Single-file Mobile Pocket Supervision PWA HTML, also reusable by `hrn-relay` on `GET /r/<room>`.
 pub const MOBILE_PWA_HTML: &str = include_str!("../data/mobile_pwa.html");
 
-const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
+const PROFILE: HeaderProfile = HeaderProfile::Web;
 const MAX_CONCURRENT_CONNS: usize = 128;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const PAIR_FAIL_WINDOW: Duration = Duration::from_mins(1);
@@ -160,30 +159,6 @@ pub trait MobileWebBackend: Send + Sync + 'static {
     fn subscribe(&self, session_id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>>;
 }
 
-enum RespBody {
-    Once(Option<Bytes>),
-    Stream(mpsc::Receiver<Bytes>),
-}
-
-impl Body for RespBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        match &mut *self {
-            Self::Once(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
-            Self::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
-            },
-        }
-    }
-}
-
 struct ServerState {
     backend: Arc<dyn MobileWebBackend>,
     store: PairingStore,
@@ -252,7 +227,24 @@ impl MobileWebHandle {
     }
 }
 
-/// Opt-in Mobile Pocket Supervision HTTP + SSE server.
+/// Serve one accepted mobile-web TCP connection with HTTP/1.1 + HTTP Upgrade (WebSocket) support.
+pub(crate) async fn serve_http1_with_upgrades<F, Fut>(stream: TcpStream, handler: F)
+where
+    F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<RespBody>> + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req| {
+        let handler = handler.clone();
+        async move { Ok::<_, Infallible>(handler(req).await) }
+    });
+    let _ = http1::Builder::new()
+        .serve_connection(io, svc)
+        .with_upgrades()
+        .await;
+}
+
+/// Opt-in Mobile Pocket Supervision HTTP + SSE (+ WebSocket upgrade) server.
 pub struct MobileWebServer;
 
 impl MobileWebServer {
@@ -292,12 +284,11 @@ impl MobileWebServer {
                         let st = Arc::clone(&task_state);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
+                            serve_http1_with_upgrades(stream, move |req| {
                                 let st = Arc::clone(&st);
-                                async move { Ok::<_, Infallible>(handle_request(st, req).await) }
-                            });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                                async move { handle_request(st, req).await }
+                            })
+                            .await;
                         });
                     }
                 }
@@ -329,20 +320,25 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
 async fn handle_pair(state: &ServerState, req: Request<Incoming>) -> Response<RespBody> {
     if state.is_pair_rate_limited() {
         return json_error(
+            PROFILE,
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed pairing attempts; retry later",
         );
     }
-    let body = match read_json::<PairRequest>(req).await {
+    let body = match read_json::<PairRequest>(req, PROFILE).await {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
     let Some((token, role)) = state.store.redeem_pairing(&body.code) else {
         state.record_pair_failure();
-        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired pairing code");
+        return json_error(
+            PROFILE,
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired pairing code",
+        );
     };
     let host = state.backend.host_info();
-    json_ok(StatusCode::OK, &PairResponse { token, role, host })
+    json_ok(PROFILE, StatusCode::OK, &PairResponse { token, role, host })
 }
 
 async fn route_authenticated(
@@ -354,11 +350,16 @@ async fn route_authenticated(
     let Some(role) = extract_bearer(req.headers().get(header::AUTHORIZATION))
         .and_then(|tok| state.store.verify_session(tok))
     else {
-        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
+        return json_error(
+            PROFILE,
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token",
+        );
     };
 
     match (method, segs) {
         (&Method::GET, ["api", "info"]) => json_ok(
+            PROFILE,
             StatusCode::OK,
             &MobileInfoResponse {
                 host: state.backend.host_info(),
@@ -366,28 +367,40 @@ async fn route_authenticated(
             },
         ),
         (&Method::GET, ["api", "sessions"]) => match state.backend.list_sessions().await {
-            Ok(list) => json_ok(StatusCode::OK, &list),
-            Err(err) => err_to_response(&err),
+            Ok(list) => json_ok(PROFILE, StatusCode::OK, &list),
+            Err(err) => err_to_response(PROFILE, &err),
         },
         (&Method::GET, ["api", "sessions", id, "transcript"]) => {
             match state.backend.session_transcript(id).await {
-                Ok(tr) => json_ok(StatusCode::OK, &tr),
-                Err(err) => err_to_response(&err),
+                Ok(tr) => json_ok(PROFILE, StatusCode::OK, &tr),
+                Err(err) => err_to_response(PROFILE, &err),
             }
         }
         (&Method::GET, ["api", "sessions", id, "events"]) => {
             match state.backend.subscribe((*id).to_owned()).await {
-                Ok(rx) => sse_response(rx, state.shutdown_rx.clone()),
-                Err(err) => err_to_response(&err),
+                Ok(rx) => sse_response(
+                    rx,
+                    SseOptions {
+                        event_name: "daemon",
+                        keepalive: Some(SSE_KEEPALIVE_INTERVAL),
+                        shutdown_rx: Some(state.shutdown_rx.clone()),
+                        profile: PROFILE,
+                    },
+                ),
+                Err(err) => err_to_response(PROFILE, &err),
             }
         }
         (&Method::POST, ["api", "sessions", ..]) => {
             if !role.can_control() {
-                return json_error(StatusCode::FORBIDDEN, "view-only session cannot mutate");
+                return json_error(
+                    PROFILE,
+                    StatusCode::FORBIDDEN,
+                    "view-only session cannot mutate",
+                );
             }
             route_control_post(state, segs, req).await
         }
-        _ => json_error(StatusCode::NOT_FOUND, "unknown mobile API route"),
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile API route"),
     }
 }
 
@@ -397,107 +410,55 @@ async fn route_control_post(
     req: Request<Incoming>,
 ) -> Response<RespBody> {
     match segs {
-        ["api", "sessions"] => match read_json::<CreateSessionRequest>(req).await {
+        ["api", "sessions"] => match read_json::<CreateSessionRequest>(req, PROFILE).await {
             Ok(body) => match state.backend.create_session(body).await {
-                Ok(created) => json_ok(StatusCode::CREATED, &created),
-                Err(err) => err_to_response(&err),
+                Ok(created) => json_ok(PROFILE, StatusCode::CREATED, &created),
+                Err(err) => err_to_response(PROFILE, &err),
             },
             Err(resp) => *resp,
         },
-        ["api", "sessions", id, "turns"] => match read_json::<StartTurnRequest>(req).await {
-            Ok(body) => match state.backend.start_turn((*id).to_owned(), body).await {
-                Ok(()) => json_ok(StatusCode::ACCEPTED, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
-            },
-            Err(resp) => *resp,
-        },
-        ["api", "sessions", id, "steer"] => match read_json::<SteerRequest>(req).await {
+        ["api", "sessions", id, "turns"] => {
+            match read_json::<StartTurnRequest>(req, PROFILE).await {
+                Ok(body) => match state.backend.start_turn((*id).to_owned(), body).await {
+                    Ok(()) => json_ok(PROFILE, StatusCode::ACCEPTED, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        ["api", "sessions", id, "steer"] => match read_json::<SteerRequest>(req, PROFILE).await {
             Ok(body) => match state.backend.steer((*id).to_owned(), body.text).await {
-                Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
+                Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(PROFILE, &err),
             },
             Err(resp) => *resp,
         },
         ["api", "sessions", id, "interrupt"] => {
             match state.backend.interrupt((*id).to_owned()).await {
-                Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
+                Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(PROFILE, &err),
             }
         }
-        ["api", "sessions", id, "approve"] => match read_json::<MobileApproveRequest>(req).await {
-            Ok(body) => match state.backend.approve((*id).to_owned(), body).await {
-                Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
-            },
-            Err(resp) => *resp,
-        },
-        ["api", "sessions", id, "ask"] => match read_json::<MobileAskAnswerRequest>(req).await {
-            Ok(body) => match state.backend.answer_ask((*id).to_owned(), body).await {
-                Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
-            },
-            Err(resp) => *resp,
-        },
-        _ => json_error(StatusCode::NOT_FOUND, "unknown mobile API route"),
+        ["api", "sessions", id, "approve"] => {
+            match read_json::<MobileApproveRequest>(req, PROFILE).await {
+                Ok(body) => match state.backend.approve((*id).to_owned(), body).await {
+                    Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        ["api", "sessions", id, "ask"] => {
+            match read_json::<MobileAskAnswerRequest>(req, PROFILE).await {
+                Ok(body) => match state.backend.answer_ask((*id).to_owned(), body).await {
+                    Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile API route"),
     }
-}
-
-fn sse_response(
-    mut rx: broadcast::Receiver<DaemonEvent>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Response<RespBody> {
-    let (tx, body_rx) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(async move {
-        if tx
-            .send(Bytes::from_static(b": connected\n\n"))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut ping = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-        ping.tick().await;
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = ping.tick() => {
-                    if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() {
-                        break;
-                    }
-                }
-                ev = rx.recv() => match ev {
-                    Ok(item) => {
-                        if let Ok(json) = serde_json::to_string(&item) {
-                            let frame = format!("id: {}\nevent: daemon\ndata: {json}\n\n", item.seq);
-                            if tx.send(Bytes::from(frame)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        let frame = format!(": lagged {n} events\n\n");
-                        if tx.send(Bytes::from(frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    });
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header("x-accel-buffering", "no")
-        .body(RespBody::Stream(body_rx))
-        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse response error"))
 }
 
 fn html_response() -> Response<RespBody> {
@@ -509,10 +470,10 @@ fn html_response() -> Response<RespBody> {
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header(header::CONTENT_SECURITY_POLICY, CSP_HEADER)
-        .body(RespBody::Once(Some(Bytes::from_static(
+        .body(RespBody::bytes(Bytes::from_static(
             MOBILE_PWA_HTML.as_bytes(),
-        ))))
-        .unwrap_or_else(|_| Response::new(RespBody::Once(None)))
+        )))
+        .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }
 
 fn manifest_response() -> Response<RespBody> {
@@ -524,75 +485,10 @@ fn manifest_response() -> Response<RespBody> {
         )
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(RespBody::Once(Some(Bytes::from_static(
+        .body(RespBody::bytes(Bytes::from_static(
             MANIFEST_JSON.as_bytes(),
-        ))))
-        .unwrap_or_else(|_| Response::new(RespBody::Once(None)))
-}
-
-async fn read_json<T: DeserializeOwned>(
-    req: Request<Incoming>,
-) -> std::result::Result<T, Box<Response<RespBody>>> {
-    let mut body = req.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| {
-            Box::new(json_error(
-                StatusCode::BAD_REQUEST,
-                &format!("read body: {e}"),
-            ))
-        })?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY {
-                return Err(Box::new(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit",
-                )));
-            }
-            buf.extend_from_slice(chunk);
-        }
-    }
-    serde_json::from_slice(&buf).map_err(|e| {
-        Box::new(json_error(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid JSON: {e}"),
-        ))
-    })
-}
-
-fn extract_bearer(auth: Option<&http::HeaderValue>) -> Option<&str> {
-    let raw = auth.and_then(|v| v.to_str().ok())?;
-    raw.strip_prefix("Bearer ").map(str::trim)
-}
-
-fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> Response<RespBody> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(RespBody::Once(Some(Bytes::from(body))))
-        .unwrap_or_else(|_| Response::new(RespBody::Once(None)))
-}
-
-fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
-    json_ok(
-        status,
-        &ErrorResponse {
-            error: msg.to_owned(),
-        },
-    )
-}
-
-fn err_to_response(err: &HrnError) -> Response<RespBody> {
-    let status = match err {
-        HrnError::Auth(_) => StatusCode::UNAUTHORIZED,
-        HrnError::Config(_) | HrnError::Tool(_) => StatusCode::BAD_REQUEST,
-        HrnError::Store(_) => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    json_error(status, &err.to_string())
+        )))
+        .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }
 
 #[cfg(test)]

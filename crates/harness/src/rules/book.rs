@@ -1,5 +1,5 @@
-//! Rules (omp's rulebook): Markdown instruction files with `globs` / `alwaysApply` front matter,
-//! discovered from the `.harness`, `.omp`, `.claude` and `.cursor` directories of the user and the
+//! Rules (rulebook): Markdown instruction files with `globs` / `alwaysApply` front matter,
+//! discovered from the `.harness`, `.claude` and `.cursor` directories of the user and the
 //! project.
 //!
 //! - `alwaysApply: true` (or a sticky `RULES.md`): the body joins the system prompt from the
@@ -145,9 +145,9 @@ pub struct Rulebook {
 
 impl Rulebook {
     /// Discover the rules of `cwd`, lowest precedence first so later layers override same-named
-    /// rules: user `~/.cursor`, `~/.claude`, `~/.omp/agent`, `~/.harness`, then project `.claude`,
-    /// `.cursor`, `.omp`, `.harness`. Sticky `RULES.md` files (forced always-apply) follow omp's
-    /// naming: `RULES` for the user one, `RULES@project` for the project one.
+    /// rules: user `~/.cursor`, `~/.claude`, `~/.harness`, then project `.claude`,
+    /// `.cursor`, `.harness`. Sticky `RULES.md` files (forced always-apply) are named
+    /// `RULES` for the user layer and `RULES@project` for the project layer.
     ///
     /// # Errors
     /// Propagates unreadable directories or rule files.
@@ -157,20 +157,14 @@ impl Rulebook {
             for (base, sticky) in [
                 (".cursor", None),
                 (".claude", None),
-                (".omp/agent", Some("RULES")),
                 (".harness", Some("RULES")),
             ] {
-                let mut dir = home.clone();
-                for seg in base.split('/') {
-                    dir.push(seg);
-                }
-                load_layer(fs, &dir, sticky, &mut rules)?;
+                load_layer(fs, &home.join(base), sticky, &mut rules)?;
             }
         }
         for (base, sticky) in [
             (".claude", None),
             (".cursor", None),
-            (".omp", Some("RULES@project")),
             (".harness", Some("RULES@project")),
         ] {
             load_layer(fs, &cwd.join(base), sticky, &mut rules)?;
@@ -349,7 +343,7 @@ mod tests {
                 "/ws/.harness/rules/style.md",
                 "---\nglobs: src/*.rs\nalwaysApply: true\n---\nAlways style rule",
             )
-            .with("/ws/.omp/RULES.md", "Sticky project rule")
+            .with("/ws/.harness/RULES.md", "Sticky project rule")
     }
 
     #[test]

@@ -76,6 +76,14 @@ impl JobGuard {
             .record
             .settle(self.generation, JobStatus::Failed, reason, None, None, now);
         self.expectation = None;
+        if let Some(wt) = self.record.take_worktree()
+            && let Some(reg) = &self.registry
+            && let Some(isolator) = reg.host().and_then(|h| h.isolator)
+        {
+            let _ = reg.spawn(Box::pin(async move {
+                let _ = isolator.cleanup(&wt).await;
+            }));
+        }
     }
 
     /// Release the inbox reservation without mutating the record (used when a revive spawn fails
@@ -263,12 +271,16 @@ impl AgentRegistry {
             fs: Arc::clone(&runtime.fs),
             clock: Arc::clone(&runtime.clock),
             config: runtime.config.clone(),
-            extra_hooks: runtime.extra_hooks.clone(),
+            extra_hooks: runtime
+                .extra_hooks
+                .iter()
+                .filter(|h| h.inherit_in_subagent())
+                .cloned()
+                .collect(),
             rules_seen: Arc::clone(&runtime.rules_seen),
             todos: Arc::clone(&runtime.todos),
             grants: Arc::clone(&runtime.grants),
             isolator: runtime.isolator.clone(),
-            dynamic_tools: runtime.dynamic_tools.clone(),
             snap_renderer: runtime.snap_renderer.clone(),
             speculative: Arc::clone(&runtime.speculative),
             urls: Arc::downgrade(&runtime.urls),
@@ -487,14 +499,6 @@ impl AgentRegistry {
         depth
     }
 
-    /// Live scoped [`AgentRuntime`] of child session `session_id`, if currently active.
-    pub(crate) fn live_runtime_for_session(&self, session_id: &str) -> Option<AgentRuntime> {
-        self.list()
-            .iter()
-            .find(|a| !a.is_main && a.state().session_id.as_deref() == Some(session_id))
-            .and_then(|a| a.state().live.as_ref().map(|h| h.runtime.clone()))
-    }
-
     /// Every agent of the registry, oldest first.
     pub(crate) fn records(&self) -> Vec<Arc<AgentRecord>> {
         self.list().clone()
@@ -549,37 +553,50 @@ impl AgentRegistry {
         Ok(())
     }
 
-    /// Park every non-main `Idle` agent whose idle age has reached `agent_idle_ttl_ms`.
-    /// Drops their live runtime handles while keeping records, transcripts, and artifacts.
+    /// Park every non-main `Idle` agent whose idle age has reached `agent_idle_ttl_ms` and clean
+    /// up any leaked worktree checkouts still attached to non-running records.
+    /// Drops parked agents' live runtime handles while keeping records, transcripts, and artifacts.
     /// Returns the IDs of agents transitioned to [`JobStatus::Parked`].
     pub fn sweep_idle(&self) -> Vec<String> {
         let ttl = i64::try_from(self.idle_ttl_ms()).unwrap_or(i64::MAX);
-        if ttl <= 0 {
-            return Vec::new();
-        }
         let now = self.clock.now_ms();
         let records = self.records();
         let mut parked = Vec::new();
+        let mut cleanup_worktrees = Vec::new();
         for agent in records {
             if agent.is_main {
                 continue;
             }
-            let transitioned = {
+            let (transitioned, may_clean_wt) = {
                 let mut s = agent.state();
-                if s.status == JobStatus::Idle
+                if ttl > 0
+                    && s.status == JobStatus::Idle
                     && s.idle_since_ms > 0
                     && now.saturating_sub(s.idle_since_ms) >= ttl
                 {
                     s.status = JobStatus::Parked;
                     s.live = None;
-                    true
+                    (true, true)
                 } else {
-                    false
+                    (false, s.status != JobStatus::Running)
                 }
             };
+            if may_clean_wt && let Some(wt) = agent.take_worktree() {
+                cleanup_worktrees.push(wt);
+            }
             if transitioned {
                 self.persist_meta(&agent);
                 parked.push(agent.id.clone());
+            }
+        }
+        if !cleanup_worktrees.is_empty()
+            && let Some(isolator) = self.host().and_then(|h| h.isolator)
+        {
+            for wt in cleanup_worktrees {
+                let iso = Arc::clone(&isolator);
+                let _ = self.spawn(Box::pin(async move {
+                    let _ = iso.cleanup(&wt).await;
+                }));
             }
         }
         parked
@@ -926,7 +943,7 @@ impl AgentRecord {
 // Agent lifecycle state, records, snapshots, usage counters, and inbox delivery formatting.
 
 use crate::artifacts::ArtifactRecord;
-use crate::isolation::{DynamicToolResolver, IsolatedWorktree, WorktreeIsolator};
+use crate::isolation::{IsolatedWorktree, WorktreeIsolator};
 use crate::profiles::SubagentProfile;
 use crate::registry::ToolRegistry;
 use crate::runtime::HarnessConfig;
@@ -1031,7 +1048,6 @@ pub(crate) struct ReviveHost {
     pub todos: Arc<hrn_kernel::todo::TodoBoards>,
     pub grants: Arc<crate::approvals::GrantCache>,
     pub isolator: Option<Arc<dyn WorktreeIsolator>>,
-    pub dynamic_tools: Option<Arc<dyn DynamicToolResolver>>,
     pub snap_renderer: Option<Arc<dyn hrn_kernel::SnapRenderer>>,
     pub speculative: crate::compaction::SpeculativeMap,
     pub urls: Weak<UrlRouter>,
@@ -2019,7 +2035,7 @@ pub(crate) async fn finalize_isolation(
         child_succeeded,
         artifacts,
     };
-    match iso.isolator.finalize(&iso.worktree, req).await {
+    let mut lines = match iso.isolator.finalize(&iso.worktree, req).await {
         Ok(outcome) => {
             record.set_isolation_result(outcome.patch_path.clone(), outcome.branch.clone());
             let mut lines = Vec::new();
@@ -2036,7 +2052,16 @@ pub(crate) async fn finalize_isolation(
             lines
         }
         Err(err) => vec![format!("worktree isolation finalize failed: {err}")],
+    };
+    // Remove the temporary worktree checkout once the patch (and optional git branch) is captured.
+    // Taking from `record` prevents racing with a concurrent `kill` that already took ownership;
+    // `cleanup` only deletes the checkout directory and leaves any `hrn/task/<id>` branch intact.
+    if let Some(wt) = record.take_worktree()
+        && let Err(err) = iso.isolator.cleanup(&wt).await
+    {
+        lines.push(format!("worktree cleanup warning: {err}"));
     }
+    lines
 }
 
 // ===== merged from agent_restore_job.rs =====
@@ -2563,7 +2588,6 @@ impl AgentRegistry {
             todos: Arc::clone(&host.todos),
             grants: Arc::clone(&host.grants),
             isolator: host.isolator.clone(),
-            dynamic_tools: host.dynamic_tools.clone(),
             snap_renderer: host.snap_renderer.clone(),
             speculative: Arc::clone(&host.speculative),
             title_revs: Arc::default(),
@@ -2816,7 +2840,6 @@ fn resolve_profile(
             blocking: false,
             structured: false,
             advisor: None,
-            prewalk_ignored: false,
             source: crate::discovery::DiscoverySource::BuiltIn,
         })
 }

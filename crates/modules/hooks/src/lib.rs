@@ -1,9 +1,10 @@
 //! User extensibility: hook scripts, custom tools and skill management.
 //!
 //! - **User hooks** — executables under any layer's `hooks/` directory, commands in the
-//!   `[hooks]` config table, paths from `--hook`, and Claude-Code-style `settings.json` hooks.
-//!   Each gets a JSON event on stdin (`pre_tool`, `post_tool`, `turn_end`, `session_start`,
-//!   `user_prompt`) and answers with a JSON decision (block, rewrite arguments, inject context)
+//!   `[hooks]` config table, paths or commands from `--hook`, Claude-Code-style `settings.json`
+//!   hooks, and an automatic native HTTP sink when `HRN_MUX_URL` + `HRN_TAB_ID` + `HRN_TAB_TOKEN`
+//!   are set. Each gets a JSON event (`pre_tool`, `post_tool`, `turn_end`, `session_start`,
+//!   `user_prompt`) and may answer with a JSON decision (block, rewrite arguments, inject context)
 //!   under a timeout.
 //! - **Custom tools** — a `<name>.json` schema plus a `<name>` executable (or `.mjs` module) in
 //!   any layer's `tools/` directory; arguments arrive as JSON on stdin, the result comes back on
@@ -15,6 +16,7 @@ mod config;
 mod decision;
 mod discover;
 mod hook;
+mod mux;
 mod run;
 mod tools;
 
@@ -39,9 +41,17 @@ impl UrlScheme for HooksScheme {
     fn read(&self, ctx: &ToolContext, rest: &str) -> Result<UrlBody> {
         let rest = rest.trim_matches('/');
         if !rest.is_empty() {
-            let subs = self.runner.subs(&ctx.cwd, rest);
+            let mut labels: Vec<String> = self
+                .runner
+                .subs(&ctx.cwd, rest)
+                .into_iter()
+                .map(|s| s.label)
+                .collect();
+            if let Some(mux_label) = self.runner.mux_label() {
+                labels.push(mux_label);
+            }
             return Ok(UrlBody::Text(
-                json!({"event": rest, "hooks": subs.iter().map(|s| s.label.clone()).collect::<Vec<_>>()}).to_string(),
+                json!({"event": rest, "hooks": labels}).to_string(),
             ));
         }
         let lines: Vec<String> = self

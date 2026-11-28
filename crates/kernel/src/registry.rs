@@ -7,7 +7,6 @@
 
 use crate::error::{CancelFlag, HrnError, Result};
 use crate::help::HelpPages;
-use crate::ports::EvalHost;
 use crate::proc::ProcSource;
 use crate::traits::{BoxFuture, DeferredTool, HarnessHook, LlmProvider, Tool};
 use crate::urls::UrlScheme;
@@ -110,6 +109,9 @@ pub struct Registered {
     pub procs: Vec<Arc<dyn ProcSource>>,
     /// Paragraphs appended to the system prompt.
     pub prompt_sections: Vec<String>,
+    /// Paragraphs appended to the system prompt only when an interactive user `ask` channel is
+    /// available (suppressed in headless runs and leaf subagents).
+    pub interactive_prompt_sections: Vec<String>,
     /// Reference pages served under `help://`, keyed by page name.
     pub help_pages: HelpPages,
     /// Top-level `hrn <name>` commands.
@@ -122,7 +124,6 @@ pub struct Registry {
     host: Host,
     config: BTreeMap<String, Value>,
     llm: Option<Arc<dyn LlmProvider>>,
-    eval_host: Option<Arc<dyn EvalHost>>,
     shared: Arc<Shared>,
     registering: Option<&'static str>,
     /// Which module owns each tool / scheme name, so a clash names both.
@@ -146,7 +147,6 @@ impl Registry {
             host,
             config,
             llm: None,
-            eval_host: None,
             shared,
             registering: None,
             owners: HashMap::new(),
@@ -165,18 +165,6 @@ impl Registry {
     /// The model router, absent for a registry built without one (module commands).
     pub fn llm(&self) -> Option<Arc<dyn LlmProvider>> {
         self.llm.clone()
-    }
-
-    /// Hand `modules/eval` the host bridge for tool calls, subagent spawns, and completions.
-    #[must_use]
-    pub fn with_eval_host(mut self, host: Arc<dyn EvalHost>) -> Self {
-        self.eval_host = Some(host);
-        self
-    }
-
-    /// The eval host bridge, absent outside a live agent runtime.
-    pub fn eval_host(&self) -> Option<Arc<dyn EvalHost>> {
-        self.eval_host.clone()
     }
 
     /// Run one module's registration under the module id `id`: one lowercase name segment, given
@@ -311,6 +299,12 @@ impl Registry {
     /// Append a paragraph to the system prompt.
     pub fn prompt_section(&mut self, text: impl Into<String>) {
         self.out.prompt_sections.push(text.into());
+    }
+
+    /// Append a paragraph to the system prompt only for interactive sessions that have an active
+    /// user `ask` channel (suppressed in headless runs and leaf subagents).
+    pub fn interactive_prompt_section(&mut self, text: impl Into<String>) {
+        self.out.interactive_prompt_sections.push(text.into());
     }
 
     /// Contribute one `help://<page>` reference page (the text a tool description points to

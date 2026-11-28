@@ -18,6 +18,8 @@ pub use seal::{
 };
 pub use sse::{SseEvent, SseParser};
 pub use ws::{
-    WsEvent, WsReader, WsStream, WsWriter, connect_loopback_ws, connect_ws, connect_ws_timeout,
-    loopback_http_get,
+    DEFAULT_MAX_WS_MESSAGE_BYTES, UpgradedWsReader, UpgradedWsStream, UpgradedWsWriter, WsCodec,
+    WsCodecReader, WsCodecWriter, WsConfig, WsEvent, WsFrame, WsMessage, WsOpcode, WsReader,
+    WsRole, WsStream, WsWriter, connect_loopback_ws, connect_ws, connect_ws_timeout,
+    loopback_http_get, split_upgraded_ws, ws_accept_key, ws_upgrade_response,
 };

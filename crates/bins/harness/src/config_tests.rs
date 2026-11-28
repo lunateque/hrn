@@ -384,13 +384,16 @@ fn example_toml_parses_and_matches_builtin_catalog() {
     let cfg = Config::parse(example).expect("hrn.example.toml must parse cleanly");
     assert_eq!(cfg.llm.presets["opus"].id, "claude-opus-4-6");
     assert_eq!(cfg.llm.presets["opus"].context_window, Some(1_000_000));
-    assert_eq!(cfg.llm.presets["codex"].id, "gpt-6.2-sol");
-    assert_eq!(cfg.llm.presets["codex"].context_window, Some(500_000));
+    assert_eq!(cfg.llm.presets["codex"].id, "gpt-5.3-codex");
+    assert_eq!(cfg.llm.presets["codex"].context_window, Some(400_000));
     assert_eq!(cfg.llm.presets["flash"].id, "gemini-2.5-flash");
+    assert_eq!(cfg.llm.presets["flash"].context_window, Some(1_048_576));
 
-    let auth = std::env::temp_dir().join(format!("hrn-example-cat-{}", std::process::id()));
-    let home = auth.join("home");
-    std::fs::create_dir_all(&auth).expect("dir");
+    let root = std::env::temp_dir().join(format!("hrn-example-cat-{}", std::process::id()));
+    let home = root.join("home");
+    let auth = root.join("auth");
+    std::fs::create_dir_all(&home).expect("dir");
+    std::fs::create_dir_all(&auth).expect("auth");
     std::fs::write(
         auth.join(hrn_edge_oauth::Subscription::Claude.file_name()),
         "{}",
@@ -401,11 +404,14 @@ fn example_toml_parses_and_matches_builtin_catalog() {
         "{}",
     )
     .expect("chatgpt");
-    let no_env = |_: &str| None;
-    let catalogs = hrn_edge_llm::standard_catalogs_with_env(&home, &auth, Some(&no_env));
+    let env_fn = |k: &str| match k {
+        "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "GEMINI_API_KEY" => Some("test-key".to_owned()),
+        _ => None,
+    };
+    let catalogs = hrn_edge_llm::standard_catalogs_with_env(&home, &auth, Some(&env_fn));
     let mut builtin = LlmConfig::default();
     builtin.absorb_all(catalogs);
-    std::fs::remove_dir_all(&auth).ok();
+    std::fs::remove_dir_all(&root).ok();
 
     let opus_builtin = builtin
         .presets
@@ -417,10 +423,18 @@ fn example_toml_parses_and_matches_builtin_catalog() {
     );
     let codex_builtin = builtin
         .presets
-        .get("openai-codex/gpt-6.2-sol")
+        .get("openai/gpt-5.3-codex")
         .expect("codex example id must exist in built-in models.yml");
     assert_eq!(
         cfg.llm.presets["codex"].context_window,
         codex_builtin.context_window
+    );
+    let flash_builtin = builtin
+        .presets
+        .get("gemini/gemini-2.5-flash")
+        .expect("flash example id must exist in built-in models.yml");
+    assert_eq!(
+        cfg.llm.presets["flash"].context_window,
+        flash_builtin.context_window
     );
 }

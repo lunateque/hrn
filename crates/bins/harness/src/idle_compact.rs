@@ -1,14 +1,13 @@
-//! Background idle-session compaction drivers for `hrn chat` and `hrn rpc`/`acp`.
+//! Background idle-session compaction driver for `hrn chat`.
 //!
 //! When `[compaction.idle] enabled = true`, an idle session whose inactivity exceeds
 //! `effective_timeout_secs()` (>= 60 s) and whose projected context exceeds `threshold_tokens`
 //! triggers `AgentRuntime::compact_idle` with `auto_continue = false`.
 
 use crate::chat::chat_ui::UiEvents;
-use hrn_harness::{AgentRuntime, SessionControl};
-use hrn_kernel::{AgentEvent, BoxFuture, CancelFlag, EventSink};
+use hrn_harness::AgentRuntime;
+use hrn_kernel::{CancelFlag, EventSink};
 use hrn_tui::UiSender;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -106,70 +105,6 @@ pub(crate) fn watch_chat(handle: &Handle, idle: ChatIdleHandle, tx: UiSender) {
             idle.set_busy(false);
             if let Err(err) = outcome {
                 crate::term::err_line(&format!("idle compaction failed: {err}"));
-            }
-        }
-    });
-}
-
-/// Shared idle activity tracker for `hrn rpc` / `hrn acp` sessions.
-#[derive(Clone, Default)]
-pub(crate) struct RpcIdleTracker {
-    sessions: Arc<Mutex<BTreeMap<String, (SessionControl, i64)>>>,
-}
-
-impl RpcIdleTracker {
-    /// Record activity for `session_id` alongside its live [`SessionControl`].
-    pub(crate) fn touch(&self, session_id: &str, control: SessionControl) {
-        lock(&self.sessions).insert(session_id.to_owned(), (control, now_ms()));
-    }
-
-    fn snapshot(&self) -> Vec<(String, SessionControl, u64)> {
-        let now = now_ms();
-        lock(&self.sessions)
-            .iter()
-            .map(|(id, (ctrl, ts))| {
-                let secs = u64::try_from(now.saturating_sub(*ts).max(0) / 1000).unwrap_or(0);
-                (id.clone(), ctrl.clone(), secs)
-            })
-            .collect()
-    }
-}
-
-struct DiscardSink;
-impl EventSink for DiscardSink {
-    fn emit(&self, _event: AgentEvent) -> BoxFuture<bool> {
-        Box::pin(async { true })
-    }
-}
-
-/// Spawn the background idle compaction loop for `hrn rpc` / `hrn acp` (always `auto_continue = false`).
-pub(crate) fn watch_rpc(
-    handle: &Handle,
-    runtime_slot: Arc<Mutex<AgentRuntime>>,
-    tracker: RpcIdleTracker,
-) {
-    handle.spawn(async move {
-        let events: Arc<dyn EventSink> = Arc::new(DiscardSink);
-        loop {
-            tokio::time::sleep(IDLE_POLL_INTERVAL).await;
-            let runtime = lock(&runtime_slot).clone();
-            let cfg = runtime.compaction_config();
-            if !cfg.enabled || !cfg.idle.enabled {
-                continue;
-            }
-            let min_secs = cfg.idle.effective_timeout_secs();
-            for (session_id, control, idle_secs) in tracker.snapshot() {
-                if control.is_running() || idle_secs < min_secs {
-                    continue;
-                }
-                let cancel = CancelFlag::new();
-                let outcome = runtime
-                    .compact_idle(&session_id, idle_secs, &cancel, &events)
-                    .await;
-                tracker.touch(&session_id, control);
-                if let Err(err) = outcome {
-                    crate::term::err_line(&format!("rpc idle compaction failed: {err}"));
-                }
             }
         }
     });

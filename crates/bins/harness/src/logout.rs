@@ -8,15 +8,14 @@
 use crate::config::Config;
 use crate::term::out;
 use hrn_edge_http::guard;
-use hrn_edge_llm::{AuthMode, ProviderKind};
+use hrn_edge_llm::AuthMode;
 use hrn_edge_oauth::{Subscription, SubscriptionStatus, subscription_accounts_status};
 use hrn_kernel::{HrnError, Result};
 use hrn_tui::LogoutProviderChoice;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// External consumer CLI directories that `/logout` must NEVER delete from (even `.omp` paths
-/// permitted for read-only key access).
+/// External consumer CLI directories that `/logout` must NEVER delete from.
 const EXTERNAL_STORES: &[&str] = &["/.claude/", "/.codex/", "/.gemini/", "/.omp/"];
 
 /// Harness-owned credential directories inside which `/logout` and `hrn logout` may delete files.
@@ -155,12 +154,10 @@ pub(crate) fn list_logout_choices(
     if let Some(cfg) = cfg {
         for (name, entry) in &cfg.llm.providers {
             if entry.auth_mode.subscription().is_some()
-                || entry.kind == ProviderKind::AgyAcp
-                || entry.auth_mode == AuthMode::Agy
+                || out
+                    .iter()
+                    .any(|c: &LogoutProviderChoice| c.id.eq_ignore_ascii_case(name))
             {
-                continue;
-            }
-            if out.iter().any(|c| c.id.eq_ignore_ascii_case(name)) {
                 continue;
             }
             let (kind_tag, file_path) = if entry.auth_mode == AuthMode::OauthJson {
@@ -214,13 +211,6 @@ pub(crate) fn remove_provider_credentials(
 ) -> Result<String> {
     let roots = harness_credential_roots(config_path, auth_dir);
     let target = provider.trim();
-    if target.eq_ignore_ascii_case("agy") {
-        return Ok(
-            "Antigravity CLI (`agy`) manages its own credentials; `hrn` stores no tokens. \
-             Run `agy /logout` to sign out."
-                .to_owned(),
-        );
-    }
     if let Some(kind) = Subscription::from_id(target) {
         let file = auth_dir.join(kind.file_name());
         return delete_guarded_file(&file, &roots, kind.label());
@@ -232,12 +222,6 @@ pub(crate) fn remove_provider_credentials(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(target))
     {
-        if entry.kind == ProviderKind::AgyAcp || entry.auth_mode == AuthMode::Agy {
-            return Ok(format!(
-                "provider `{name}` delegates authentication to the `agy` CLI (`hrn` stores no \
-                 tokens); run `agy /logout` to sign out."
-            ));
-        }
         if let Some(kind) = entry.auth_mode.subscription() {
             let file = entry
                 .token_file

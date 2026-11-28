@@ -133,7 +133,6 @@ pub(crate) fn format_auth_status(cfg: &Config) -> String {
             ProviderKind::OpenaiResponses => "openai_responses",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
-            ProviderKind::AgyAcp => "agy_acp",
         };
         let state = match auth::provider_key_report(entry) {
             Ok(ok) => format!("ok ({ok})"),

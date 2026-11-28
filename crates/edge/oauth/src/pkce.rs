@@ -107,7 +107,7 @@ pub fn build_authorize_url(
 /// `code#state`, or a bare authorization code. Requires a matching `state` on every URL-shaped
 /// input and every `code#state` input. Strips surrounding quotes/angle brackets and any terminal
 /// line-wrap whitespace inside pasted URLs or `code#state` values.
-pub fn parse_manual_callback(input: &str, expected_state: &str) -> Result<String> {
+pub(crate) fn parse_manual_callback(input: &str, expected_state: &str) -> Result<String> {
     let trimmed = strip_wrapping_delimiters(input.trim());
     if trimmed.is_empty() {
         return Err(HrnError::Auth(

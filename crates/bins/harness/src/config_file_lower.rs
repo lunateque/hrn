@@ -87,6 +87,7 @@ impl Default for OutputFile {
 }
 
 /// Backend used by `/share` and `hrn share`.
+#[cfg(feature = "collab")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShareStoreKind {
     /// Post sealed ciphertext to `[share] server` (`POST <server>/s`).
@@ -97,6 +98,7 @@ pub(crate) enum ShareStoreKind {
 }
 
 /// Validated `[share]` configuration.
+#[cfg(feature = "collab")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShareConfig {
     pub(crate) store: ShareStoreKind,
@@ -104,6 +106,7 @@ pub(crate) struct ShareConfig {
     pub(crate) redact: bool,
 }
 
+#[cfg(feature = "collab")]
 impl Default for ShareConfig {
     fn default() -> Self {
         Self {
@@ -158,6 +161,7 @@ pub(super) struct CollabFile {
     pub(super) relay: String,
 }
 
+#[cfg(feature = "collab")]
 pub(super) fn lower_share(raw: &ShareFile) -> Result<ShareConfig> {
     let store = match raw.store.trim().to_ascii_lowercase().as_str() {
         "" | "blob" => ShareStoreKind::Blob,
@@ -177,6 +181,24 @@ pub(super) fn lower_share(raw: &ShareFile) -> Result<ShareConfig> {
         server,
         redact: raw.redact,
     })
+}
+
+#[cfg(not(feature = "collab"))]
+pub(super) fn validate_share(raw: &ShareFile) -> Result<()> {
+    match raw.store.trim().to_ascii_lowercase().as_str() {
+        "" | "blob" | "gist" => {}
+        other => {
+            return Err(bad(format!(
+                "[share] store `{other}` is not one of blob, gist"
+            )));
+        }
+    }
+    let server = raw.server.trim().trim_end_matches('/');
+    if !server.is_empty() {
+        hrn_edge_http::guard::check_outbound_url(server)?;
+    }
+    let _ = raw.redact;
+    Ok(())
 }
 
 pub(super) fn lower_collab(raw: &CollabFile) -> Result<CollabConfig> {
@@ -361,16 +383,6 @@ pub(super) struct ProviderFile {
     #[serde(default)]
     api_format: Option<hrn_edge_llm::KimiApiFormat>,
     timeout_secs: Option<u64>,
-    // Antigravity CLI (`kind = "agy_acp"`) specific options:
-    binary: Option<String>,
-    tool_mode: Option<hrn_edge_llm::AgyToolMode>,
-    handoff_threshold_tokens: Option<u64>,
-    handoff_model: Option<String>,
-    turn_timeout_ms: Option<u64>,
-    stall_timeout_ms: Option<u64>,
-    tool_stall_timeout_ms: Option<u64>,
-    #[serde(default)]
-    add_dirs: Vec<String>,
 }
 
 /// One `[[mcp]]` server entry in `config.toml`.
@@ -456,33 +468,9 @@ pub(super) fn lower_provider(
     if name.is_empty() {
         return Err(bad("a provider has an empty `name`"));
     }
-    let has_agy_fields = p.binary.is_some()
-        || p.tool_mode.is_some()
-        || p.handoff_threshold_tokens.is_some()
-        || p.handoff_model.is_some()
-        || p.turn_timeout_ms.is_some()
-        || p.stall_timeout_ms.is_some()
-        || p.tool_stall_timeout_ms.is_some()
-        || !p.add_dirs.is_empty();
     let key_sources = usize::from(p.api_key_env.is_some())
         + usize::from(p.api_key_file.is_some())
         + usize::from(p.oauth.is_some());
-
-    if p.kind == ProviderKind::AgyAcp {
-        return lower_agy_provider(llm, &name, p, key_sources);
-    }
-
-    if has_agy_fields {
-        return Err(bad(format!(
-            "provider `{name}`: agy_acp options (`binary`, `tool_mode`, `handoff_*`, \
-             `*_timeout_ms`, `add_dirs`) are only valid for kind = \"agy_acp\""
-        )));
-    }
-    if p.auth_mode == Some(AuthMode::Agy) {
-        return Err(bad(format!(
-            "provider `{name}`: auth_mode = \"agy\" requires kind = \"agy_acp\""
-        )));
-    }
     if key_sources > 1 {
         return Err(bad(format!(
             "provider `{name}`: set only one of api_key_env, api_key_file, or oauth"
@@ -544,58 +532,6 @@ pub(super) fn lower_provider(
     Ok(())
 }
 
-/// Lower one `kind = "agy_acp"` provider entry.
-fn lower_agy_provider(
-    llm: &mut LlmConfig,
-    name: &str,
-    p: ProviderFile,
-    key_sources: usize,
-) -> Result {
-    if let Some(mode) = p.auth_mode
-        && !matches!(mode, AuthMode::Agy | AuthMode::Default)
-    {
-        return Err(bad(format!(
-            "provider `{name}`: kind = \"agy_acp\" only accepts auth_mode = \"agy\""
-        )));
-    }
-    if key_sources > 0
-        || p.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-        || !p.header_envs.is_empty()
-    {
-        return Err(bad(format!(
-            "provider `{name}`: kind = \"agy_acp\" delegates auth and transport to the `agy` \
-             CLI; remove base_url, api_key_env, api_key_file, header_envs, and oauth"
-        )));
-    }
-    let defaults = hrn_edge_llm::AgyProviderConfig::default();
-    let agy = hrn_edge_llm::AgyProviderConfig {
-        binary: p.binary,
-        tool_mode: p.tool_mode.unwrap_or(defaults.tool_mode),
-        handoff_threshold_tokens: p
-            .handoff_threshold_tokens
-            .unwrap_or(defaults.handoff_threshold_tokens),
-        handoff_model: p.handoff_model.unwrap_or(defaults.handoff_model),
-        turn_timeout_ms: p.turn_timeout_ms.unwrap_or(defaults.turn_timeout_ms),
-        stall_timeout_ms: p.stall_timeout_ms.unwrap_or(defaults.stall_timeout_ms),
-        tool_stall_timeout_ms: p
-            .tool_stall_timeout_ms
-            .unwrap_or(defaults.tool_stall_timeout_ms),
-        add_dirs: p.add_dirs,
-    };
-    agy.validate(name)?;
-    let entry = ProviderEntry {
-        kind: ProviderKind::AgyAcp,
-        auth_mode: AuthMode::Agy,
-        prompt_cache: p.prompt_cache.unwrap_or(true),
-        agy,
-        ..ProviderEntry::default()
-    };
-    if llm.providers.insert(name.to_owned(), entry).is_some() {
-        return Err(bad(format!("duplicate provider `{name}`")));
-    }
-    Ok(())
-}
-
 /// Lower the `[providers.oauth]` block: the credential refresh config and, when an authorize
 /// URL is set, the interactive PKCE login (`hrn login <provider>`).
 pub(super) fn lower_oauth(
@@ -638,7 +574,7 @@ pub(super) fn lower_oauth(
 }
 
 impl super::Config {
-    /// Load and validate all 7 layers (defaults -> omp -> global -> project -> overlays -> env ->
+    /// Load and validate all 6 layers (defaults -> global -> project -> overlays -> env ->
     /// runtime), absorbing explicit `catalogs` underneath before validating roles and presets.
     pub(crate) fn load_layered_with_catalogs(
         input: &crate::config_layers::LayerInput,

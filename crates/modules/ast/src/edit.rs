@@ -178,7 +178,7 @@ impl Tool for AstEditTool {
                 max_files,
                 write: false,
             };
-            let response = crate::client::run(&request, &cancel).await?;
+            let response = hrn_edge_ast::client::run(&request, &cancel).await?;
             let preview = match response.into_data().map_err(HrnError::Tool)? {
                 Data::Rewrite(preview) => preview,
                 Data::Search(_) | Data::Syntax(_) => {
@@ -277,7 +277,7 @@ impl Tool for ResolveTool {
                 max_files: proposal.max_files.min(max_files),
                 write: true,
             };
-            let response = crate::client::run(&request, &cancel).await?;
+            let response = hrn_edge_ast::client::run(&request, &cancel).await?;
             let applied = match response.into_data().map_err(HrnError::Tool)? {
                 Data::Rewrite(applied) => applied,
                 Data::Search(_) | Data::Syntax(_) => {

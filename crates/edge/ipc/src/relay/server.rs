@@ -3,12 +3,12 @@
 use super::RelayConfig;
 use super::blobs::BlobStore;
 use super::rooms::{JoinError, PeerRole, RoomHub};
-use super::ws_server::{RelayWsEvent, split_upgraded};
-use crate::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, sha256, ws_accept_key};
+use crate::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, sha256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use hrn_edge_http::seal::{NONCE_LEN, TAG_LEN, is_valid_id};
+use hrn_edge_http::{WsEvent, split_upgraded_ws, ws_upgrade_response};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -200,7 +200,6 @@ fn handle_ws_room(
         return join_error_response(err);
     }
 
-    let accept = ws_accept_key(&key);
     let room_owned = room_id.to_owned();
     let max_frame = state.cfg.max_ws_frame_bytes;
     let on_upgrade = hyper::upgrade::on(req);
@@ -211,15 +210,7 @@ fn handle_ws_room(
         run_ws_peer(upgraded, room_owned, role, max_frame, state).await;
     });
 
-    let mut resp = Response::new(Full::new(Bytes::new()));
-    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = resp.headers_mut();
-    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    if let Ok(val) = HeaderValue::from_str(&accept) {
-        headers.insert("sec-websocket-accept", val);
-    }
-    resp
+    ws_upgrade_response(&key, Full::new(Bytes::new()))
 }
 
 async fn run_ws_peer(
@@ -229,7 +220,7 @@ async fn run_ws_peer(
     max_frame_bytes: usize,
     state: Arc<RelayState>,
 ) {
-    let (mut reader, mut writer) = split_upgraded(upgraded, max_frame_bytes);
+    let (mut reader, mut writer) = split_upgraded_ws(upgraded, max_frame_bytes);
     let Ok((peer_id, conn_token, mut out_rx)) = state.rooms.join(&room_id, role) else {
         let _ = writer.send_close().await;
         return;
@@ -268,15 +259,15 @@ async fn run_ws_peer(
             _ = &mut done_rx => break,
             ev_res = reader.next_event() => {
                 match ev_res {
-                    Ok(RelayWsEvent::Binary(data)) => {
+                    Ok(WsEvent::Binary(data)) => {
                         state
                             .rooms
                             .route_frame(&room_id, role, peer_id, conn_token, &data);
                     }
-                    Ok(RelayWsEvent::Ping(payload)) => {
+                    Ok(WsEvent::Ping(payload)) => {
                         let _ = pong_tx.try_send(payload);
                     }
-                    Ok(RelayWsEvent::Closed) | Err(_) => break,
+                    Ok(WsEvent::Text(_) | WsEvent::Closed) | Err(_) => break,
                 }
             }
         }

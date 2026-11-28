@@ -425,7 +425,10 @@ fn nested_agent_url_resolves() {
             text_reply("nested leaf payload"),
             text_reply("lead summary complete"),
         ],
-        TaskConfig::default(),
+        TaskConfig {
+            max_recursion_depth: 2,
+            ..TaskConfig::default()
+        },
     );
     h.spawn(&json!({"context": "ctx", "tasks": [{"name": "lead", "agent": "task", "task": "coordinate", "solutionSpace": "s"}]}));
 

@@ -153,7 +153,7 @@ pub(crate) fn data_dir(
         .ok_or_else(|| HrnError::Config("cannot locate a per-user data directory".into()))
 }
 
-/// Subscription logins (`hrn login claude|chatgpt`): `<data dir>/auth`.
+/// Subscription logins (`hrn login claude|chatgpt|kimi-code`) and `OAuth2` PKCE tokens: `<data dir>/auth`.
 pub(crate) fn auth_dir(home: Option<&Path>) -> Result<PathBuf> {
     let env = |key: &str| std::env::var(key).ok();
     Ok(data_dir(env("LOCALAPPDATA"), env("XDG_DATA_HOME"), home)?.join("auth"))

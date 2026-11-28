@@ -9,4 +9,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+hrn-kernel.workspace = true
 tokio.workspace = true

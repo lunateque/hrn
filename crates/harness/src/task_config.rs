@@ -74,7 +74,7 @@ impl Default for TaskIsolationConfig {
 pub struct TaskConfig {
     /// Maximum concurrently running subagents per root session tree.
     pub max_concurrency: usize,
-    /// Maximum subagent nesting depth (`0` disables spawning, `2` allows parent -> child -> grandchild).
+    /// Maximum subagent nesting depth (`0` disables spawning, `1` allows flat parent -> child, `2` allows grandchild).
     pub max_recursion_depth: usize,
     /// Soft LLM request budget per subagent run (1.5x triggers a hard stop; `0` disables).
     pub soft_request_budget: usize,
@@ -138,7 +138,7 @@ fn load_defaults() -> TaskConfig {
         // Every profile then falls back to the generic `[task.max_steps]`.
         Err(_) => TaskConfig {
             max_concurrency: 32,
-            max_recursion_depth: 2,
+            max_recursion_depth: 1,
             soft_request_budget: 200,
             max_steps: 150,
             max_runtime_ms: 0,
@@ -264,7 +264,7 @@ mod tests {
         let raw: RawTaskConfig =
             serde_json::from_str(DEFAULTS_JSON).expect("task.defaults.json must parse strictly");
         assert_eq!(raw.max_concurrency, 32);
-        assert_eq!(raw.max_recursion_depth, 2);
+        assert_eq!(raw.max_recursion_depth, 1);
         assert_eq!(raw.soft_request_budget, 200);
         assert_eq!(raw.max_steps, 150);
         assert_eq!(raw.max_runtime_ms, 0);

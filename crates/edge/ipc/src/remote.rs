@@ -20,14 +20,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[path = "remote_fs.rs"]
-mod fs_ops;
-
-pub use fs_ops::{
-    MAX_SSH_READ_BYTES, RemoteFileRead, build_list_command, build_read_command, list_dir,
-    list_hosts, posix_single_quote, read_file, validate_remote_path, validate_remote_target,
-};
-
 const SSH_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const TUNNEL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 

@@ -1,33 +1,16 @@
 //! Additional Wave 10a parity tests: dynamic schema toggles, permissive schema warnings,
-//! Plan mode restrictions, dynamic tools hook, level-tagged profile conflict, and budgets.
+//! Plan mode restrictions, level-tagged profile conflict, and budgets.
 
-use super::{DummyTool, Env, StubIsolator, reply, tool_call};
+use super::{Env, StubIsolator, reply, tool_call};
 use crate::agents::JobStatus;
-use crate::isolation::DynamicToolResolver;
 use crate::runtime::AgentRuntime;
 use crate::subagent::SubagentTool;
 use crate::task_config::{TaskConfig, TaskIsolationConfig};
 use crate::testutil::{MemFs, block_on};
-use hrn_kernel::{
-    HrnError, ModelInfo, PermissionMode, Result, SessionStore, ThinkingLevel, Tool, ToolEffect,
-};
+use hrn_kernel::{ModelInfo, PermissionMode, SessionStore, ThinkingLevel, Tool};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-struct StubDynamicTools;
-impl DynamicToolResolver for StubDynamicTools {
-    fn resolve(&self, _session_id: &str, names: &[String]) -> Result<Vec<Arc<dyn Tool>>> {
-        if names.iter().any(|n| n == "custom_eval_fn") {
-            Ok(vec![Arc::new(DummyTool(
-                "custom_eval_fn",
-                ToolEffect::ReadOnly,
-            ))])
-        } else {
-            Err(HrnError::Tool("unknown dynamic tool".into()))
-        }
-    }
-}
 
 #[test]
 fn task_spec_omits_disabled_fields_and_exposes_enabled_ones() {
@@ -170,26 +153,7 @@ fn task_permissive_schema_warns_and_level_tagged_profile_conflicts() {
 }
 
 #[test]
-fn task_plan_mode_dynamic_tools_and_budgets() {
-    let def_env = Env::build(
-        "dyn-off",
-        vec![],
-        TaskConfig::default(),
-        MemFs::default(),
-        vec![],
-    );
-    let err = def_env
-        .call(&json!({
-            "context": "c",
-            "tasks": [{"task": "t", "solutionSpace": "s", "tools": ["custom_eval_fn"]}]
-        }))
-        .expect_err("dynamic tools disabled")
-        .to_string();
-    assert!(
-        err.contains("eval kernel tools are not enabled in this runtime"),
-        "{err}"
-    );
-
+fn task_plan_mode_and_budgets() {
     let mut plan_env = Env::build(
         "plan-mode",
         vec![reply("ok")],
@@ -205,20 +169,12 @@ fn task_plan_mode_dynamic_tools_and_budgets() {
     );
     plan_env.rt = plan_env
         .rt
-        .with_isolator(Arc::new(StubIsolator::new(plan_env.tmp.0.clone(), "")))
-        .with_dynamic_tools(Arc::new(StubDynamicTools));
+        .with_isolator(Arc::new(StubIsolator::new(plan_env.tmp.0.clone(), "")));
     let plan_ctx = plan_env.ctx(PermissionMode::Plan);
     assert!(
         block_on(SubagentTool::new(plan_env.rt.clone()).execute(
             &plan_ctx,
             json!({"context": "c", "tasks": [{"task": "t", "solutionSpace": "s", "isolated": true}]})
-        ))
-        .is_err()
-    );
-    assert!(
-        block_on(SubagentTool::new(plan_env.rt.clone()).execute(
-            &plan_ctx,
-            json!({"context": "c", "tasks": [{"task": "t", "solutionSpace": "s", "tools": ["custom_eval_fn"]}]})
         ))
         .is_err()
     );

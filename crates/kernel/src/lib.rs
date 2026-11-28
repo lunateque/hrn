@@ -10,6 +10,7 @@ mod dag;
 mod effect;
 mod error;
 mod form;
+pub mod glob;
 mod goal;
 mod help;
 mod inbox;
@@ -37,6 +38,7 @@ pub use dag::{
 pub use effect::{GoalOp, RewindTo, SessionEffect};
 pub use error::{CancelFlag, Cancelled, HrnError, Result};
 pub use form::{Answer, Choice, Field, Form, Item, Kind, Spec, Submission, TextKind};
+pub use glob::{eq_path_segment, path_matches_pattern};
 pub use goal::{Goal, GoalStatus};
 pub use help::{HelpPages, HelpScheme};
 pub use inbox::{Changed, Expectation, Inbox, InboxItem, format_inbox};
@@ -46,7 +48,7 @@ pub use ir::{
     ToolSpec, Usage, UsageRow,
 };
 pub use paths::{SourceLayer, resource_dirs};
-pub use ports::{ArtifactStore, EvalHost, SnapRenderer};
+pub use ports::SnapRenderer;
 pub use proc::{ProcEntry, ProcSource, ProcTable};
 pub use registry::{Command, CommandFn, CommandOutcome, Host, Registered, Registry, Shared};
 pub use thinking::{LevelSuffix, ThinkingBudgets, ThinkingLevel, split_level_suffix};

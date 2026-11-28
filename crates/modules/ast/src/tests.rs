@@ -157,3 +157,60 @@ fn tags_come_from_current_file_content() {
     write(&dir, "a.rs", "fn m() { p(2); }\n");
     assert_ne!(tag("a.rs"), first, "content changed, tag changed");
 }
+
+#[test]
+fn register_defers_all_four_ast_tools_by_default_and_eagerly_when_discover_false() {
+    use hrn_kernel::{Host, Registry, Shared};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let host = Host {
+        cwd: std::env::temp_dir(),
+        data_dir: std::env::temp_dir(),
+    };
+
+    // Default (`discover = true`): ast_grep, ast_edit, resolve, reject are all deferred.
+    let reg = Registry::new(host.clone(), BTreeMap::new(), Arc::new(Shared::new()))
+        .module("ast", crate::register)
+        .expect("register default");
+    let registered = reg.finish().expect("finish default");
+    assert!(
+        registered.tools.is_empty(),
+        "expected no eager tools by default, got {:?}",
+        registered
+            .tools
+            .iter()
+            .map(|t| t.spec().name)
+            .collect::<Vec<_>>()
+    );
+    let mut deferred_names: Vec<(String, String)> = registered
+        .deferred
+        .iter()
+        .map(|d| (d.group.clone(), d.short_name.clone()))
+        .collect();
+    deferred_names.sort();
+    assert_eq!(
+        deferred_names,
+        vec![
+            ("ast".to_owned(), "ast_edit".to_owned()),
+            ("ast".to_owned(), "ast_grep".to_owned()),
+            ("ast".to_owned(), "reject".to_owned()),
+            ("ast".to_owned(), "resolve".to_owned()),
+        ]
+    );
+
+    // Explicit `discover = false`: all four tools are registered eagerly.
+    let mut cfg = BTreeMap::new();
+    cfg.insert("ast".to_owned(), json!({"discover": false}));
+    let reg = Registry::new(host, cfg, Arc::new(Shared::new()))
+        .module("ast", crate::register)
+        .expect("register eager");
+    let registered = reg.finish().expect("finish eager");
+    assert!(registered.deferred.is_empty());
+    let mut eager_names: Vec<String> = registered.tools.iter().map(|t| t.spec().name).collect();
+    eager_names.sort();
+    assert_eq!(
+        eager_names,
+        vec!["ast_edit", "ast_grep", "reject", "resolve"]
+    );
+}

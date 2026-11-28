@@ -182,9 +182,7 @@ fn draw_picker_choices(
             spans.push(Span::styled(badge, theme::dim()));
         }
         if is_sel {
-            for span in &mut spans {
-                span.style = span.style.bg(theme::SELECTED_BG);
-            }
+            crate::list_util::pad_selected_row(&mut spans, w);
         }
         buf.set_line(area.x, y, &Line::from(spans), area.width);
     }

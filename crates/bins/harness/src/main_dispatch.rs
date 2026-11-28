@@ -1,14 +1,14 @@
 //! Command handlers split out of `main.rs` to keep every file well under the line cap.
 
 use crate::cli::{
-    CommitArgs, ConfigCommand, DryBalanceArgs, GcArgs, GitArgs, McpCommand, ProvidersCommand,
-    RemoteCommand, SessionsCommand, UpdateArgs, WorktreeCommand,
+    CommitArgs, ConfigCommand, DryBalanceArgs, GcArgs, GitArgs, McpCommand, RemoteCommand,
+    SessionsCommand, UpdateArgs, WorktreeCommand,
 };
 use crate::{
     active_agent_dir, app_data_dir, auth_location, commands, commit, config_cmd, database_location,
     dry_balance, export, gc, git_cmd, global_config_path, host_key_location, import_cmd,
-    layer_input, load_config, mcp, models, omp_import, remote, remote_hosts_location,
-    run_file_location, stats, stats_names, update, wiring, worktree,
+    layer_input, load_config, mcp, models, remote, remote_hosts_location, run_file_location, stats,
+    stats_names, update, wiring, worktree,
 };
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{Result, WorkspaceFs as _};
@@ -59,14 +59,6 @@ pub(crate) async fn models_command(overlays: &[PathBuf]) -> Result {
     let (cfg, ..) = wiring::load_config_with_discovery(overlays).await?;
     models::run(&cfg);
     Ok(())
-}
-
-pub(crate) fn providers_command(command: &ProvidersCommand) -> Result {
-    match command {
-        ProvidersCommand::Import(args) => {
-            omp_import::run_cli(args, &active_agent_dir()?, &global_config_path()?)
-        }
-    }
 }
 
 pub(crate) async fn config_subcommand(

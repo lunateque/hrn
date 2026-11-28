@@ -51,7 +51,7 @@ pub struct McpStatus {
 pub struct McpResourceInfo {
     /// Configured server name advertising this resource.
     pub server: String,
-    /// Resource URI addressable via `read mcp://<uri>`.
+    /// Resource URI advertised by the MCP server.
     pub uri: String,
     /// Human-readable resource name.
     pub name: String,

@@ -32,6 +32,7 @@ mod input;
 mod keymap;
 mod landing;
 mod links;
+mod list_util;
 mod local_picker;
 mod login;
 mod login_draw;

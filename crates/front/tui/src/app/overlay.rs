@@ -46,24 +46,7 @@ impl App {
     /// The completion popup as rows at most `width` columns and `max_rows` rows; empty when
     /// nothing completes or there is no room.
     pub(super) fn popup_card(&self, width: usize, max_rows: usize) -> Vec<Line<'static>> {
-        if self.login.is_some()
-            || self.logout.is_some()
-            || self.setup.is_some()
-            || self.model_hub.is_some()
-            || self.settings_ui.is_some()
-            || self.agent_hub.is_some()
-            || self.agents_hub.is_some()
-            || self.local_picker.is_some()
-            || self.link_hints.is_some()
-            || self.picker.is_some()
-            || self.tree.is_some()
-            || self.btw.is_some()
-            || self.image_modal.is_some()
-            || self.remote_qr.is_some()
-            || !self.approvals.is_empty()
-            || self.active_ask.is_some()
-            || max_rows < 3
-        {
+        if !self.approvals.is_empty() || self.active_ask.is_some() || max_rows < 3 {
             return Vec::new();
         }
         let choices = self.completions();
@@ -111,11 +94,7 @@ impl App {
                     Span::styled(choice.help.as_ref().to_owned(), theme::muted()),
                 ];
                 if on {
-                    let used: usize = spans.iter().map(Span::width).sum();
-                    spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
-                    for span in &mut spans {
-                        span.style = span.style.bg(theme::SELECTED_BG);
-                    }
+                    crate::list_util::pad_selected_row(&mut spans, inner);
                 }
                 Line::from(spans)
             })

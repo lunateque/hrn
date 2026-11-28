@@ -8,9 +8,11 @@ use std::path::PathBuf;
 mod cli_sub;
 pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
-    ImportArgs, ImportSourceArg, JoinArgs, McpCommand, ProvidersCommand, ProvidersImportArgs,
-    ProvidersImportSource, RemoteCommand, ShareArgs, UpdateArgs, UsageCommand, WorktreeCommand,
+    ImportArgs, ImportSourceArg, McpCommand, RemoteCommand, UpdateArgs, UsageCommand,
+    WorktreeCommand,
 };
+#[cfg(feature = "collab")]
+pub(crate) use cli_sub::{JoinArgs, ShareArgs};
 
 /// `hrn`: a multi-agent coding harness.
 #[derive(Debug, Parser)]
@@ -28,11 +30,6 @@ pub(crate) struct Cli {
     /// Auto-approve tools (alias for `--approval-mode yolo`).
     #[arg(long = "auto-approve", visible_alias = "yolo", global = true)]
     pub(crate) auto_approve: bool,
-    /// Serve a stdio protocol instead of the interactive chat (`text`/`json` output is `hrn exec`).
-    #[arg(long, value_name = "MODE", value_enum)]
-    pub(crate) mode: Option<ServeMode>,
-    #[command(flatten)]
-    pub(crate) serve: ServeArgs,
     /// Resume the most recent session of this directory (`hrn chat -c` does the same).
     #[arg(short = 'c', long = "continue")]
     pub(crate) continue_session: bool,
@@ -70,13 +67,8 @@ pub(crate) enum Command {
     Gc(GcArgs),
     /// Sessions, tokens and cost by model and day.
     Stats,
-    /// List the models hrn can use, named `<provider>/<id>` as omp names them.
+    /// List the models hrn can use, named `<provider>/<id>`.
     Models,
-    /// Manage or import external LLM providers (`hrn providers import omp`).
-    Providers {
-        #[command(subcommand)]
-        command: ProvidersCommand,
-    },
     /// Show provider usage limits for every logged-in subscription (`accounts` lists stored account ids).
     Usage {
         #[command(subcommand)]
@@ -92,7 +84,7 @@ pub(crate) enum Command {
     /// List discovered custom slash commands (global + project).
     Commands,
     /// Log in: provider API keys, an `OAuth2` PKCE provider, or a subscription
-    /// (`claude` = Claude Pro/Max, `chatgpt` = `ChatGPT` Plus/Pro, `kimi-code` = Kimi Code, `agy` = Antigravity CLI).
+    /// (`claude` = Claude Pro/Max, `chatgpt` = `ChatGPT` Plus/Pro, `kimi-code` = Kimi Code).
     Login(LoginArgs),
     /// Log out of a provider or subscription: delete its stored credentials.
     Logout {
@@ -141,8 +133,10 @@ pub(crate) enum Command {
         target: String,
     },
     /// Seal and share a session snapshot as an encrypted link.
+    #[cfg(feature = "collab")]
     Share(ShareArgs),
     /// Join a live encrypted collaboration room as a guest.
+    #[cfg(feature = "collab")]
     Join(JoinArgs),
     /// Manage isolated git worktrees (`<repo>/.harness/wt/<slug>`).
     Worktree {
@@ -166,66 +160,9 @@ pub(crate) enum Command {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
-    /// Serve omp's NDJSON RPC protocol on stdin/stdout.
-    Rpc(ServeArgs),
-    /// Serve omp's RPC protocol with the `ask` tool's form dialogs enabled (`rpc-ui`).
-    RpcUi(ServeArgs),
-    /// Serve Zed's Agent Client Protocol (ACP) on stdin/stdout.
-    Acp(ServeArgs),
     /// A command an installed module provides (`hrn <module command> ...`).
     #[command(external_subcommand)]
     External(Vec<String>),
-}
-
-/// Which stdio protocol `--mode` serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ServeMode {
-    /// omp's NDJSON RPC protocol.
-    Rpc,
-    /// omp's RPC protocol with `ask` form dialogs (omp's `rpc-ui`).
-    RpcUi,
-    /// Zed's Agent Client Protocol.
-    Acp,
-}
-
-/// `hrn rpc|rpc-ui|acp`: one protocol server on stdio.
-#[derive(Debug, Default, Args)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent serve flags (--yes, --no-ui, --no-lsp, --no-title)"
-)]
-pub(crate) struct ServeArgs {
-    /// Model alias or role (default: the `default` role).
-    #[arg(long, value_name = "ALIAS")]
-    pub(crate) model: Option<String>,
-    /// Thinking effort: off, low, medium, high or xhigh (default: from the config).
-    #[arg(long, value_name = "LEVEL", value_parser = parse_think)]
-    pub(crate) think: Option<ThinkingLevel>,
-    /// Working directory of agent sessions (default: the current directory).
-    #[arg(long, value_name = "DIR")]
-    pub(crate) cwd: Option<PathBuf>,
-    /// Approve every mutating tool call without asking.
-    #[arg(long)]
-    pub(crate) yes: bool,
-    /// Do not send UI requests at all: approvals are refused and `ask` reports it has nobody
-    /// to ask (`hrn --no-ui`).
-    #[arg(long)]
-    pub(crate) no_ui: bool,
-    /// Replace the base system prompt with this text, or the contents of this file.
-    #[arg(long, value_name = "TEXT|PATH")]
-    pub(crate) system_prompt: Option<String>,
-    /// Append this text (or the contents of this file) after every `APPEND_SYSTEM.md` layer.
-    #[arg(long, value_name = "TEXT|PATH")]
-    pub(crate) append_system_prompt: Option<String>,
-    /// Non-persisted session service tier (`none|auto|default|flex|scale|priority|ultrafast`).
-    #[arg(long = "service-tier", value_name = "TIER", value_parser = parse_service_tier)]
-    pub(crate) service_tier: Option<Tier>,
-    /// Disable the LSP tool and post-write/edit hooks for this session (`lsp.enabled = false`).
-    #[arg(long)]
-    pub(crate) no_lsp: bool,
-    /// Suppress automatic model-generated session titles for this run.
-    #[arg(long)]
-    pub(crate) no_title: bool,
 }
 
 /// `hrn auth <command>`.
@@ -238,7 +175,7 @@ pub(crate) enum AuthCommand {
 /// Arguments of `hrn login`.
 #[derive(Debug, Args)]
 pub(crate) struct LoginArgs {
-    /// Optional provider name (`claude`, `chatgpt`, `kimi-code`, `agy`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `groq`, `moonshot`, `xai`, `deepseek`, `custom`, or an OAuth provider). Omit for an interactive menu.
+    /// Optional provider name (`claude`, `chatgpt`, `kimi-code`, `anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, `groq`, `moonshot`, `xai`, `deepseek`, `custom`, or an OAuth provider). Omit for an interactive menu.
     pub(crate) provider: Option<String>,
     /// Headless/SSH mode: print the auth URL and paste the redirected URL or code manually.
     #[arg(long)]
@@ -246,9 +183,6 @@ pub(crate) struct LoginArgs {
     /// Print the authorization URL without trying to open a browser automatically.
     #[arg(long)]
     pub(crate) no_browser: bool,
-    /// Authentication method for `hrn login agy` (`oauth-personal` or `oauth-business`).
-    #[arg(long, value_name = "METHOD")]
-    pub(crate) method: Option<String>,
 }
 
 /// Scope filter for `hrn config list --scope`.
@@ -315,7 +249,7 @@ pub(crate) struct SourceArgs {
     /// Do not discover or inject skills at all.
     #[arg(long)]
     pub(crate) no_skills: bool,
-    /// Do not discover or inject rules (`.harness/rules`, `.omp`, `.cursor`, `.claude`).
+    /// Do not discover or inject rules (`.harness/rules`, `.cursor`, `.claude`).
     #[arg(long)]
     pub(crate) no_rules: bool,
     /// Do not inject `AGENTS.md` / `CLAUDE.md` context files.
@@ -331,9 +265,9 @@ pub(crate) struct SourceArgs {
     /// Append this text (or the contents of this file) after every `APPEND_SYSTEM.md` layer.
     #[arg(long, value_name = "TEXT|PATH")]
     pub(crate) append_system_prompt: Option<String>,
-    /// Extra hook executable for this session (repeatable); gets every event.
-    #[arg(long, value_name = "PATH")]
-    pub(crate) hook: Vec<PathBuf>,
+    /// Extra hook executable or command with arguments for this session (repeatable); gets every event.
+    #[arg(long, value_name = "CMD")]
+    pub(crate) hook: Vec<String>,
 }
 
 /// The omp role-flag surface shared by `hrn chat` and `hrn exec` (`--smol` / `--slow` /
@@ -376,7 +310,7 @@ pub(crate) struct ChatArgs {
         value_name = "SESSION",
         num_args = 0..=1,
         default_missing_value = "",
-        conflicts_with_all = ["goal", "no_session", "continue_session", "resume", "from_claude", "from_codex", "from_omp"]
+        conflicts_with_all = ["goal", "no_session", "continue_session", "resume", "from_claude", "from_codex"]
     )]
     pub(crate) restore: Option<String>,
     /// Import a Claude Code session read-only and open it in chat (`latest` when omitted).
@@ -385,7 +319,7 @@ pub(crate) struct ChatArgs {
         value_name = "SESSION",
         num_args = 0..=1,
         default_missing_value = "latest",
-        conflicts_with_all = ["resume", "continue_session", "restore", "no_session", "from_codex", "from_omp"]
+        conflicts_with_all = ["resume", "continue_session", "restore", "no_session", "from_codex"]
     )]
     pub(crate) from_claude: Option<String>,
     /// Import a Codex CLI session read-only and open it in chat (`latest` when omitted).
@@ -394,18 +328,9 @@ pub(crate) struct ChatArgs {
         value_name = "SESSION",
         num_args = 0..=1,
         default_missing_value = "latest",
-        conflicts_with_all = ["resume", "continue_session", "restore", "no_session", "from_claude", "from_omp"]
+        conflicts_with_all = ["resume", "continue_session", "restore", "no_session", "from_claude"]
     )]
     pub(crate) from_codex: Option<String>,
-    /// Import an OMP session read-only and open it in chat (`latest` when omitted).
-    #[arg(
-        long = "from-omp",
-        value_name = "SESSION",
-        num_args = 0..=1,
-        default_missing_value = "latest",
-        conflicts_with_all = ["resume", "continue_session", "restore", "no_session", "from_claude", "from_codex"]
-    )]
-    pub(crate) from_omp: Option<String>,
     /// Suppress automatic model-generated session titles for this chat session.
     #[arg(long)]
     pub(crate) no_title: bool,
@@ -480,7 +405,7 @@ pub(crate) struct ExecArgs {
     /// Resume an existing session by exact id or unique prefix.
     #[arg(long, value_name = "SESSION")]
     pub(crate) resume: Option<String>,
-    /// Override the SQLite session database path (for per-run or per-caller isolation).
+    /// Override the `SQLite` session database path (for per-run or per-caller isolation).
     #[arg(long, value_name = "PATH")]
     pub(crate) db: Option<PathBuf>,
     /// Approve every mutating tool call (file edits, shell). Without it they are refused.
@@ -557,7 +482,7 @@ pub(crate) enum SessionsCommand {
         /// Session id or unique id prefix (see `hrn sessions`).
         session: String,
     },
-    /// List or import Claude Code / Codex CLI / OMP sessions read-only into hrn.
+    /// List or import Claude Code / Codex CLI sessions read-only into hrn.
     Import(ImportArgs),
 }
 

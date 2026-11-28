@@ -7,8 +7,11 @@
 //!
 //! A terminal also answers queries. `ConPTY` asks for the cursor position (`ESC [ 6 n`) and the
 //! device attributes (`ESC [ c`) when it starts, and older hosts (Windows Server 2022) render
-//! nothing until they get an answer. The stripper collects the replies a terminal owes
-//! ([`Stripper::take_replies`]); the caller writes them back to the terminal's input.
+//! nothing until they get an answer. The stripper delegates query detection to
+//! [`crate::terminal_query::TerminalQueryScanner`] and exposes replies via
+//! [`Stripper::take_replies`]; the caller writes them back to the terminal's input.
+
+use crate::terminal_query::TerminalQueryScanner;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -25,14 +28,6 @@ enum State {
     StrEscape,
 }
 
-/// Longest CSI parameter string a recognised query has (`6` of `ESC [ 6 n`).
-const QUERY_PARAMS: usize = 2;
-/// Reply to a cursor position request: the top-left cell. There is no screen model, and the one
-/// query that must be answered, `ConPTY`'s at startup, comes from a screen that is still empty.
-const CURSOR_POSITION_REPLY: &[u8] = b"\x1b[1;1R";
-/// Reply to a primary device attributes request: a VT100 with advanced video.
-const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?1;2c";
-
 /// Incremental stripper; carries its state across chunk boundaries.
 pub(crate) struct Stripper {
     state: State,
@@ -40,12 +35,8 @@ pub(crate) struct Stripper {
     pending_cr: bool,
     /// The last byte written was a line break (or nothing was written yet).
     at_line_start: bool,
-    /// Parameter bytes of the current CSI sequence (only the first [`QUERY_PARAMS`] are kept).
-    params: [u8; QUERY_PARAMS],
-    /// How many parameter bytes the current CSI sequence has, kept or not.
-    params_len: usize,
-    /// Answers owed for the queries seen so far.
-    replies: Vec<u8>,
+    /// Pass-through query scanner sharing the unified query table.
+    scanner: TerminalQueryScanner,
 }
 
 impl Default for Stripper {
@@ -54,9 +45,7 @@ impl Default for Stripper {
             state: State::Ground,
             pending_cr: false,
             at_line_start: true,
-            params: [0; QUERY_PARAMS],
-            params_len: 0,
-            replies: Vec::new(),
+            scanner: TerminalQueryScanner::new(),
         }
     }
 }
@@ -70,6 +59,7 @@ const fn moves_lines(final_byte: u8) -> bool {
 impl Stripper {
     /// Append the plain text of `input` to `out`.
     pub(crate) fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.scanner.feed(input);
         for &b in input {
             self.byte(b, out);
         }
@@ -78,18 +68,7 @@ impl Stripper {
     /// The replies owed to the program for the queries fed so far, oldest first; each is
     /// returned once.
     pub(crate) fn take_replies(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.replies)
-    }
-
-    /// Owe a reply when the CSI sequence ending in `final_byte` is a query a terminal answers.
-    fn answer(&mut self, final_byte: u8) {
-        let params = self.params.get(..self.params_len);
-        let reply = match (final_byte, params) {
-            (b'n', Some(b"6")) => CURSOR_POSITION_REPLY,
-            (b'c', Some(b"" | b"0")) => DEVICE_ATTRIBUTES_REPLY,
-            _ => return,
-        };
-        self.replies.extend_from_slice(reply);
+        self.scanner.take_replies()
     }
 
     fn newline(&mut self, out: &mut Vec<u8>) {
@@ -108,10 +87,7 @@ impl Stripper {
         match self.state {
             State::Ground => self.ground(b, out),
             State::Escape => match b {
-                b'[' => {
-                    self.params_len = 0;
-                    self.state = State::Csi;
-                }
+                b'[' => self.state = State::Csi,
                 b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Str,
                 0x20..=0x2F => self.state = State::Intermediate,
                 _ => self.state = State::Ground,
@@ -123,19 +99,13 @@ impl Stripper {
             }
             State::Csi => match b {
                 0x40..=0x7E => {
-                    self.answer(b);
                     if moves_lines(b) {
                         self.soft_newline(out);
                     }
                     self.state = State::Ground;
                 }
                 0x1B => self.state = State::Escape,
-                _ => {
-                    if let Some(slot) = self.params.get_mut(self.params_len) {
-                        *slot = b;
-                    }
-                    self.params_len = self.params_len.saturating_add(1);
-                }
+                _ => {}
             },
             State::Str => match b {
                 0x07 => self.state = State::Ground,
@@ -227,15 +197,23 @@ mod tests {
 
     #[test]
     fn terminal_queries_are_answered_once_even_when_split() {
+        use crate::terminal_query::DA1_REPLY;
+
         let mut s = Stripper::default();
         let mut out = Vec::new();
         s.feed(b"\x1b[1t\x1b[", &mut out);
         s.feed(b"6n\x1b[c\x1b[?1004hREADY", &mut out);
         assert_eq!(out, b"READY");
-        assert_eq!(s.take_replies(), b"\x1b[1;1R\x1b[?1;2c");
+        let mut expected = b"\x1b[1;1R".to_vec();
+        expected.extend_from_slice(DA1_REPLY);
+        assert_eq!(s.take_replies(), expected);
         assert!(s.take_replies().is_empty());
-        // Not queries: a colour, DECXCPR (`?6n`), a status report (`5n`), a secondary DA (`>c`).
-        s.feed(b"\x1b[16n\x1b[?6n\x1b[5n\x1b[>c\x1b[0c", &mut out);
-        assert_eq!(s.take_replies(), b"\x1b[?1;2c");
+        // Not queries: a colour, DECXCPR (`?6n`), a status report (`5n`), a secondary DA (`>c`),
+        // or OSC 10/11 color queries.
+        s.feed(
+            b"\x1b[16n\x1b[?6n\x1b[5n\x1b[>c\x1b]10;?\x07\x1b]11;?\x1b\\\x1b[0c",
+            &mut out,
+        );
+        assert_eq!(s.take_replies(), DA1_REPLY);
     }
 }

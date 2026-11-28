@@ -4,6 +4,7 @@
 
 use super::{InputWriter, JobEntry, JobHandle, JobManager, JobSpec, JobStatus};
 use crate::ansi::Stripper;
+use crate::process_job::ProcessJob;
 use crate::{REAP_TIMEOUT, lock, resolve_program, resolve_shell, shell_env};
 use hrn_kernel::{HrnError, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, PtySize, native_pty_system};
@@ -12,8 +13,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-#[cfg(windows)]
-use win32job::{ExtendedLimitInfo, Job};
 
 /// Terminal size every `pty` job sees.
 const SIZE: PtySize = PtySize {
@@ -51,39 +50,29 @@ fn spawn_thread(
         .map_err(|e| pty_error(&format!("start {name} thread"), e))
 }
 
-/// The process tree of a `pty` job: closing its kill-on-close job ends the whole tree (Windows);
-/// elsewhere killing the leader, which is a session leader, is what the platform offers.
+/// The process tree of a `pty` job: closing its kill-on-close [`ProcessJob`] ends the whole tree
+/// (Windows) or signals its tracked process group (Unix), backed by the PTY child killer.
 struct Tree {
-    #[cfg(windows)]
-    job: Option<Job>,
+    job: Option<ProcessJob>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
 impl Tree {
     /// Contain `child`, killing it here and now when containment fails on a process still running.
-    #[cfg_attr(
-        not(windows),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "only the Windows job-object containment can fail"
-        )
-    )]
     fn new(child: &mut (dyn Child + Send + Sync)) -> Result<Self> {
         let killer = child.clone_killer();
+        let job = ProcessJob::new().map_err(|e| {
+            let _ = child.kill();
+            pty_error("create pty process job", e)
+        })?;
         #[cfg(windows)]
-        {
+        let job = {
             let handle: std::os::windows::io::RawHandle =
                 child.as_raw_handle().ok_or_else(|| {
                     let _ = child.kill();
                     HrnError::Io("pty child exposes no process handle".to_owned())
                 })?;
-            let mut limits = ExtendedLimitInfo::new();
-            limits.limit_kill_on_job_close();
-            let job = Job::create_with_limit_info(&limits).map_err(|e| {
-                let _ = child.kill();
-                pty_error("create pty job object", e)
-            })?;
-            let job = match job.assign_process(handle as isize) {
+            match job.assign_raw_handle(handle) {
                 Ok(()) => Some(job),
                 // A child that already exited has no tree left to track.
                 Err(err) => {
@@ -91,20 +80,40 @@ impl Tree {
                         let _ = child.kill();
                         return Err(pty_error("contain pty process tree", err));
                     }
-                    // A child that exited during the failed assign has no tree left to track.
                     None
                 }
-            };
-            Ok(Self { job, killer })
-        }
+            }
+        };
         #[cfg(not(windows))]
-        Ok(Self { killer })
+        let job = {
+            if let Some(pid) = child.process_id() {
+                let _ = job.assign_pid(pid);
+            }
+            Some(job)
+        };
+        Ok(Self { job, killer })
     }
 
     /// Stop the tree; a process that is already gone is not an error.
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix child killer returns io::Result while Windows ignores portable-pty's inverted TerminateProcess check"
+        )
+    )]
     fn kill(&mut self) -> std::io::Result<()> {
+        if let Some(job) = self.job.take() {
+            let _ = job.terminate();
+        }
         #[cfg(windows)]
-        drop(self.job.take());
+        {
+            // `portable-pty` 0.9.0's `WinChildKiller::kill` inverts `TerminateProcess`'s
+            // boolean return value; the Windows Job Object above already killed the tree.
+            let _ = self.killer.kill();
+            Ok(())
+        }
+        #[cfg(not(windows))]
         match self.killer.kill() {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             other => other,

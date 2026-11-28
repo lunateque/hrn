@@ -15,22 +15,21 @@ pub enum SourceLayer {
 }
 
 /// User-global roots, lowest precedence first; each is `<root>/<subdir>`.
-const GLOBAL_ROOTS: [(&str, &[&str]); 6] = [
+const GLOBAL_ROOTS: [(&str, &[&str]); 5] = [
     ("~/.agents", &[".agents"]),
     ("~/.agent", &[".agent"]),
     ("~/.codex", &[".codex"]),
     ("~/.claude", &[".claude"]),
-    ("~/.omp/agent", &[".omp", "agent"]),
     ("~/.harness", &[".harness"]),
 ];
 
 /// Project roots, lowest precedence first; each is `<cwd>/<root>/<subdir>`.
-const PROJECT_ROOTS: [&str; 4] = [".claude", ".agent", ".omp", ".harness"];
+const PROJECT_ROOTS: [&str; 3] = [".claude", ".agent", ".harness"];
 
 /// Ordered discovery directories for `subdir`, from lowest to highest precedence, so `~/.harness`
-/// and the project `.harness` always win over the omp (`~/.omp/agent`, `.omp`) and foreign-tool
-/// (`~/.claude`, `.claude`, `~/.agents`, `~/.agent`, `~/.codex`) layers. Only resource
-/// subdirectories are ever named — never auth or secret files.
+/// and the project `.harness` always win over foreign-tool (`~/.claude`, `.claude`, `~/.agents`,
+/// `~/.agent`, `~/.codex`) layers. Only resource subdirectories are ever named — never auth or
+/// secret files.
 #[must_use]
 pub fn resource_dirs(home: Option<&Path>, cwd: &Path, subdir: &str) -> Vec<(SourceLayer, PathBuf)> {
     let mut dirs = Vec::new();

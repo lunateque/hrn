@@ -77,7 +77,7 @@ impl ChatBackend {
         let cancel = hrn_kernel::CancelFlag::new();
         let timeout = std::time::Duration::from_secs(10);
         let Ok(entries) =
-            crate::url_adapters::block_on_safe(Some(&self.handle), timeout, async move {
+            hrn_edge_rt::block_on_safe_timeout(Some(&self.handle), timeout, async move {
                 resources.list_all_resources(&cancel).await
             })
         else {
@@ -198,7 +198,7 @@ impl ChatBackend {
                 let _ = writeln!(out, "  [{id}]");
             }
         }
-        out.push_str("live-reloaded on edit · inspect with `hrn config` or `cfg://`");
+        out.push_str("live-reloaded on edit · inspect with `hrn config`");
         out
     }
 }

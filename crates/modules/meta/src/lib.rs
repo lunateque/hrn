@@ -181,7 +181,7 @@ impl Tool for TodoTool {
 pub fn register(registry: &mut Registry) -> Result {
     registry.tool(Arc::new(AskTool))?;
     registry.tool(Arc::new(TodoTool))?;
-    registry.prompt_section(ASK_PROMPT);
+    registry.interactive_prompt_section(ASK_PROMPT);
     Ok(())
 }
 
@@ -241,5 +241,29 @@ mod tests {
     fn hidden_only_forms_answer_without_a_user() {
         let out = run(None, "<form><input type=hidden name=k value=v></form>").expect("ok");
         assert_eq!(out.content, "User answers:\n{\n  \"k\": \"v\"\n}");
+    }
+
+    #[test]
+    fn register_places_ask_prompt_in_interactive_sections_only() {
+        use hrn_kernel::{Host, Shared};
+        use std::collections::BTreeMap;
+
+        let host = Host {
+            cwd: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+        };
+        let registered = Registry::new(host, BTreeMap::new(), Arc::new(Shared::new()))
+            .module("meta", register)
+            .expect("register")
+            .finish()
+            .expect("finish");
+        assert!(
+            registered.prompt_sections.is_empty(),
+            "ASK_PROMPT must not be registered unconditionally"
+        );
+        assert_eq!(
+            registered.interactive_prompt_sections,
+            vec![ASK_PROMPT.to_owned()]
+        );
     }
 }

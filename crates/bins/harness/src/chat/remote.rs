@@ -3,32 +3,23 @@
 
 use super::remote_async::PendingRemoteFinish;
 use crate::collab::CollabHostBridge;
-use crate::remote_web::{answers_to_submission, approval_decision_from_mobile, host_display_name};
+use crate::remote_web::host_display_name;
+pub(super) use crate::session_hub::{
+    PendingPrompts, SessionEventBus, SharedApprovalReply, SharedAskReply, load_session_transcript,
+    lock_unpoisoned as lock, session_summary_dto,
+};
 use hrn_edge_ipc::{
     CreateSessionRequest, DaemonEvent, MobileApproveRequest, MobileAskAnswerRequest,
     MobileHostInfo, MobileWebBackend, MobileWebHandle, SessionSummaryDto, SessionTranscriptDto,
     StartTurnRequest,
 };
 use hrn_kernel::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, AskRequest, BoxFuture, HrnError, Result,
-    SessionStore, Submission,
+    AgentEvent, ApprovalRequest, AskRequest, BoxFuture, HrnError, Result, SessionStore,
 };
 use hrn_tui::{RemoteSessionView, UiEvent, UiSender};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{broadcast, oneshot};
-
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// First-responder-wins channel shared between the desktop TUI approval dock and mobile clients.
-pub(super) type SharedApprovalReply = Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>;
-/// First-responder-wins channel shared between the desktop TUI `ask` panel and mobile clients.
-pub(super) type SharedAskReply = Arc<Mutex<Option<oneshot::Sender<Option<Submission>>>>>;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActiveTransport {
@@ -45,16 +36,13 @@ pub(crate) struct RemoteLiveHub {
     models: Mutex<Vec<String>>,
     active_session: Mutex<Option<String>>,
     busy: AtomicBool,
-    events_tx: broadcast::Sender<DaemonEvent>,
-    seq: AtomicU64,
-    pending_approvals: Mutex<HashMap<String, (ApprovalRequest, SharedApprovalReply)>>,
-    pending_asks: Mutex<HashMap<String, (AskRequest, SharedAskReply)>>,
+    events: SessionEventBus,
+    prompts: PendingPrompts,
     collab_host: Mutex<Option<CollabHostBridge>>,
 }
 
 impl RemoteLiveHub {
     pub(super) fn new(tx: UiSender, store: Arc<dyn SessionStore>, models: Vec<String>) -> Self {
-        let (events_tx, _) = broadcast::channel(512);
         Self {
             tx,
             store,
@@ -62,10 +50,8 @@ impl RemoteLiveHub {
             models: Mutex::new(models),
             active_session: Mutex::new(None),
             busy: AtomicBool::new(false),
-            events_tx,
-            seq: AtomicU64::new(1),
-            pending_approvals: Mutex::new(HashMap::new()),
-            pending_asks: Mutex::new(HashMap::new()),
+            events: SessionEventBus::new(512),
+            prompts: PendingPrompts::default(),
             collab_host: Mutex::new(None),
         }
     }
@@ -107,12 +93,7 @@ impl RemoteLiveHub {
             AgentEvent::TurnDone { .. } | AgentEvent::TurnError { .. } => self.set_busy(false),
             _ => {}
         }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.events_tx.send(DaemonEvent {
-            seq,
-            session_id: session_id.to_owned(),
-            event,
-        });
+        self.events.publish(session_id, event);
     }
 
     /// Register a pending approval so mobile clients (LAN SSE + E2E relay) can answer it too.
@@ -122,7 +103,7 @@ impl RemoteLiveHub {
         } else {
             request.session_id.clone()
         };
-        lock(&self.pending_approvals).insert(request.id.clone(), (request.clone(), reply));
+        self.prompts.insert_approval(request.clone(), reply);
         let ev = AgentEvent::ApprovalRequested { request };
         self.publish(&sid, ev.clone());
         self.broadcast_to_collab(&ev);
@@ -130,7 +111,7 @@ impl RemoteLiveHub {
 
     /// Remove a pending approval after desktop resolution or turn cancellation and notify remotes.
     pub(super) fn clear_approval(&self, call_id: &str, approved: Option<bool>) {
-        let removed = lock(&self.pending_approvals).remove(call_id);
+        let removed = self.prompts.take_approval(call_id);
         let sid = removed
             .as_ref()
             .map(|(req, _)| req.session_id.clone())
@@ -155,15 +136,12 @@ impl RemoteLiveHub {
         approved: bool,
         always: bool,
     ) -> Result<()> {
-        let pending = lock(&self.pending_approvals).remove(call_id);
-        let Some((request, reply)) = pending else {
+        let Some((request, accepted)) = self
+            .prompts
+            .resolve_approval_mobile(call_id, approved, always)
+        else {
             return Err(HrnError::Tool(format!("no pending approval `{call_id}`")));
         };
-        let decision = approval_decision_from_mobile(&request, approved, always);
-        let accepted = decision.is_approved();
-        if let Some(tx) = lock(&reply).take() {
-            let _ = tx.send(decision);
-        }
         let sid = if request.session_id.is_empty() {
             self.active_session_id().unwrap_or_default()
         } else {
@@ -188,7 +166,7 @@ impl RemoteLiveHub {
         } else {
             request.session_id.clone()
         };
-        lock(&self.pending_asks).insert(request.id.clone(), (request.clone(), reply));
+        self.prompts.insert_ask(request.clone(), reply);
         let ev = AgentEvent::AskRequested { request };
         self.publish(&sid, ev.clone());
         self.broadcast_to_collab(&ev);
@@ -196,18 +174,13 @@ impl RemoteLiveHub {
 
     /// Remove a pending `ask` form after desktop submission or cancellation.
     pub(super) fn clear_ask(&self, id: &str) {
-        lock(&self.pending_asks).remove(id);
+        let _ = self.prompts.take_ask(id);
     }
 
     /// Submit a pending `ask` form from a mobile remote client and dismiss the desktop panel.
     pub(super) fn resolve_ask_from_remote(&self, id: &str, answers: &[String]) -> Result<()> {
-        let pending = lock(&self.pending_asks).remove(id);
-        let Some((request, reply)) = pending else {
+        if self.prompts.resolve_ask_answers(id, answers).is_none() {
             return Err(HrnError::Tool(format!("no pending ask `{id}`")));
-        };
-        let submission = answers_to_submission(&request.form, answers);
-        if let Some(tx) = lock(&reply).take() {
-            let _ = tx.send(Some(submission));
         }
         let _ = self
             .tx
@@ -238,15 +211,7 @@ impl MobileWebBackend for RemoteLiveHub {
             let Some(meta) = store.get_session(&sid)? else {
                 return Ok(Vec::new());
             };
-            Ok(vec![SessionSummaryDto {
-                id: meta.id,
-                title: meta.title,
-                cwd: meta.cwd,
-                model: meta.model,
-                status: meta.status,
-                active_turn: busy,
-                updated_at_ms: u64::try_from(meta.updated_at_ms).unwrap_or(0),
-            }])
+            Ok(vec![session_summary_dto(meta, busy)])
         })
     }
 
@@ -263,46 +228,10 @@ impl MobileWebBackend for RemoteLiveHub {
         let store = Arc::clone(&self.store);
         let sid = session_id.to_owned();
         let busy = self.busy.load(Ordering::Relaxed);
-        let pending_approvals = self
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(|(req, _)| req.clone())
-            .collect();
-        let pending_asks = self
-            .pending_asks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(|(req, _)| req.clone())
-            .collect();
+        let pending_approvals = self.prompts.pending_approvals();
+        let pending_asks = self.prompts.pending_asks();
         Box::pin(async move {
-            let meta = store
-                .get_session(&sid)?
-                .ok_or_else(|| HrnError::Store(format!("unknown session `{sid}`")))?;
-            let nodes = match meta.head_node_id.as_deref() {
-                Some(head) => store.load_branch(&meta.id, head)?,
-                None => Vec::new(),
-            };
-            let summary = SessionSummaryDto {
-                id: meta.id,
-                title: meta.title,
-                cwd: meta.cwd,
-                model: meta.model,
-                status: meta.status,
-                active_turn: busy,
-                updated_at_ms: u64::try_from(meta.updated_at_ms).unwrap_or(0),
-            };
-            Ok(SessionTranscriptDto {
-                meta: summary,
-                busy,
-                thinking: meta.thinking,
-                permission_mode: meta.permission_mode,
-                nodes,
-                pending_approvals,
-                pending_asks,
-            })
+            load_session_transcript(store.as_ref(), &sid, busy, pending_approvals, pending_asks)
         })
     }
 
@@ -357,7 +286,7 @@ impl MobileWebBackend for RemoteLiveHub {
         &self,
         _session_id: String,
     ) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>> {
-        let rx = self.events_tx.subscribe();
+        let rx = self.events.subscribe();
         Box::pin(async move { Ok(rx) })
     }
 }

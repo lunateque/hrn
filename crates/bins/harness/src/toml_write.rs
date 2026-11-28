@@ -1,6 +1,6 @@
 //! Comment-preserving TOML editor (`toml_edit`) with symlink-safe atomic writes.
 //!
-//! Used by `hrn config set/reset`, `cfg://<key>/save`, `/modelpreset save`, and `/login` setup
+//! Used by `hrn config set/reset`, `/modelpreset save`, and `/login` setup
 //! so user comments and formatting in `config.toml` survive edits.
 
 use hrn_kernel::{HrnError, Result};

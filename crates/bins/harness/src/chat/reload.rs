@@ -251,7 +251,7 @@ impl ChatBackend {
             cfg.auto_title = false;
             cfg.title_refresh_on_replan = false;
         }
-        let mut background = Background::new();
+        let background = Background::new();
         background.set_discovered(discovered);
         background.reapply_discovered(&mut cfg);
         crate::roles::apply(&mut cfg, &args.roles, args.thinking)?;
@@ -264,9 +264,6 @@ impl ChatBackend {
         let sqlite = open_store(db_path, args.no_session)?;
         if let Some(tier) = args.service_tier {
             background.overrides.set_service_tier(Some(tier));
-        }
-        if let Some(port) = settings_port.as_ref() {
-            background = background.with_settings(Arc::clone(port) as _);
         }
         let (runtime, mcp_manager, warnings) =
             build_runtime_with_mcp(&mut cfg, Arc::clone(&sqlite), &cwd, &background).await?;
@@ -331,6 +328,7 @@ impl ChatBackend {
             no_title_forced,
             collab_host: None,
             auto_relay: None,
+            #[cfg(feature = "collab")]
             collab_guest: None,
             remote,
             settings_port,
@@ -423,13 +421,6 @@ pub(crate) async fn run(
             sel,
         )?;
         crate::resume::StartupSession::Resume(id)
-    } else if let Some(sel) = args.from_omp.as_deref() {
-        let id = crate::import_cmd::import_for_chat(
-            &backend.sqlite,
-            hrn_edge_store::ImportSource::Omp,
-            sel,
-        )?;
-        crate::resume::StartupSession::Resume(id)
     } else {
         crate::resume::resolve_startup_session(
             backend.store.as_ref(),
@@ -440,7 +431,7 @@ pub(crate) async fn run(
     };
     let mut options = backend.options_for_startup(&startup)?;
     if let Some(objective) = args.goal.as_deref() {
-        // omp's `--goal`: the session starts in goal mode and begins working right away.
+        // `--goal`: the session starts in goal mode and begins working right away.
         let session_id = backend.session_for(objective)?;
         backend
             .runtime

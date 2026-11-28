@@ -75,7 +75,7 @@ pub(crate) fn read(cwd: &Path, raw: &str) -> Result<Option<ToolOutput>> {
     compound(cwd, base, &sel)
 }
 
-/// Apply a `?q=...` JSON query directly to fetched URL text (e.g. `ssh://host/data.json?q=.a`).
+/// Apply a `?q=...` JSON query directly to fetched URL text (e.g. `out://id?q=.a`).
 pub(crate) fn query_json_text(
     shown: &str,
     text: &str,

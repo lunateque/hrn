@@ -389,6 +389,7 @@ async fn serve_ws_client(ws: hrn_edge_ipc::ServerWs, hub: Arc<RelayHub>) {
                     break;
                 }
             }
+            ServerWsEvent::Binary(_) => {}
             ServerWsEvent::Ping(payload) => {
                 let _ = writer.lock().await.send_pong(&payload).await;
             }

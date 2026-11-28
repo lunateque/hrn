@@ -8,8 +8,10 @@ use hrn_kernel::{Result, SourceLayer, resource_dirs};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// One discovered hook executable; it receives every event and self-selects on `hook_event_name`.
+#[derive(Clone, Debug)]
 pub(crate) struct HookExecutable {
     pub layer: String,
     pub path: PathBuf,
@@ -28,11 +30,43 @@ pub(crate) struct ToolDef {
 }
 
 /// A Claude-style settings file command entry: `(event, matcher, command, timeout_secs)`.
+#[derive(Clone, Debug)]
 pub(crate) struct SettingsCommand {
     pub event: String,
     pub matcher: Option<String>,
     pub command: String,
     pub timeout_secs: Option<u64>,
+}
+
+/// Lightweight filesystem state snapshot for all `hooks/` directories and optional Claude settings
+/// files of a workspace, used to skip redundant directory scans on hot tool loops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveryFingerprint {
+    entries: Vec<(PathBuf, Option<SystemTime>, Option<u64>)>,
+}
+
+/// Snapshot directory modification times (and optional settings file metadata) for `cwd`.
+pub(crate) fn discovery_fingerprint(
+    home: Option<&Path>,
+    cwd: &Path,
+    include_claude_settings: bool,
+) -> DiscoveryFingerprint {
+    let mut entries = Vec::new();
+    for (_layer, dir) in resource_dirs(home, cwd, "hooks") {
+        let mtime = fs::metadata(&dir).ok().and_then(|m| m.modified().ok());
+        entries.push((dir.clone(), mtime, None));
+        if include_claude_settings && let Some(root) = dir.parent() {
+            for name in ["settings.json", "settings.local.json"] {
+                let path = root.join(name);
+                let (mtime, len) = match fs::metadata(&path) {
+                    Ok(m) => (m.modified().ok(), Some(m.len())),
+                    Err(_) => (None, None),
+                };
+                entries.push((path, mtime, len));
+            }
+        }
+    }
+    DiscoveryFingerprint { entries }
 }
 
 fn layer_label(layer: &SourceLayer) -> String {

@@ -88,6 +88,24 @@ impl GitWorkbench {
         Ok(wb)
     }
 
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            repo_dir: PathBuf::new(),
+            revision: None,
+            branch: "main".to_owned(),
+            entries: Vec::new(),
+            selected: 0,
+            diff_text: String::new(),
+            diff_scroll: 0,
+            focus: Focus::Files,
+            commit_msg: String::new(),
+            commit_cursor: 0,
+            status_msg: None,
+            status_is_err: false,
+        }
+    }
+
     /// Repository root directory backing this workbench.
     #[must_use]
     pub fn repo_dir(&self) -> &Path {

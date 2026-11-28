@@ -7,7 +7,7 @@ use crate::approvals::{GrantCache, UserApprovalPolicy};
 use crate::compaction::CompactionPolicy;
 use crate::context::ContextSources;
 use crate::control::SessionControl;
-use crate::isolation::{DynamicToolResolver, WorktreeIsolator};
+use crate::isolation::WorktreeIsolator;
 use crate::registry::ToolRegistry;
 use crate::task_config::TaskConfig;
 use hrn_kernel::{
@@ -38,6 +38,10 @@ pub struct HarnessConfig {
     /// The paragraphs the modules contributed (`Registry::prompt_section`), appended to the
     /// static block in registration order.
     pub module_sections: Vec<String>,
+    /// Paragraphs modules contributed via `Registry::interactive_prompt_section`, appended only
+    /// when an interactive user `ask` channel is active (suppressed in headless runs and leaf
+    /// subagents).
+    pub interactive_module_sections: Vec<String>,
     /// Whether this runtime serves a child (`task` subagent) session; its prompt gains the
     /// hand-off block.
     pub subagent: bool,
@@ -80,6 +84,7 @@ impl Default for HarnessConfig {
             append_system_override: None,
             prompt_variant: None,
             module_sections: Vec::new(),
+            interactive_module_sections: Vec::new(),
             subagent: false,
             subagent_tier: None,
             max_steps: 0,
@@ -143,7 +148,6 @@ pub struct AgentRuntime {
     pub(crate) todos: Arc<hrn_kernel::todo::TodoBoards>,
     pub(crate) grants: Arc<GrantCache>,
     pub(crate) isolator: Option<Arc<dyn WorktreeIsolator>>,
-    pub(crate) dynamic_tools: Option<Arc<dyn DynamicToolResolver>>,
     pub(crate) snap_renderer: Option<Arc<dyn hrn_kernel::SnapRenderer>>,
     pub(crate) speculative: crate::compaction::SpeculativeMap,
     pub(crate) title_revs: crate::runtime::TitleRevs,
@@ -186,7 +190,6 @@ impl AgentRuntime {
             todos: Arc::default(),
             grants,
             isolator: None,
-            dynamic_tools: None,
             snap_renderer: None,
             speculative: Arc::default(),
             title_revs: Arc::default(),
@@ -208,23 +211,6 @@ impl AgentRuntime {
     #[must_use]
     pub fn isolator(&self) -> Option<&Arc<dyn WorktreeIsolator>> {
         self.isolator.as_ref()
-    }
-
-    /// Clone this runtime with a [`DynamicToolResolver`] for eval-defined subagent tools.
-    #[must_use]
-    pub fn with_dynamic_tools(&self, resolver: Arc<dyn DynamicToolResolver>) -> Self {
-        let rt = Self {
-            dynamic_tools: Some(resolver),
-            ..self.clone()
-        };
-        rt.agents.attach_host(&rt);
-        rt
-    }
-
-    /// Configured [`DynamicToolResolver`], if attached.
-    #[must_use]
-    pub fn dynamic_tools(&self) -> Option<&Arc<dyn DynamicToolResolver>> {
-        self.dynamic_tools.as_ref()
     }
 
     /// Clone this runtime sharing an explicit approval [`GrantCache`] (preserves session grants
@@ -384,15 +370,24 @@ impl AgentRuntime {
     }
 
     /// Clone this runtime marked as serving child (`task` subagent) sessions: their system
-    /// prompt carries the hand-off block.
+    /// prompt carries the hand-off block, drops interactive-only prompt guidance, and excludes
+    /// main-session lifecycle hooks that did not opt into subagent inheritance.
     #[must_use]
     pub fn as_subagent(&self) -> Self {
         let mut config = self.config.clone();
         config.subagent = true;
         config.auto_title = false;
         config.title_refresh_on_replan = false;
+        config.interactive_module_sections.clear();
+        let extra_hooks = self
+            .extra_hooks
+            .iter()
+            .filter(|h| h.inherit_in_subagent())
+            .cloned()
+            .collect();
         Self {
             config,
+            extra_hooks,
             ..self.clone()
         }
     }

@@ -397,11 +397,7 @@ fn render_choices(
                 Span::styled(label, style),
             ];
             if on {
-                let used: usize = spans.iter().map(Span::width).sum();
-                spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
-                for span in &mut spans {
-                    span.style = span.style.bg(theme::SELECTED_BG);
-                }
+                crate::list_util::pad_selected_row(&mut spans, inner);
             }
             Line::from(spans)
         })

@@ -6,6 +6,8 @@
 //! sidecar's stdin/stdout, and the omp-shaped renderers ([`mod@format`], [`render`]) that turn a
 //! response into tool text in-process.
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod format;
 pub mod protocol;
 pub mod render;

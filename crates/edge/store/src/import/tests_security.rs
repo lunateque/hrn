@@ -168,7 +168,7 @@ fn codex_readonly_uri_and_sqlite_unicode_path_and_jsonl_filter() {
     fs::write(&auth_file, r#"{"token":"secret"}"#).expect("write auth");
 
     let db_path = codex_dir.join("state_5.sqlite");
-    let uri = codex::readonly_immutable_uri(&db_path);
+    let uri = crate::tail::readonly_immutable_uri(&db_path);
     assert!(
         uri.contains("%D1%82%D0%B5%D1%81%D1%82"),
         "expected UTF-8 percent-encoded bytes in URI: {uri}"

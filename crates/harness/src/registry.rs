@@ -4,7 +4,7 @@
 use crate::deferred::{Catalog, Entry, SEARCH_TOOL, ToolSearchTool, prompt_section};
 use hrn_kernel::{DeferredTool, Tool, ToolEffect, ToolSpec};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// Registry of callable tools keyed by name.
 #[derive(Clone, Default)]
@@ -186,52 +186,6 @@ impl ToolRegistry {
             }
         }
         view
-    }
-
-    /// Capture a non-owning snapshot of every registered tool (preventing `Arc` cycles when
-    /// `EvalRuntimeParts` holds a back-reference to the owning runtime's tools).
-    pub(crate) fn downgrade(&self) -> WeakToolRegistry {
-        WeakToolRegistry {
-            tools: self
-                .tools
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::downgrade(v)))
-                .collect(),
-            deferred: Arc::clone(&self.deferred),
-            hidden: self
-                .hidden
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::downgrade(v)))
-                .collect(),
-        }
-    }
-}
-
-/// Non-owning snapshot of a [`ToolRegistry`] whose entries upgrade only while the owning
-/// runtime is still alive.
-#[derive(Clone)]
-pub(crate) struct WeakToolRegistry {
-    tools: BTreeMap<String, Weak<dyn Tool>>,
-    deferred: Arc<Catalog>,
-    hidden: BTreeMap<String, Weak<dyn Tool>>,
-}
-
-impl WeakToolRegistry {
-    /// Reconstruct a [`ToolRegistry`] from all tools still alive.
-    pub(crate) fn upgrade(&self) -> ToolRegistry {
-        ToolRegistry {
-            tools: self
-                .tools
-                .iter()
-                .filter_map(|(k, v)| v.upgrade().map(|t| (k.clone(), t)))
-                .collect(),
-            deferred: Arc::clone(&self.deferred),
-            hidden: self
-                .hidden
-                .iter()
-                .filter_map(|(k, v)| v.upgrade().map(|t| (k.clone(), t)))
-                .collect(),
-        }
     }
 }
 

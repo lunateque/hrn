@@ -130,9 +130,9 @@ fn find_skill_file(fs: &dyn WorkspaceFs, entry: &Path) -> Option<PathBuf> {
 }
 
 /// Discover `*/SKILL.md` definitions across global (`~/.agents`, `~/.agent`, `~/.codex`,
-/// `~/.claude`, `~/.omp/agent`, `~/.harness`) and project (`.claude`, `.agent`, `.omp`,
-/// `.harness`) skill directories (later layers win, so `~/.harness` and project `.harness`
-/// override omp/claude/codex/agents definitions of the same lower-cased name).
+/// `~/.claude`, `~/.harness`) and project (`.claude`, `.agent`, `.harness`) skill directories
+/// (later layers win, so `~/.harness` and project `.harness` override claude/codex/agents
+/// definitions of the same lower-cased name).
 ///
 /// # Errors
 /// Propagates unreadable directories or skill files.
@@ -233,8 +233,8 @@ mod tests {
                 "---\nname: rust-debug\ndescription: Global Claude skill\n---\n# Body",
             )
             .with(
-                "/home/u/.omp/agent/skills/omp-only/SKILL.md",
-                "---\ndescription: From omp\n---\nBody",
+                "/home/u/.codex/skills/codex-only/SKILL.md",
+                "---\ndescription: From codex\n---\nBody",
             )
             .with(
                 "/ws/.harness/skills/rust-debug/SKILL.md",
@@ -248,13 +248,13 @@ mod tests {
         assert_eq!(rd.description, "Project override");
         assert_eq!(rd.source, DiscoverySource::Project(".harness".into()));
 
-        let omp = skills.get("omp-only").expect("omp-only");
-        assert_eq!(omp.description, "From omp");
-        assert_eq!(omp.source, DiscoverySource::Global("~/.omp/agent".into()));
+        let codex = skills.get("codex-only").expect("codex-only");
+        assert_eq!(codex.description, "From codex");
+        assert_eq!(codex.source, DiscoverySource::Global("~/.codex".into()));
 
         let catalog = format_skills_catalog(&skills, 1200).expect("catalog");
         assert!(catalog.contains("`rust-debug`: Project override"));
-        assert!(catalog.contains("`omp-only`: From omp"));
+        assert!(catalog.contains("`codex-only`: From codex"));
     }
 
     #[test]

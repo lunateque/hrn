@@ -52,14 +52,14 @@ pub(super) fn entry_uuid(val: &Value, idx: usize) -> String {
         .map_or_else(|| format!("line_{idx}"), str::to_owned)
 }
 
-pub(super) fn is_skipped(val: &Value) -> bool {
+pub(crate) fn is_skipped(val: &Value) -> bool {
     val.get("isSidechain")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || val.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
 }
 
-pub(super) fn is_user_entry(val: &Value) -> bool {
+pub(crate) fn is_user_entry(val: &Value) -> bool {
     val.get("type").and_then(Value::as_str) == Some("user")
         || val
             .get("message")
@@ -68,7 +68,7 @@ pub(super) fn is_user_entry(val: &Value) -> bool {
             == Some("user")
 }
 
-pub(super) fn is_assistant_entry(val: &Value) -> bool {
+pub(crate) fn is_assistant_entry(val: &Value) -> bool {
     val.get("type").and_then(Value::as_str) == Some("assistant")
         || val
             .get("message")
@@ -102,7 +102,7 @@ pub(super) fn extract_title_record(val: &Value) -> Option<(String, TitleSource)>
     }
 }
 
-pub(super) fn extract_user_text(val: &Value) -> String {
+pub(crate) fn extract_user_text(val: &Value) -> String {
     match val.get("message").and_then(|m| m.get("content")) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => blocks
@@ -135,7 +135,7 @@ pub(super) fn collect_tool_names(val: &Value, names: &mut HashMap<String, String
     }
 }
 
-pub(super) fn parse_assistant_content(
+pub(crate) fn parse_assistant_content(
     content: Option<&Value>,
     model: &str,
     tool_names: &mut HashMap<String, String>,
@@ -245,7 +245,7 @@ fn parse_assistant_block(
     }
 }
 
-pub(super) fn extract_tool_result_content(content: Option<&Value>) -> String {
+pub(crate) fn extract_tool_result_content(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(items)) => items
@@ -263,7 +263,7 @@ pub(super) fn extract_tool_result_content(content: Option<&Value>) -> String {
     }
 }
 
-pub(super) fn parse_claude_usage(raw: Option<&Value>) -> Option<Usage> {
+pub(crate) fn parse_claude_usage(raw: Option<&Value>) -> Option<Usage> {
     let obj = raw?.as_object()?;
     let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let output = obj

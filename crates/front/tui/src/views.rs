@@ -72,26 +72,6 @@ pub(crate) enum ViewAction {
     Close,
 }
 
-/// The open slash-command view.
-pub(crate) enum View {
-    Text(TextView),
-}
-
-impl View {
-    pub(crate) fn key(&mut self, key: KeyEvent, area: Rect) -> ViewAction {
-        let rows = inner(area).map_or(10, |(_, rows)| rows);
-        match self {
-            Self::Text(page) => page.key(key, rows),
-        }
-    }
-
-    pub(crate) fn draw(&self, area: Rect, buf: &mut Buffer) {
-        match self {
-            Self::Text(page) => page.draw(area, buf),
-        }
-    }
-}
-
 impl TextView {
     pub(crate) fn new(title: impl Into<String>, text: &str) -> Self {
         let lines = text
@@ -105,7 +85,8 @@ impl TextView {
         }
     }
 
-    pub(crate) fn key(&mut self, key: KeyEvent, rows: usize) -> ViewAction {
+    pub(crate) fn key(&mut self, key: KeyEvent, area: Rect) -> ViewAction {
+        let rows = inner(area).map_or(10, |(_, rows)| rows);
         match scroll_keys(key, &mut self.top, self.lines.len(), rows) {
             Some(true) | None => ViewAction::Stay,
             Some(false) => ViewAction::Close,
@@ -258,11 +239,7 @@ impl ListView {
     }
 
     fn ensure_visible(&mut self, visible: usize) {
-        if self.selected < self.top {
-            self.top = self.selected;
-        } else if self.selected >= self.top + visible {
-            self.top = self.selected + 1 - visible;
-        }
+        crate::list_util::keep_visible(self.selected, &mut self.top, visible);
     }
 
     pub(crate) fn draw(&self, area: Rect, buf: &mut Buffer, footer_line: Option<&str>) {
@@ -335,13 +312,7 @@ impl ListView {
                 Span::styled(meta_trunc, meta_style),
             ];
             if is_sel {
-                let total_w: usize = spans.iter().map(Span::width).sum();
-                if w > total_w {
-                    spans.push(Span::raw(" ".repeat(w - total_w)));
-                }
-                for span in &mut spans {
-                    span.style = span.style.bg(theme::SELECTED_BG);
-                }
+                crate::list_util::pad_selected_row(&mut spans, w);
             }
             buf.set_line(
                 inner_area.x,

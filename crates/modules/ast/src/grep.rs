@@ -92,7 +92,7 @@ impl Tool for AstGrepTool {
                 skip,
                 limit,
             };
-            let response = crate::client::run(&request, &cancel).await?;
+            let response = hrn_edge_ast::client::run(&request, &cancel).await?;
             let data = response.into_data().map_err(hrn_kernel::HrnError::Tool)?;
             let found = match data {
                 Data::Search(found) => found,

@@ -1,23 +1,29 @@
-//! The user-hook runner: a [`HarnessHook`] that re-discovers the user's hook sources when an
-//! event arrives, runs the ones subscribed to it, and translates their JSON decisions into
-//! verdicts, argument revisions, and injected context.
+//! The user-hook runner: a [`HarnessHook`] that discovers the user's hook sources (cached per
+//! workspace with lightweight mtime fingerprinting), runs subprocess subscriptions plus the
+//! optional native `hrn-mux` HTTP sink, and translates JSON decisions into verdicts, argument
+//! revisions, and injected context.
 
 use crate::config::Config;
 pub(crate) use crate::decision::Decision;
 use crate::decision::interpret;
-use crate::discover::{self, SettingsCommand};
+use crate::discover::{self, DiscoveryFingerprint, HookExecutable, SettingsCommand};
+use crate::mux::{MuxSink, MuxSinkConfig};
 use crate::run;
 use hrn_kernel::serde_json::{Value, json};
 use hrn_kernel::{
     BoxFuture, CancelFlag, HarnessHook, HookEvent, HookVerdict, HrnError, Result, ToolContext,
     ToolOutput,
 };
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One live subscription: a source (file or command) answering one event.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     /// A discovered executable: run directly with JSON on stdin.
     File(PathBuf),
@@ -32,33 +38,125 @@ pub(crate) struct Sub {
     pub timeout: Option<u64>,
 }
 
+/// Cached directory/settings discovery result for one workspace `cwd`.
+struct CachedDiscovery {
+    fingerprint: DiscoveryFingerprint,
+    executables: Vec<HookExecutable>,
+    claude_settings: Vec<SettingsCommand>,
+}
+
 /// The last argument revision each tool name received (so the model replaying the rewritten call
 /// is not blocked again by a hook that always rewrites).
 type Revisions = Mutex<Vec<(String, Value)>>;
 
-/// A [`HarnessHook`] over the user's hook sources.
+/// A [`HarnessHook`] over the user's hook sources and optional native HTTP mux sink.
 #[derive(Clone)]
 pub(crate) struct UserHookRunner {
     config: Arc<Config>,
     home: Option<PathBuf>,
     revisions: Arc<Revisions>,
+    cache: Arc<Mutex<HashMap<PathBuf, CachedDiscovery>>>,
+    mux: Option<Arc<MuxSink>>,
+    #[cfg(test)]
+    discovery_scans: Arc<AtomicUsize>,
 }
 
 impl UserHookRunner {
     pub(crate) fn new(config: Arc<Config>, home: Option<PathBuf>) -> Self {
+        let mux = MuxSinkConfig::from_env()
+            .and_then(|cfg| MuxSink::new(cfg, config.max_output_bytes))
+            .map(Arc::new);
+        Self::with_mux(config, home, mux)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mux_config(
+        config: Arc<Config>,
+        home: Option<PathBuf>,
+        mux_cfg: Option<MuxSinkConfig>,
+    ) -> Self {
+        let mux = mux_cfg
+            .and_then(|cfg| MuxSink::new(cfg, config.max_output_bytes))
+            .map(Arc::new);
+        Self::with_mux(config, home, mux)
+    }
+
+    fn with_mux(config: Arc<Config>, home: Option<PathBuf>, mux: Option<Arc<MuxSink>>) -> Self {
         Self {
             config,
             home,
             revisions: Arc::new(Mutex::new(Vec::new())),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            mux,
+            #[cfg(test)]
+            discovery_scans: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    /// Clear all cached directory discoveries so the next event forces a fresh scan.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "invalidation helper exposed for cache management")
+    )]
+    pub(crate) fn invalidate_cache(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Label of the active native `hrn-mux` HTTP sink, when configured.
+    pub(crate) fn mux_label(&self) -> Option<String> {
+        self.mux.as_ref().map(|sink| sink.label())
+    }
+
+    fn discovered_for(&self, cwd: &Path) -> (Vec<HookExecutable>, Vec<SettingsCommand>) {
+        let fingerprint = discover::discovery_fingerprint(
+            self.home.as_deref(),
+            cwd,
+            self.config.discover_claude_settings,
+        );
+        {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get(cwd)
+                && entry.fingerprint == fingerprint
+            {
+                return (entry.executables.clone(), entry.claude_settings.clone());
+            }
+        }
+        let executables = discover::discover_hook_executables(self.home.as_deref(), cwd);
+        let claude_settings = if self.config.discover_claude_settings {
+            discover::discover_claude_settings(self.home.as_deref(), cwd)
+        } else {
+            Vec::new()
+        };
+        #[cfg(test)]
+        self.discovery_scans.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            cwd.to_path_buf(),
+            CachedDiscovery {
+                fingerprint,
+                executables: executables.clone(),
+                claude_settings: claude_settings.clone(),
+            },
+        );
+        (executables, claude_settings)
+    }
+
     /// Everything subscribed to `event`, in execution order: layer files, config commands,
-    /// `--hook` paths, settings files. Re-read per event, so editing a `hooks/` directory takes
-    /// effect immediately.
+    /// `--hook` paths/commands, settings files. Cached per `cwd` using directory/settings mtime
+    /// fingerprinting so hot tool loops avoid rescanning disk on every call.
     pub(crate) fn subs(&self, cwd: &Path, event: &str) -> Vec<Sub> {
+        let (executables, claude_settings) = self.discovered_for(cwd);
         let mut subs: Vec<Sub> = Vec::new();
-        for found in discover::discover_hook_executables(self.home.as_deref(), cwd) {
+        for found in executables {
             subs.push(Sub {
                 label: format!("{} ({})", found.path.display(), found.layer),
                 source: Source::File(found.path),
@@ -74,41 +172,40 @@ impl UserHookRunner {
                 timeout: None,
             });
         }
-        for path in &self.config.extra {
+        for raw in &self.config.extra {
             subs.push(Sub {
-                label: path.to_string_lossy().into_owned(),
-                source: Source::File(path.clone()),
+                label: raw.clone(),
+                source: extra_source(raw, cwd),
                 matcher: None,
                 timeout: None,
             });
         }
-        if self.config.discover_claude_settings {
-            for entry in discover::discover_claude_settings(self.home.as_deref(), cwd) {
-                let SettingsCommand {
-                    event: name,
-                    matcher,
-                    command,
-                    timeout_secs,
-                } = entry;
-                if name != event {
-                    continue;
-                }
-                subs.push(Sub {
-                    label: command.clone(),
-                    source: Source::Command(command),
-                    matcher,
-                    timeout: timeout_secs,
-                });
+        for entry in claude_settings {
+            let SettingsCommand {
+                event: name,
+                matcher,
+                command,
+                timeout_secs,
+            } = entry;
+            if name != event {
+                continue;
             }
+            subs.push(Sub {
+                label: command.clone(),
+                source: Source::Command(command),
+                matcher,
+                timeout: timeout_secs,
+            });
         }
         subs
     }
 
     /// `(event, subscriber count)` for every event this runner serves (`hooks://`).
     pub(crate) fn inventory(&self, cwd: &Path) -> Vec<(String, usize)> {
+        let mux_count = usize::from(self.mux.is_some());
         crate::config::EVENTS
             .iter()
-            .map(|event| (event.to_string(), self.subs(cwd, event).len()))
+            .map(|event| (event.to_string(), self.subs(cwd, event).len() + mux_count))
             .collect()
     }
 
@@ -176,6 +273,23 @@ impl UserHookRunner {
         guard.retain(|(name, _)| name != tool_name);
         guard.push((tool_name.to_owned(), args.clone()));
     }
+}
+
+/// Resolve a `--hook` / `[hooks] extra` entry: if the full string names an existing file
+/// (absolute or relative to `cwd`), execute that file directly so bare paths with spaces keep
+/// working; otherwise treat it as a command string with optional arguments.
+pub(crate) fn extra_source(raw: &str, cwd: &Path) -> Source {
+    let direct = Path::new(raw);
+    if direct.is_file() {
+        return Source::File(direct.to_path_buf());
+    }
+    if !direct.is_absolute() {
+        let joined = cwd.join(direct);
+        if joined.is_file() {
+            return Source::File(joined);
+        }
+    }
+    Source::Command(raw.to_owned())
 }
 
 /// Does a subscription's matcher (Claude-style tool-name pattern, `|`-separated) allow
@@ -276,6 +390,10 @@ fn with(mut payload: Value, key: &str, value: Value) -> Value {
 }
 
 impl HarnessHook for UserHookRunner {
+    fn inherit_in_subagent(&self) -> bool {
+        self.config.subagents
+    }
+
     fn before_tool(
         &self,
         ctx: &ToolContext,
@@ -290,7 +408,7 @@ impl HarnessHook for UserHookRunner {
         let arguments = arguments.clone();
         Box::pin(async move {
             let subs = runner.tool_subs(&cwd, "pre_tool", &tool_name);
-            if subs.is_empty() {
+            if subs.is_empty() && runner.mux.is_none() {
                 return Ok(HookVerdict::Continue);
             }
             // A call carrying the arguments a hook just produced runs without re-asking.
@@ -315,34 +433,39 @@ impl HarnessHook for UserHookRunner {
                         continue;
                     }
                 };
-                match decision {
-                    Decision::Block(reason) if !revised => {
-                        return Ok(HookVerdict::ShortCircuit(ToolOutput::err(format!(
-                            "blocked by user hook `{}`: {reason}",
-                            sub.label
-                        ))));
-                    }
-                    Decision::Block(reason) => contexts.push(format!(
-                        "user hook `{}` also blocked the rewritten call: {reason}",
-                        sub.label
-                    )),
-                    Decision::Proceed {
-                        arguments: Some(next),
-                        context,
-                    } => {
-                        if next != args {
-                            runner.remember_revision(&tool_name, &next);
-                            args = next;
-                        }
-                        if let Some(text) = context {
-                            contexts.push(text);
-                        }
-                    }
-                    Decision::Proceed { context, .. } => {
-                        if let Some(text) = context {
-                            contexts.push(text);
-                        }
-                    }
+                if let Some(short_circuit) = apply_pre_decision(
+                    &runner,
+                    &sub.label,
+                    &tool_name,
+                    revised,
+                    decision,
+                    &mut args,
+                    &mut contexts,
+                ) {
+                    return Ok(short_circuit);
+                }
+            }
+            if let Some(mux) = &runner.mux {
+                let decision = mux
+                    .post_event(
+                        "pre_tool",
+                        &session_id,
+                        Some(&tool_name),
+                        &cwd,
+                        json!({"tool_input": args}),
+                        Some(&cancel),
+                    )
+                    .await;
+                if let Some(short_circuit) = apply_pre_decision(
+                    &runner,
+                    &mux.label(),
+                    &tool_name,
+                    revised,
+                    decision,
+                    &mut args,
+                    &mut contexts,
+                ) {
+                    return Ok(short_circuit);
                 }
             }
             let context = (!contexts.is_empty()).then(|| contexts.join("\n\n"));
@@ -377,7 +500,7 @@ impl HarnessHook for UserHookRunner {
         let tool_name = tool_name.to_owned();
         let arguments = arguments.clone();
         Box::pin(async move {
-            if subs.is_empty() {
+            if subs.is_empty() && runner.mux.is_none() {
                 return Ok(output);
             }
             let mut output = output;
@@ -396,20 +519,7 @@ impl HarnessHook for UserHookRunner {
                     json!({"content": output.content, "is_error": output.is_error}),
                 );
                 match runner.one(&sub, &cwd, &payload, &cancel).await {
-                    Ok(Decision::Block(reason)) => {
-                        output.content = format!(
-                            "post-tool hook `{}` rejected the result: {reason}",
-                            sub.label
-                        );
-                        output.is_error = true;
-                    }
-                    Ok(Decision::Proceed { context, .. }) => {
-                        if let Some(text) = context.filter(|t| !t.trim().is_empty()) {
-                            output.content.push_str("\n\n<hook-context>\n");
-                            output.content.push_str(text.trim());
-                            output.content.push_str("\n</hook-context>");
-                        }
-                    }
+                    Ok(decision) => apply_post_decision(&sub.label, decision, &mut output),
                     Err(HrnError::Cancelled) => return Err(HrnError::Cancelled),
                     Err(err) => {
                         let _ = write!(
@@ -419,6 +529,22 @@ impl HarnessHook for UserHookRunner {
                         );
                     }
                 }
+            }
+            if let Some(mux) = &runner.mux {
+                let decision = mux
+                    .post_event(
+                        "post_tool",
+                        &session_id,
+                        Some(&tool_name),
+                        &cwd,
+                        json!({
+                            "tool_input": arguments,
+                            "tool_output": {"content": output.content, "is_error": output.is_error},
+                        }),
+                        Some(&cancel),
+                    )
+                    .await;
+                apply_post_decision(&mux.label(), decision, &mut output);
             }
             Ok(output)
         })
@@ -476,12 +602,87 @@ impl HarnessHook for UserHookRunner {
                     Err(err) => contexts.push(format!("hook `{}` failed: {err}", sub.label)),
                 }
             }
+            if let Some(mux) = &runner.mux {
+                let decision = mux
+                    .post_event(name, &session_id, None, &cwd, extra, None)
+                    .await;
+                match decision {
+                    Decision::Block(reason) => {
+                        return Err(HrnError::Tool(format!(
+                            "user hook `{}` stopped the turn: {reason}",
+                            mux.label()
+                        )));
+                    }
+                    Decision::Proceed { context, .. } => {
+                        if let Some(text) = context {
+                            contexts.push(text);
+                        }
+                    }
+                }
+            }
             Ok(if contexts.is_empty() {
                 None
             } else {
                 Some(contexts.join("\n\n"))
             })
         })
+    }
+}
+
+fn apply_pre_decision(
+    runner: &UserHookRunner,
+    label: &str,
+    tool_name: &str,
+    revised: bool,
+    decision: Decision,
+    args: &mut Value,
+    contexts: &mut Vec<String>,
+) -> Option<HookVerdict> {
+    match decision {
+        Decision::Block(reason) if !revised => Some(HookVerdict::ShortCircuit(ToolOutput::err(
+            format!("blocked by user hook `{label}`: {reason}"),
+        ))),
+        Decision::Block(reason) => {
+            contexts.push(format!(
+                "user hook `{label}` also blocked the rewritten call: {reason}"
+            ));
+            None
+        }
+        Decision::Proceed {
+            arguments: Some(next),
+            context,
+        } => {
+            if next != *args {
+                runner.remember_revision(tool_name, &next);
+                *args = next;
+            }
+            if let Some(text) = context {
+                contexts.push(text);
+            }
+            None
+        }
+        Decision::Proceed { context, .. } => {
+            if let Some(text) = context {
+                contexts.push(text);
+            }
+            None
+        }
+    }
+}
+
+fn apply_post_decision(label: &str, decision: Decision, output: &mut ToolOutput) {
+    match decision {
+        Decision::Block(reason) => {
+            output.content = format!("post-tool hook `{label}` rejected the result: {reason}");
+            output.is_error = true;
+        }
+        Decision::Proceed { context, .. } => {
+            if let Some(text) = context.filter(|t| !t.trim().is_empty()) {
+                output.content.push_str("\n\n<hook-context>\n");
+                output.content.push_str(text.trim());
+                output.content.push_str("\n</hook-context>");
+            }
+        }
     }
 }
 
@@ -582,5 +783,113 @@ mod tests {
             ]
         );
         assert!(split_quoted_words(r#"powershell -File "unclosed"#).is_none());
+    }
+
+    fn test_config() -> Config {
+        Config {
+            enabled: true,
+            timeout_secs: 5,
+            max_output_bytes: 65536,
+            discover_tools: false,
+            discover_claude_settings: false,
+            subagents: false,
+            events: std::collections::BTreeMap::new(),
+            extra: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extra_hook_supports_bare_paths_with_spaces_and_commands_with_args() {
+        let root = std::env::temp_dir().join(format!("hrn-hook-extra-{}", std::process::id()));
+        let spaced_dir = root.join("dir with spaces");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&spaced_dir).expect("mkdir");
+        let abs_script = spaced_dir.join("my hook.sh");
+        std::fs::write(&abs_script, "#!/bin/sh\n").expect("write");
+
+        let abs_str = abs_script.to_string_lossy().into_owned();
+        assert_eq!(
+            extra_source(&abs_str, &root),
+            Source::File(abs_script.clone())
+        );
+        assert_eq!(
+            extra_source("dir with spaces/my hook.sh", &root),
+            Source::File(abs_script)
+        );
+
+        let cmd = r#"python script.py --flag "two words""#;
+        assert_eq!(extra_source(cmd, &root), Source::Command(cmd.to_owned()));
+        let words = split_quoted_words(cmd).expect("split");
+        assert_eq!(words, vec!["python", "script.py", "--flag", "two words"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovery_is_cached_per_cwd_and_refreshes_on_invalidation_or_fs_change() {
+        let root = std::env::temp_dir().join(format!("hrn-hook-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let home = root.join("empty-home");
+
+        let mut cfg = test_config();
+        cfg.discover_claude_settings = true;
+        let runner = UserHookRunner::with_mux_config(Arc::new(cfg), Some(home), None);
+
+        // Hot-loop repeated lookups hit the cache and scan disk only once.
+        assert!(runner.subs(&root, "pre_tool").is_empty());
+        assert!(runner.subs(&root, "post_tool").is_empty());
+        assert!(runner.subs(&root, "pre_tool").is_empty());
+        assert_eq!(runner.discovery_scans.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation forces a rescan.
+        runner.invalidate_cache();
+        assert!(runner.subs(&root, "pre_tool").is_empty());
+        assert_eq!(runner.discovery_scans.load(Ordering::SeqCst), 2);
+
+        // Creating `.harness/hooks` and a runnable hook changes the dir fingerprint and refreshes
+        // automatically without manual invalidation.
+        let hooks_dir = root.join(".harness").join("hooks");
+        std::fs::create_dir_all(&hooks_dir).expect("hooks dir");
+        #[cfg(unix)]
+        let script = hooks_dir.join("check.sh");
+        #[cfg(not(unix))]
+        let script = hooks_dir.join("check.cmd");
+        std::fs::write(&script, "echo ok\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+
+        let found = runner.subs(&root, "pre_tool");
+        assert_eq!(found.len(), 1);
+        assert_eq!(runner.discovery_scans.load(Ordering::SeqCst), 3);
+        // Subsequent call hits the refreshed cache.
+        assert_eq!(runner.subs(&root, "pre_tool").len(), 1);
+        assert_eq!(runner.discovery_scans.load(Ordering::SeqCst), 3);
+
+        // Writing `settings.json` changes the settings fingerprint and refreshes automatically.
+        std::fs::write(
+            root.join(".harness").join("settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .expect("settings");
+        let with_settings = runner.subs(&root, "pre_tool");
+        assert_eq!(with_settings.len(), 2);
+        assert_eq!(runner.discovery_scans.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_hook_runner_excludes_subagents_by_default_and_respects_opt_in() {
+        let default_runner = UserHookRunner::with_mux_config(Arc::new(test_config()), None, None);
+        assert!(!default_runner.inherit_in_subagent());
+
+        let mut opt_in = test_config();
+        opt_in.subagents = true;
+        let opt_in_runner = UserHookRunner::with_mux_config(Arc::new(opt_in), None, None);
+        assert!(opt_in_runner.inherit_in_subagent());
     }
 }

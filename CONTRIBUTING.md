@@ -16,13 +16,11 @@ All architectural invariants are enforced mechanically by `cargo xtask check`:
 1. **Layered dependency graph** (see [`deps.allow`](deps.allow)):
    - `hrn-kernel` — zero-I/O canonical IR, DAG types, and port traits.
    - `hrn-harness` — core agent loop, compaction, subagents, discovery, scope enforcement.
-   - `hrn-edge-*` — I/O adapters (HTTP, LLM, MCP, OAuth, IPC, DAP, AST, SQLite store, processes).
+   - `hrn-edge-*` — I/O adapters (HTTP, LLM, MCP, OAuth, IPC, AST, SQLite store, processes).
    - `hrn-mod-*` — removable feature modules registering tools/hooks/commands via `pub fn register(&mut Registry)`.
-   - `hrn-rpc` / `hrn-tui` — protocol and terminal frontends.
+   - `hrn-tui` — terminal frontend.
    - `crates/bins/*` — thin binary wiring (`hrn`, `hrn-ast`, `hrn-relay`).
-2. **File size budget (`<= 600` LOC):**
-   - Every tracked `.rs` file under `crates/` and `xtask/src/` must stay at or below **600 lines**. Split large files into focused submodules rather than growing monoliths.
-3. **Removable modules:**
+2. **Removable modules:**
    - Never wire optional module features manually outside `crates/bins/harness/src/modules.rs`.
    - Use `cargo xtask module new <id>` and `cargo xtask module remove <id>` to add or remove modules.
    - If you add or change a module's wiring, verify `cargo xtask removability` and `cargo check -p hrn --no-default-features`.
@@ -35,14 +33,15 @@ Run the local checks from the repository root (or `just ci` if you have [`just`]
 # 1. Formatting
 cargo fmt --all -- --check
 
-# 2. Architectural gate (crate graph, <= 600 LOC/file, feature isolation)
+# 2. Architectural gate (crate graph, deps.allow, module feature isolation)
 cargo xtask check
 
-# 3. Clippy lints (zero warnings)
+# 3. Clippy lints (default & all features, zero warnings)
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # 4. Workspace tests
-cargo test --workspace
+cargo test --workspace --all-features
 ```
 
 ### Cross-Platform Tips (Windows & Linux)

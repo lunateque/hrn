@@ -178,6 +178,11 @@ impl OAuthManager {
         if is_usable(&tok, cfg.refresh_skew_secs) {
             return Ok(tok.access_token);
         }
+        let _file_lock = crate::lock::FileLock::acquire(path).await?;
+        let tok = read_token(path)?;
+        if is_usable(&tok, cfg.refresh_skew_secs) {
+            return Ok(tok.access_token);
+        }
         let refresh = tok
             .refresh_token
             .as_deref()
