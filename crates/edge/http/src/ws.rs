@@ -16,14 +16,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-pub use crate::ws_frame::{WsEvent, WsReader, WsStream, WsWriter};
+pub use crate::ws_frame::{
+    DEFAULT_MAX_WS_MESSAGE_BYTES, UpgradedWsReader, UpgradedWsStream, UpgradedWsWriter, WsCodec,
+    WsCodecReader, WsCodecWriter, WsConfig, WsEvent, WsFrame, WsMessage, WsOpcode, WsReader,
+    WsRole, WsStream, WsWriter, split_upgraded_ws, ws_accept_key, ws_upgrade_response,
+};
 
 /// Maximum HTTP upgrade / JSON discovery response head accepted.
 const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 /// Default connection and handshake timeout for [`connect_ws`].
 const DEFAULT_WS_TIMEOUT: Duration = Duration::from_secs(15);
-/// RFC 6455 WebSocket handshake GUID.
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Parsed WebSocket / HTTP target components.
 struct WsTarget {
@@ -312,7 +314,7 @@ async fn perform_ws_handshake(
         )));
     }
     if verify_accept {
-        let expected = compute_ws_accept(&key);
+        let expected = ws_accept_key(&key);
         let got = head.lines().skip(1).find_map(|line| {
             let (k, v) = line.split_once(':')?;
             k.trim()
@@ -377,80 +379,6 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Compute the RFC 6455 `Sec-WebSocket-Accept` value for `client_key`.
-pub(crate) fn compute_ws_accept(client_key: &str) -> String {
-    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
-    input.extend_from_slice(client_key.trim().as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    B64.encode(sha1(&input))
-}
-
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut state: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut sched = [0u32; 80];
-        for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            if let Some(slot) = sched.get_mut(idx) {
-                *slot = u32::from_be_bytes(*word);
-            }
-        }
-        for idx in 16..80 {
-            let mixed = sched.get(idx - 3).copied().unwrap_or(0)
-                ^ sched.get(idx - 8).copied().unwrap_or(0)
-                ^ sched.get(idx - 14).copied().unwrap_or(0)
-                ^ sched.get(idx - 16).copied().unwrap_or(0);
-            if let Some(slot) = sched.get_mut(idx) {
-                *slot = mixed.rotate_left(1);
-            }
-        }
-        let [mut ra, mut rb, mut rc, mut rd, mut re] = state;
-        for (idx, &wi) in sched.iter().enumerate() {
-            let (round_f, round_k) = match idx {
-                0..=19 => ((rb & rc) | ((!rb) & rd), 0x5a82_7999_u32),
-                20..=39 => (rb ^ rc ^ rd, 0x6ed9_eba1_u32),
-                40..=59 => ((rb & rc) | (rb & rd) | (rc & rd), 0x8f1b_bcdc_u32),
-                _ => (rb ^ rc ^ rd, 0xca62_c1d6_u32),
-            };
-            let temp = ra
-                .rotate_left(5)
-                .wrapping_add(round_f)
-                .wrapping_add(re)
-                .wrapping_add(round_k)
-                .wrapping_add(wi);
-            re = rd;
-            rd = rc;
-            rc = rb.rotate_left(30);
-            rb = ra;
-            ra = temp;
-        }
-        for (slot, delta) in state.iter_mut().zip([ra, rb, rc, rd, re]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-    let mut out = [0u8; 20];
-    for (idx, word) in state.iter().enumerate() {
-        if let Some(dst) = out.get_mut(idx * 4..idx * 4 + 4) {
-            dst.copy_from_slice(&word.to_be_bytes());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,7 +405,7 @@ mod tests {
         assert!(tls.is_tls);
         assert_eq!(tls.port, 443);
         assert_eq!(
-            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
@@ -501,7 +429,7 @@ mod tests {
                         .then(|| v.trim().to_owned())
                 })
                 .unwrap_or_default();
-            let accept = compute_ws_accept(&key);
+            let accept = ws_accept_key(&key);
             let resp = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );

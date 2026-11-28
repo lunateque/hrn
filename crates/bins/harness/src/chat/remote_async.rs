@@ -17,13 +17,19 @@ use std::time::Duration;
 const DEFAULT_PAIR_TTL: Duration = Duration::from_mins(10);
 const STARTING_REMOTE_NOTICE: &str =
     "starting remote HTTPS tunnel (waiting for DNS & health check)…";
+#[cfg(feature = "collab")]
 const STARTING_COLLAB_NOTICE: &str =
     "starting collab HTTPS tunnel (waiting for DNS & health check)…";
 
 #[derive(Clone, Copy, Debug)]
 enum AsyncTarget {
-    RemoteQr { control: bool },
-    CollabNotice { view_only: bool },
+    RemoteQr {
+        control: bool,
+    },
+    #[cfg(feature = "collab")]
+    CollabNotice {
+        view_only: bool,
+    },
 }
 
 pub(super) struct PendingRemoteFinish {
@@ -110,6 +116,7 @@ impl ChatBackend {
     }
 
     /// Start `/collab` asynchronously when a cold `cloudflared` tunnel is required.
+    #[cfg(feature = "collab")]
     pub(super) fn start_async_collab_host(&mut self, view_only: bool) -> Result<String> {
         if self.remote.is_starting() {
             return Ok(STARTING_COLLAB_NOTICE.to_owned());
@@ -150,6 +157,7 @@ impl ChatBackend {
                     self.tx.clone(),
                     Arc::clone(&self.remote.hub),
                 );
+                #[cfg(feature = "collab")]
                 let mode_short = auto.mode().short_label();
                 let bridge = CollabHostBridge::new(host, session_id, &initial_nodes);
                 self.remote.hub.set_collab_host(Some(bridge.clone()));
@@ -163,6 +171,7 @@ impl ChatBackend {
                                 .map(RemoteCommandOutcome::Open),
                         )
                     }
+                    #[cfg(feature = "collab")]
                     AsyncTarget::CollabNotice { view_only } => {
                         let Some(bridge) = self.collab_host.as_ref() else {
                             return Some(Err(HrnError::Config(
@@ -308,6 +317,7 @@ impl ChatBackend {
         rotate_room: bool,
         auto_lan_fallback: bool,
     ) -> Result<RemoteCommandOutcome> {
+        #[cfg(feature = "collab")]
         if self.collab_guest.is_some() {
             return Err(HrnError::Config(
                 "already joined a collab room as a guest · run `/leave` first".to_owned(),
@@ -397,8 +407,9 @@ impl ChatBackend {
                 Err(err) if auto_lan_fallback => {
                     let role = match target {
                         AsyncTarget::RemoteQr { control: true } => MobileRole::Control,
-                        AsyncTarget::RemoteQr { control: false }
-                        | AsyncTarget::CollabNotice { .. } => MobileRole::View,
+                        AsyncTarget::RemoteQr { control: false } => MobileRole::View,
+                        #[cfg(feature = "collab")]
+                        AsyncTarget::CollabNotice { .. } => MobileRole::View,
                     };
                     AsyncRemoteOutcome::FallbackDirect {
                         role,

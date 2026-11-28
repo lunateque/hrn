@@ -12,9 +12,10 @@ use hrn_kernel::{HrnError, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(crate) use crate::tail::readonly_immutable_uri;
 
 /// Maximum directory recursion depth when scanning `<codex_dir>/sessions/**`.
 const MAX_SCAN_DEPTH: usize = 6;
@@ -90,30 +91,6 @@ fn newest_state_sqlite(root_canon: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, _, p)| p)
-}
-
-/// Build a strictly read-only + immutable `SQLite` URI so opening Codex's DB NEVER writes `-wal`
-/// or `-shm` files and NEVER modifies source timestamps.
-pub(crate) fn readonly_immutable_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let slashes = stripped.replace('\\', "/");
-    let mut encoded = String::with_capacity(slashes.len() + 32);
-    if slashes.starts_with('/') {
-        encoded.push_str("file:");
-    } else {
-        encoded.push_str("file:///");
-    }
-    for byte in slashes.bytes() {
-        match byte {
-            b'%' | b'?' | b'#' | b' ' | 0x00..=0x1F | 0x7F..=0xFF => {
-                let _ = write!(encoded, "%{byte:02X}");
-            }
-            _ => encoded.push(char::from(byte)),
-        }
-    }
-    encoded.push_str("?mode=ro&immutable=1");
-    encoded
 }
 
 fn open_state_readonly(path: &Path) -> Result<Connection> {

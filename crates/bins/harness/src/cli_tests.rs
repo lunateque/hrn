@@ -167,21 +167,6 @@ fn prompt_override_flags_parse_on_every_mode() {
         a.sources.system_prompt.as_deref(),
         Some("prompts/custom.md")
     );
-    for argv in [
-        vec!["hrn", "--mode", "rpc", "--append-system-prompt", "tail"],
-        vec!["hrn", "rpc-ui", "--system-prompt", "s.md"],
-        vec!["hrn", "acp", "--append-system-prompt", "a"],
-    ] {
-        let cli = Cli::try_parse_from(&argv).expect("parse");
-        let flags = match &cli.command {
-            Some(Command::Rpc(a) | Command::RpcUi(a) | Command::Acp(a)) => a,
-            _ => &cli.serve,
-        };
-        assert!(
-            flags.system_prompt.is_some() || flags.append_system_prompt.is_some(),
-            "{argv:?}"
-        );
-    }
 }
 
 #[test]
@@ -320,12 +305,6 @@ fn service_tier_usage_accounts_and_dry_balance_parse() {
     };
     assert_eq!(args.service_tier, Some(hrn_kernel::Tier::Flex));
 
-    let rpc = Cli::try_parse_from(["hrn", "rpc", "--service-tier", "ultrafast"]).expect("rpc");
-    let Some(Command::Rpc(args)) = rpc.command else {
-        unreachable!("rpc");
-    };
-    assert_eq!(args.service_tier, Some(hrn_kernel::Tier::Ultrafast));
-
     assert!(matches!(
         Cli::try_parse_from(["hrn", "usage", "accounts"])
             .expect("usage accounts")
@@ -368,7 +347,11 @@ fn setup_logout_and_kimi_login_parse() {
         unreachable!("login");
     };
     assert_eq!(args.provider.as_deref(), Some("kimi-code"));
+}
 
+#[cfg(feature = "collab")]
+#[test]
+fn share_and_join_subcommands_parse() {
     let share = Cli::try_parse_from(["hrn", "share", "sess_1", "--no-redact"]).expect("share");
     let Some(Command::Share(s_args)) = share.command else {
         unreachable!("share");
@@ -404,20 +387,6 @@ fn no_lsp_flag_parses_across_all_modes() {
         unreachable!("exec");
     };
     assert!(args.sources.no_lsp);
-
-    for argv in [
-        vec!["hrn", "rpc", "--no-lsp"],
-        vec!["hrn", "rpc-ui", "--no-lsp"],
-        vec!["hrn", "acp", "--no-lsp"],
-        vec!["hrn", "--mode", "rpc", "--no-lsp"],
-    ] {
-        let cli = Cli::try_parse_from(&argv).expect("serve");
-        let serve = match &cli.command {
-            Some(Command::Rpc(a) | Command::RpcUi(a) | Command::Acp(a)) => a,
-            _ => &cli.serve,
-        };
-        assert!(serve.no_lsp, "{argv:?}");
-    }
 }
 
 #[test]
@@ -473,7 +442,7 @@ fn session_extras_cli_flags_and_conflicts_parse() {
         );
     }
 
-    // `--no-title` on chat, exec, rpc
+    // `--no-title` on chat, exec
     let c = Cli::try_parse_from(["hrn", "chat", "--no-title"]).expect("chat no-title");
     assert!(matches!(
         c.command,
@@ -483,11 +452,6 @@ fn session_extras_cli_flags_and_conflicts_parse() {
     assert!(matches!(
         e.command,
         Some(Command::Exec(ExecArgs { no_title: true, .. }))
-    ));
-    let r = Cli::try_parse_from(["hrn", "rpc", "--no-title"]).expect("rpc no-title");
-    assert!(matches!(
-        r.command,
-        Some(Command::Rpc(ServeArgs { no_title: true, .. }))
     ));
 }
 

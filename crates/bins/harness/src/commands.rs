@@ -197,7 +197,6 @@ fn kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenaiResponses => "openai_responses",
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Gemini => "gemini",
-        ProviderKind::AgyAcp => "agy_acp",
     }
 }
 
@@ -207,7 +206,7 @@ pub(crate) fn render_check(path: &Path, cfg: &Config) -> (String, Vec<String>) {
     let mut problems = Vec::new();
     let _ = writeln!(text, "config: {} (valid)", path.display());
     let _ = writeln!(text, "thinking: {}", cfg.thinking.as_str());
-    // Imported providers (omp's models.yml) may lack a key; that only matters when a role,
+    // Built-in or catalog providers (`models.yml`) may lack a key; that only matters when a role,
     // the cycle or a fallback chain reaches one of their models.
     let reached: BTreeSet<&str> = cfg
         .llm

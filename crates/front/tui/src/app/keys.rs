@@ -1,7 +1,7 @@
 //! Keyboard input. Priority: `ctrl+c`, the session picker, a pending approval, global
 //! keys, the completion popup, and finally the editor.
 
-use super::{App, ESC_DOUBLE_WINDOW, QUIT_WINDOW};
+use super::{App, ESC_DOUBLE_WINDOW, Overlay, QUIT_WINDOW};
 use crate::ask::AskAction;
 use crate::imgview;
 use crate::picker::Action;
@@ -17,6 +17,28 @@ use std::time::Instant;
 
 fn is_press(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release)
+}
+
+/// Match `Ctrl+C` across terminals and Windows `ConPTY` layouts: raw ETX (`\x03`) regardless of
+/// modifiers, or `Ctrl` (without `Alt`) + Latin `c`/`C` or Cyrillic `с`/`С` (physical `VK_C`).
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    if matches!(key.code, KeyCode::Char('\x03')) {
+        return true;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C' | '\u{0441}' | '\u{0421}'))
+}
+
+/// Match `Ctrl+D` across terminals and Windows `ConPTY` layouts: raw EOT (`\x04`) regardless of
+/// modifiers, or `Ctrl` (without `Alt`) + Latin `d`/`D` or Cyrillic `в`/`В` (physical `VK_D`).
+fn is_ctrl_d(key: KeyEvent) -> bool {
+    if matches!(key.code, KeyCode::Char('\x04')) {
+        return true;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    ctrl && !alt && matches!(key.code, KeyCode::Char('d' | 'D' | '\u{0432}' | '\u{0412}'))
 }
 
 fn burst_plain_text(events: &[Event]) -> Option<String> {
@@ -47,20 +69,7 @@ impl App {
     pub(super) fn on_terminal(&mut self, events: Vec<Event>) {
         // On Windows consoles without bracketed paste, dragging or pasting an image file path
         // arrives as a single burst of character keys: attach it as `[Image #N]` automatically.
-        if self.login.is_none()
-            && self.logout.is_none()
-            && self.setup.is_none()
-            && self.model_hub.is_none()
-            && self.settings_ui.is_none()
-            && self.agent_hub.is_none()
-            && self.agents_hub.is_none()
-            && self.local_picker.is_none()
-            && self.link_hints.is_none()
-            && self.picker.is_none()
-            && self.tree.is_none()
-            && self.btw.is_none()
-            && self.image_modal.is_none()
-            && self.remote_qr.is_none()
+        if self.overlay.is_none()
             && self.approvals.is_empty()
             && self.active_ask.is_none()
             && let Some(burst_text) = burst_plain_text(&events)
@@ -85,29 +94,19 @@ impl App {
                 Event::FocusGained => self.notify.set_focused(true),
                 Event::FocusLost => self.notify.set_focused(false),
                 Event::Paste(text) => {
-                    if let Some(login) = &mut self.login {
-                        login.paste(&text);
-                    } else if self.logout.is_none()
-                        && self.setup.is_none()
-                        && self.model_hub.is_none()
-                        && self.settings_ui.is_none()
-                        && self.agent_hub.is_none()
-                        && self.agents_hub.is_none()
-                        && self.picker.is_none()
-                        && self.tree.is_none()
-                        && self.btw.is_none()
-                        && self.image_modal.is_none()
-                        && self.remote_qr.is_none()
-                        && self.approvals.is_empty()
-                        && self.active_ask.is_none()
-                    {
-                        if text.is_empty() {
-                            self.paste_clipboard();
-                        } else if let Some(path) = imgview::unquote_image_path(&text, &self.cwd) {
-                            self.attach_image_path(&path);
-                        } else {
-                            self.vim.paste_text_raw(&mut self.editor, &text);
+                    match &mut self.overlay {
+                        Some(Overlay::Login { view, .. }) => view.paste(&text),
+                        None if self.approvals.is_empty() && self.active_ask.is_none() => {
+                            if text.is_empty() {
+                                self.paste_clipboard();
+                            } else if let Some(path) = imgview::unquote_image_path(&text, &self.cwd)
+                            {
+                                self.attach_image_path(&path);
+                            } else {
+                                self.vim.paste_text_raw(&mut self.editor, &text);
+                            }
                         }
+                        Some(_) | None => {}
                     }
                     self.sync_pending_images();
                 }
@@ -117,11 +116,11 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent, burst: bool) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        if is_ctrl_c(key) {
             self.ctrl_c();
             return;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.quit_armed.take().is_some() {
             self.flash = None;
         }
@@ -190,7 +189,10 @@ impl App {
             return;
         }
         // Ctrl chords, Enter, and Tab always cancel pending Vim operators/counts and run normally.
-        if (ctrl && !alt) || matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab) {
+        if (ctrl && !alt)
+            || is_ctrl_d(key)
+            || matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
+        {
             self.vim.cancel_pending();
         }
         if self.global_key(key) || self.popup_key(key) {
@@ -200,61 +202,64 @@ impl App {
     }
 
     /// Keys the overlays answer to before the prompt sees anything: a slash-command view, the
-    /// history search, the login form, the image modal, the session picker, the tree. `true`
-    /// when an overlay consumed the key.
+    /// history search, the login form, the image modal, the session picker, the tree, etc.
+    /// Returns `true` when an overlay consumed the key.
     fn overlay_key(&mut self, key: KeyEvent, burst: bool) -> bool {
-        if self.commit_modal_key(key)
-            || self.git_ui_key(key)
-            || self.agent_hub_key(key)
-            || self.agents_hub_key(key)
-            || self.model_hub_key(key)
-            || self.settings_ui_key(key)
-            || self.local_picker_key(key)
-            || self.link_hints_key(key)
-            || self.remote_qr_key(key)
-        {
-            return true;
-        }
-        if let Some(view) = &mut self.view {
-            match view.key(key, self.overlay_area) {
-                crate::views::ViewAction::Stay => {}
-                crate::views::ViewAction::Close => self.view = None,
-            }
-            return true;
-        }
-        if let Some(search) = &mut self.history {
-            match search.key(key) {
-                crate::history::Action::Stay => {}
-                crate::history::Action::Close => self.history = None,
-                crate::history::Action::Use(prompt) => {
-                    self.history = None;
-                    self.editor.set(&prompt);
+        match &self.overlay {
+            None => return false,
+            Some(Overlay::CommitModal(_)) => self.commit_modal_key(key),
+            Some(Overlay::GitUi(_)) => self.git_ui_key(key),
+            Some(Overlay::AgentHub(_)) => self.agent_hub_key(key),
+            Some(Overlay::AgentsHub(_)) => self.agents_hub_key(key),
+            Some(Overlay::ModelHub(_)) => self.model_hub_key(key),
+            Some(Overlay::SettingsUi(_)) => self.settings_ui_key(key),
+            Some(Overlay::LocalPicker(_)) => self.local_picker_key(key),
+            Some(Overlay::LinkHints(_)) => self.link_hints_key(key),
+            Some(Overlay::RemoteQr(_)) => self.remote_qr_key(key),
+            Some(Overlay::View(_)) => self.view_key(key),
+            Some(Overlay::History(_)) => self.history_key(key),
+            Some(Overlay::Login { .. }) => self.login_key(key, burst),
+            Some(Overlay::Logout(_)) => self.logout_key(key),
+            Some(Overlay::Setup(_)) => self.setup_key(key),
+            Some(Overlay::ImageModal(_)) => {
+                if imgview::ImageModal::closes_on(key) {
+                    self.close_overlay();
                 }
             }
-            return true;
+            Some(Overlay::Btw(_)) => self.btw_key(key),
+            Some(Overlay::Picker(_)) => self.picker_key(key),
+            Some(Overlay::Tree(_)) => self.handle_tree_key(key),
         }
-        if self.login_key(key, burst) || self.logout_key(key) || self.setup_key(key) {
-            return true;
+        true
+    }
+
+    fn view_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::View(view)) = &mut self.overlay else {
+            return;
+        };
+        match view.key(key, self.overlay_area) {
+            crate::views::ViewAction::Stay => {}
+            crate::views::ViewAction::Close => self.close_overlay(),
         }
-        if self.image_modal.is_some() {
-            if imgview::ImageModal::closes_on(key) {
-                self.image_modal = None;
+    }
+
+    fn history_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::History(search)) = &mut self.overlay else {
+            return;
+        };
+        match search.key(key) {
+            crate::history::Action::Stay => {}
+            crate::history::Action::Close => self.close_overlay(),
+            crate::history::Action::Use(prompt) => {
+                self.close_overlay();
+                self.editor.set(&prompt);
             }
-            return true;
         }
-        if self.btw_key(key) {
-            return true;
-        }
-        if self.picker.is_some() {
-            self.picker_key(key);
-            return true;
-        }
-        self.handle_tree_key(key)
     }
 
     /// The session picker: navigation plus the pin/delete/import chords.
     fn picker_key(&mut self, key: KeyEvent) {
-        let Some(picker) = &mut self.picker else {
+        let Some(Overlay::Picker(picker)) = &mut self.overlay else {
             return;
         };
         if !picker.in_import_view() {
@@ -279,9 +284,9 @@ impl App {
         }
         match picker.key(key) {
             Action::Stay => {}
-            Action::Close => self.picker = None,
+            Action::Close => self.close_overlay(),
             Action::Resume(id) => {
-                self.picker = None;
+                self.close_overlay();
                 self.resume(&id);
             }
             Action::OpenImport => self.open_import_picker(),
@@ -290,7 +295,7 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
-        let now = Instant::now();
+        let now = self.now();
         if self
             .quit_armed
             .is_some_and(|at| now.duration_since(at) < QUIT_WINDOW)
@@ -298,35 +303,7 @@ impl App {
             self.quit = true;
             return;
         }
-        if self
-            .login
-            .as_ref()
-            .is_some_and(crate::login::LoginView::is_oauth_active)
-        {
-            self.backend.cancel_login();
-        }
-        self.login = None;
-        self.logout = None;
-        self.setup = None;
-        self.model_hub = None;
-        if self
-            .settings_ui
-            .take()
-            .is_some_and(|ui| ui.is_previewing_theme())
-        {
-            self.apply_appearance(self.appearance.clone(), false);
-        }
-        self.agent_hub = None;
-        self.agents_hub = None;
-        self.local_picker = None;
-        self.link_hints = None;
-        self.picker = None;
-        self.tree = None;
-        self.btw = None;
-        self.image_modal = None;
-        self.commit_modal = None;
-        self.git_ui = None;
-        self.remote_qr = None;
+        self.close_overlay();
         self.esc_armed = None;
         self.left_armed = None;
         self.vim.reset_for_new_draft();
@@ -483,6 +460,14 @@ impl App {
         if self.vim.handle_key(key, &mut self.editor) == VimAction::Consumed {
             return;
         }
+        if is_ctrl_d(key) {
+            if !self.is_busy() && self.editor.is_blank() && !self.images.has_pending() {
+                self.quit = true;
+            } else if !self.editor.is_blank() {
+                self.editor.delete();
+            }
+            return;
+        }
         if self.keymap.is("app.editor.newline", key)
             || matches!(key.code, KeyCode::Char('\n'))
             || (matches!(key.code, KeyCode::Enter | KeyCode::Char('\r'))
@@ -592,5 +577,364 @@ impl App {
 
     pub(crate) fn send_prompt(&mut self, prompt: &str, display: Option<String>) {
         self.dispatch_prompt(prompt, display, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Options, Task};
+    use crate::commit_modal::CommitModal;
+    use crate::git_ui::GitWorkbench;
+    use crate::history::HistorySearch;
+    use crate::links::{HintedLink, LinkHintsOverlay};
+    use crate::local_picker::{LocalArtifact, LocalPicker};
+    use crate::login::LoginView;
+    use crate::port::{
+        Backend, CommitPreview, LoginOutcome, LoginProviderChoice, LoginSubmission,
+        PinnedAgentsMode, Settings,
+    };
+    use crate::port_theme::AppearanceConfig;
+    use crate::term::{BracketedPasteAssembler, FakeEventSource, read_batch_with};
+    use crate::views::TextView;
+    use hrn_kernel::{DagNode, HrnError, PermissionMode, Result, SessionMeta, ThinkingLevel, Tier};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct FakeBackend {
+        submitted: Arc<Mutex<Vec<String>>>,
+        login_submissions: Arc<Mutex<Vec<LoginSubmission>>>,
+    }
+
+    impl Backend for FakeBackend {
+        fn model_aliases(&self) -> Vec<String> {
+            vec!["mock".to_owned()]
+        }
+        fn pull_goal(&self, _settings: &mut Settings) {}
+        fn goal_command(&mut self, _arg: Option<&str>) -> Result<String> {
+            Ok(String::new())
+        }
+        fn modelpreset_command(&mut self, _arg: Option<&str>) -> Result<String> {
+            Ok(String::new())
+        }
+        fn resolve_model(&self, alias: &str) -> Result<String> {
+            Ok(alias.to_owned())
+        }
+        fn apply_settings(&mut self, _settings: &Settings) {}
+        fn submit(&mut self, prompt: &str) -> Result {
+            if let Ok(mut guard) = self.submitted.lock() {
+                guard.push(prompt.to_owned());
+            }
+            Ok(())
+        }
+        fn steer(&mut self, _text: &str) {}
+        fn interrupt(&mut self) {}
+        fn compact(&mut self, _instructions: Option<&str>) -> Result<bool> {
+            Ok(false)
+        }
+        fn new_session(&mut self) {}
+        fn sessions(&self) -> Result<Vec<SessionMeta>> {
+            Ok(Vec::new())
+        }
+        fn resume(&mut self, _session_id: &str) -> Result<(SessionMeta, Vec<DagNode>)> {
+            Err(HrnError::Config("unused".to_owned()))
+        }
+        fn start_key_login(&mut self, submission: LoginSubmission) -> Result<Option<LoginOutcome>> {
+            if let Ok(mut guard) = self.login_submissions.lock() {
+                guard.push(submission.clone());
+            }
+            Ok(Some(LoginOutcome {
+                provider: submission.provider_id,
+                summary: "ok".to_owned(),
+                aliases: vec!["mock".to_owned()],
+            }))
+        }
+    }
+
+    type SubmittedLog = Arc<Mutex<Vec<String>>>;
+    type LoginLog = Arc<Mutex<Vec<LoginSubmission>>>;
+
+    fn make_app() -> (App, SubmittedLog, LoginLog) {
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let login_submissions = Arc::new(Mutex::new(Vec::new()));
+        let backend = FakeBackend {
+            submitted: Arc::clone(&submitted),
+            login_submissions: Arc::clone(&login_submissions),
+        };
+        let options = Options {
+            settings: Settings {
+                model: "mock".to_owned(),
+                thinking: ThinkingLevel::Off,
+                mode: PermissionMode::Default,
+                advisor: false,
+                advisor_model: None,
+                hide_thinking: false,
+                goal: None,
+                service_tier: Tier::default(),
+            },
+            cwd: PathBuf::from("."),
+            resumed: None,
+            recent_sessions: Vec::new(),
+            ask_timeout: None,
+            theme: None,
+            appearance: AppearanceConfig::default(),
+            initial_prompt: None,
+            initial_flash: None,
+            initial_notices: Vec::new(),
+            start_restore: false,
+            branch_summary: false,
+            double_escape_action: DoubleEscapeAction::Tree,
+            btw_inject: false,
+            pinned_agents: PinnedAgentsMode::default(),
+            subagent_live_preview: false,
+            mouse: false,
+        };
+        (
+            App::new(Box::new(backend), options),
+            submitted,
+            login_submissions,
+        )
+    }
+
+    fn plain_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn sample_commit_modal() -> CommitModal {
+        CommitModal::new(CommitPreview {
+            files: vec!["src/lib.rs".to_owned()],
+            hunks_kept: 1,
+            hunks_skipped: 0,
+            diff_preview: String::new(),
+            suggested_message: "feat: test".to_owned(),
+            changelog_enabled: false,
+            has_changelog_file: false,
+        })
+    }
+
+    #[test]
+    fn paste_is_blocked_for_overlays_and_routed_to_login() {
+        let (mut app, _, login_submissions) = make_app();
+
+        let blocking_overlays: Vec<(&str, Overlay)> = vec![
+            (
+                "history",
+                Overlay::History(Box::new(HistorySearch::new(vec!["prev".to_owned()]))),
+            ),
+            (
+                "view",
+                Overlay::View(Box::new(TextView::new("info".to_owned(), "body"))),
+            ),
+            (
+                "commit_modal",
+                Overlay::CommitModal(Box::new(sample_commit_modal())),
+            ),
+            (
+                "git_ui",
+                Overlay::GitUi(Box::new(GitWorkbench::empty_for_test())),
+            ),
+            (
+                "local_picker",
+                Overlay::LocalPicker(Box::new(LocalPicker::new(
+                    PathBuf::from("."),
+                    vec![LocalArtifact {
+                        rel: "a.txt".to_owned(),
+                        path: PathBuf::from("a.txt"),
+                        bytes: 4,
+                    }],
+                ))),
+            ),
+            (
+                "link_hints",
+                Overlay::LinkHints(Box::new(LinkHintsOverlay::new(vec![HintedLink {
+                    hint: 'a',
+                    url: "https://example.com".to_owned(),
+                    label: None,
+                }]))),
+            ),
+        ];
+
+        for (label, overlay) in blocking_overlays {
+            app.open_overlay(overlay);
+            app.paste("should-not-leak");
+            assert!(
+                app.editor.text().is_empty(),
+                "Event::Paste leaked into hidden editor while `{label}` overlay was open"
+            );
+        }
+
+        // Login overlay still receives Event::Paste cleanly.
+        let choice = LoginProviderChoice {
+            id: "openai".to_owned(),
+            name: "OpenAI".to_owned(),
+            hint: "API key".to_owned(),
+            configured: false,
+            needs_custom_fields: false,
+            default_base_url: String::new(),
+            default_model: String::new(),
+            key_optional: false,
+            is_oauth: false,
+        };
+        app.open_overlay(Overlay::Login {
+            view: Box::new(LoginView::for_provider(vec![choice.clone()], choice)),
+            return_to_setup: None,
+        });
+        app.paste("sk-test-12345");
+        assert!(app.editor.text().is_empty());
+        app.press(plain_key(KeyCode::Enter));
+        let received = login_submissions
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received.first().map(|s| s.api_key.as_str()),
+            Some("sk-test-12345")
+        );
+    }
+
+    #[test]
+    fn ctrl_c_closes_history_and_view_overlays() {
+        let (mut app, _, _) = make_app();
+        app.open_overlay(Overlay::History(Box::new(HistorySearch::new(vec![
+            "cmd".to_owned(),
+        ]))));
+        app.press(ctrl_key('c'));
+        assert!(app.overlay.is_none());
+        assert!(!app.should_quit());
+
+        let (mut app, _, _) = make_app();
+        app.open_overlay(Overlay::View(Box::new(TextView::new(
+            "hotkeys".to_owned(),
+            "help",
+        ))));
+        app.press(ctrl_key('c'));
+        assert!(app.overlay.is_none());
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn ctrl_c_works_with_latin_raw_etx_and_cyrillic() {
+        let variants = [
+            ctrl_key('c'),
+            ctrl_key('C'),
+            plain_key(KeyCode::Char('\x03')),
+            ctrl_key('\u{0441}'), // Cyrillic 'с' on physical VK_C
+            ctrl_key('\u{0421}'), // Cyrillic 'С' on physical VK_C
+        ];
+        for chord in variants {
+            let (mut app, _, _) = make_app();
+            app.editor.set("draft");
+            app.open_overlay(Overlay::View(Box::new(TextView::new(
+                "title".to_owned(),
+                "body",
+            ))));
+
+            app.press(chord);
+            assert!(app.overlay.is_none());
+            assert!(app.editor.is_blank());
+            assert!(!app.should_quit());
+
+            app.press(chord);
+            assert!(app.should_quit());
+        }
+    }
+
+    #[test]
+    fn ctrl_d_exits_cleanly_on_blank_idle_editor_and_respects_guards() {
+        let variants = [
+            ctrl_key('d'),
+            ctrl_key('D'),
+            plain_key(KeyCode::Char('\x04')),
+            ctrl_key('\u{0432}'), // Cyrillic 'в' on physical VK_D
+            ctrl_key('\u{0412}'), // Cyrillic 'В' on physical VK_D
+        ];
+        for chord in variants {
+            // Blank idle editor -> immediate clean quit.
+            let (mut app, _, _) = make_app();
+            app.press(chord);
+            assert!(app.should_quit(), "expected clean exit for {chord:?}");
+
+            // Busy -> must NOT quit.
+            let (mut app, _, _) = make_app();
+            app.task = Task::Turn {
+                awaiting_start: false,
+            };
+            app.press(chord);
+            assert!(!app.should_quit(), "must not quit while busy for {chord:?}");
+
+            // Open overlay -> must NOT quit.
+            let (mut app, _, _) = make_app();
+            app.open_overlay(Overlay::View(Box::new(TextView::new(
+                "info".to_owned(),
+                "body",
+            ))));
+            app.press(chord);
+            assert!(
+                !app.should_quit(),
+                "must not quit with overlay open for {chord:?}"
+            );
+
+            // Non-blank editor -> deletes char under cursor instead of quitting.
+            let (mut app, _, _) = make_app();
+            app.editor.set("abc");
+            app.editor.home();
+            app.press(chord);
+            assert!(!app.should_quit());
+            assert_eq!(app.editor.text(), "bc");
+        }
+    }
+
+    #[test]
+    fn unbracketed_multiline_burst_keeps_single_buffer_and_enter_submits_once() {
+        let (mut app, submitted, _) = make_app();
+        let mut stream = FakeEventSource::new(vec![
+            (
+                Duration::ZERO,
+                vec![
+                    Event::Key(plain_key(KeyCode::Char('l'))),
+                    Event::Key(plain_key(KeyCode::Char('1'))),
+                    Event::Key(plain_key(KeyCode::Enter)),
+                ],
+            ),
+            (
+                Duration::from_millis(5),
+                vec![
+                    Event::Key(plain_key(KeyCode::Char('\n'))),
+                    Event::Key(plain_key(KeyCode::Char('l'))),
+                    Event::Key(plain_key(KeyCode::Char('2'))),
+                    Event::Key(plain_key(KeyCode::Enter)),
+                ],
+            ),
+            (
+                Duration::from_millis(5),
+                vec![
+                    Event::Key(plain_key(KeyCode::Char('\n'))),
+                    Event::Key(plain_key(KeyCode::Char('l'))),
+                    Event::Key(plain_key(KeyCode::Char('3'))),
+                ],
+            ),
+        ]);
+
+        let mut assembler = BracketedPasteAssembler::default();
+        let batch = read_batch_with(&mut assembler, false, true, &mut stream);
+        let Some(events) = batch else {
+            assert!(batch.is_some(), "expected coalesced burst batch");
+            return;
+        };
+
+        app.on_terminal(events);
+        assert_eq!(app.editor.text(), "l1\nl2\nl3");
+        let before = submitted.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(before.is_empty(), "burst must not prematurely submit");
+
+        app.press(plain_key(KeyCode::Enter));
+        let after = submitted.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(after, vec!["l1\nl2\nl3".to_owned()]);
     }
 }

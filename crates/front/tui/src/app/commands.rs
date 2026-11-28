@@ -1,6 +1,6 @@
 //! Slash commands and the settings hotkeys.
 
-use super::App;
+use super::{App, Overlay};
 use crate::imgview::{self, ImageModal};
 use crate::picker::Picker;
 use crate::slash::{ALL_MODES, Command, MODES};
@@ -56,8 +56,8 @@ commands
   /advisor [on|off|model <alias>]  /attach <path>  /image <N>
   /tree  /fork [node]  /wt [branch]  /commit  /git [rev]  /review [staged|base|<focus>]  /vibe [on|off|status]  /new  /sessions  /compact [instructions]  /shake  /export [path]  /dump [path]  /trace [export <file>]  /stats  /usage  /quit
   /share [--no-redact]  /collab [view|status|stop]  /join <link>  /leave  /remote [view|lan|relay|status|stop]
-  /queue [msg]  /loop [count|dur] [--while|--until '<cmd>'] [prompt]  /memory [view|stats|search|enqueue|clear]  /init
-  /settings  /theme [name] [save]  /context  /tools  /mcp  /jobs  /agents  /agy [status|<prompt>]  /todo [edit]  /hotkeys
+  /queue [msg]  /loop [count|dur] [--while|--until '<cmd>'] [prompt]  /init
+  /settings  /theme [name] [save]  /context  /tools  /mcp  /jobs  /agents  /todo [edit]  /hotkeys
   /pin [session]  /unpin [session]  /delete [session]  /rename [title]  /retry  /copy
   /skill:<name> [args] — load a discovered SKILL.md into the conversation";
 
@@ -134,7 +134,6 @@ impl App {
             Command::Queue(arg) => self.handle_queue(arg.as_deref()),
             Command::Loop(arg) => self.handle_loop(arg.as_deref()),
             Command::Wt(branch) => self.handle_wt(branch.as_deref()),
-            Command::Memory(arg) => self.handle_memory(arg.as_deref()),
             Command::Init => self.handle_init(),
             Command::Trace(arg) => self.handle_trace(arg.as_deref()),
             Command::Dump(path) => self.handle_dump(path.as_deref()),
@@ -153,7 +152,6 @@ impl App {
             Command::Remote(arg) => self.handle_remote(arg.as_deref()),
             Command::Review(arg) => self.handle_review(arg.as_deref()),
             Command::Vibe(arg) => self.handle_vibe(arg.as_deref()),
-            Command::Agy(arg) => self.handle_agy(arg.as_deref()),
             Command::Compact(instructions) => self.handle_compact(instructions.as_deref()),
             Command::Shake => self.handle_shake(),
         }
@@ -176,7 +174,9 @@ impl App {
         self.followups.clear();
         self.transcript.clear();
         self.images.clear();
-        self.image_modal = None;
+        if matches!(self.overlay, Some(Overlay::ImageModal(_))) {
+            self.close_overlay();
+        }
         self.restart_screen(true);
         self.title = None;
         self.always.clear();
@@ -191,7 +191,9 @@ impl App {
         match self.backend.sessions() {
             Ok(sessions) => {
                 let lifecycles = self.backend.session_lifecycles();
-                self.picker = Some(Picker::with_lifecycles(sessions, lifecycles));
+                self.open_overlay(Overlay::Picker(Box::new(Picker::with_lifecycles(
+                    sessions, lifecycles,
+                ))));
             }
             Err(err) => self.notice(Level::Error, err.to_string()),
         }
@@ -426,7 +428,7 @@ impl App {
             return;
         };
         if let Some(att) = self.images.get(id).cloned() {
-            self.image_modal = Some(ImageModal::new(id, att));
+            self.open_overlay(Overlay::ImageModal(Box::new(ImageModal::new(id, att))));
         } else {
             self.notice(Level::Warn, format!("no [Image #{id}] in this session"));
         }

@@ -337,11 +337,3 @@ fn cycle_level_suffix(target: &str, forward: bool) -> String {
         format!("{base}:{next}")
     }
 }
-
-pub(crate) fn keep_visible(selected: usize, top: &mut usize, visible: usize) {
-    if selected < *top {
-        *top = selected;
-    } else if visible > 0 && selected >= *top + visible {
-        *top = selected + 1 - visible;
-    }
-}

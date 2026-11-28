@@ -1,13 +1,12 @@
-//! 7-layer TOML configuration merge engine, path-scoped array resolution, and key provenance.
+//! 6-layer TOML configuration merge engine, path-scoped array resolution, and key provenance.
 //!
 //! Precedence (low -> high):
 //! 1. Embedded `data/config.defaults.toml`
-//! 2. OMP compatibility `~/.omp/agent/config.yml` (when present)
-//! 3. Global `~/.harness/config.toml` (or profile directory)
-//! 4. Project `<cwd>/.harness/config.toml`
-//! 5. Repeatable `--config <file>` overlays (later wins; missing overlay is a hard error)
-//! 6. `HRN_*` environment variables declared in `settings.schema.toml`
-//! 7. Runtime overrides (CLI flags and session-only `cfg://` writes)
+//! 2. Global `~/.harness/config.toml` (or profile directory)
+//! 3. Project `<cwd>/.harness/config.toml`
+//! 4. Repeatable `--config <file>` overlays (later wins; missing overlay is a hard error)
+//! 5. `HRN_*` environment variables declared in `settings.schema.toml`
+//! 6. Runtime overrides (CLI flags)
 
 use crate::settings_schema::{DEFAULTS_TOML, MergeRule, parse_env_value, schema};
 use hrn_kernel::{HrnError, Result};
@@ -18,7 +17,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LayerSource {
     Default,
-    Omp,
     Global,
     Project,
     Overlay(PathBuf),
@@ -27,11 +25,10 @@ pub(crate) enum LayerSource {
 }
 
 impl LayerSource {
-    /// Human-readable source label shown by `hrn config get` and `read cfg://`.
+    /// Human-readable source label shown by `hrn config get` and `/settings`.
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Default => "default".to_owned(),
-            Self::Omp => "omp config (~/.omp/agent/config.yml)".to_owned(),
             Self::Global => "global config".to_owned(),
             Self::Project => "project config".to_owned(),
             Self::Overlay(p) => format!("--config overlay ({})", p.display()),
@@ -44,7 +41,6 @@ impl LayerSource {
     pub(crate) const fn kind_tag(&self) -> &'static str {
         match self {
             Self::Default => "default",
-            Self::Omp => "omp",
             Self::Global => "global",
             Self::Project => "project",
             Self::Overlay(_) => "overlay",
@@ -57,17 +53,16 @@ impl LayerSource {
     pub(crate) const fn rank(&self) -> u8 {
         match self {
             Self::Default => 0,
-            Self::Omp => 1,
-            Self::Global => 2,
-            Self::Project => 3,
-            Self::Overlay(_) => 4,
-            Self::Env(_) => 5,
-            Self::Runtime => 6,
+            Self::Global => 1,
+            Self::Project => 2,
+            Self::Overlay(_) => 3,
+            Self::Env(_) => 4,
+            Self::Runtime => 5,
         }
     }
 }
 
-/// Inputs to the 7-layer merge engine.
+/// Inputs to the 6-layer merge engine.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LayerInput {
     pub(crate) global_path: Option<PathBuf>,
@@ -128,11 +123,10 @@ pub(crate) fn read_layer_file(path: &Path, required: bool) -> Result<Option<toml
     Ok(Some(table))
 }
 
-/// Execute the 7-layer merge and post-merge path-scoped array resolution.
+/// Execute the 6-layer merge and post-merge path-scoped array resolution.
 pub(crate) fn load_layers(input: &LayerInput) -> Result<MergedConfig> {
     let defaults: toml::Table = toml::from_str(DEFAULTS_TOML)
         .map_err(|e| HrnError::Internal(format!("invalid embedded defaults: {e}")))?;
-    let omp_raw = crate::omp_config::load_omp_config_table(input.home.as_deref());
     let global_raw = match input.global_path.as_deref() {
         Some(p) => read_layer_file(p, false)?,
         None => None,
@@ -149,9 +143,6 @@ pub(crate) fn load_layers(input: &LayerInput) -> Result<MergedConfig> {
     }
     let env_layers = collect_env_layers(&input.env);
     let mut layers: Vec<(LayerSource, toml::Table)> = vec![(LayerSource::Default, defaults)];
-    if let Some(tbl) = omp_raw {
-        layers.push((LayerSource::Omp, tbl));
-    }
     if let Some(tbl) = &global_raw {
         layers.push((LayerSource::Global, tbl.clone()));
     }

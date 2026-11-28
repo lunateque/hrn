@@ -3,15 +3,19 @@
 mod history;
 pub mod import;
 mod migrate;
+pub mod tail;
 mod usage;
 mod v4;
 
 pub use history::{HistoryAgentEntry, HistoryScheme, LiveAgentsFn};
 pub use import::{
     ExternalSession, ImportOutcome, ImportSource, default_claude_dir, default_codex_dir,
-    default_omp_dir, discover_all, discover_all_with_omp, discover_claude, discover_codex,
-    discover_omp, discover_omp_limited, import_claude, import_claude_file, import_codex,
-    import_codex_file, import_omp, import_omp_file,
+    discover_all, discover_claude, discover_codex, import_claude, import_claude_file, import_codex,
+    import_codex_file,
+};
+pub use tail::{
+    AgyTailParser, ClaudeTailParser, CodexTailParser, JsonlTailer, TailEvent, TailEventKind,
+    TailSource, TranscriptTailParser, readonly_immutable_uri,
 };
 
 use hrn_kernel::{

@@ -289,6 +289,7 @@ pub(crate) struct Config {
     /// Enable the write-only `out://` URL scheme for mid-turn assistant prose (`[output] out_enabled`).
     pub(crate) out_enabled: bool,
     /// Sealed share settings (`[share]`).
+    #[cfg(feature = "collab")]
     pub(crate) share: ShareConfig,
     /// Live collaboration relay settings (`[collab]`).
     pub(crate) collab: CollabConfig,
@@ -522,7 +523,10 @@ impl Config {
         // `[gc]` is validated by `ConfigFile` deserialization; `hrn gc` loads it directly from
         // operator config layers via `gc::load_gc_config`.
         let _ = file.gc;
+        #[cfg(feature = "collab")]
         let share = lower_share(&file.share)?;
+        #[cfg(not(feature = "collab"))]
+        validate_share(&file.share)?;
         let collab = lower_collab(&file.collab)?;
         Ok(Self {
             llm,
@@ -560,6 +564,7 @@ impl Config {
             subagent_live_preview: tui.subagent_live_preview,
             mouse: tui.mouse,
             out_enabled: file.output.out_enabled,
+            #[cfg(feature = "collab")]
             share,
             collab,
             commit: file.commit,
@@ -582,12 +587,17 @@ impl Config {
 
 #[path = "config_file_lower.rs"]
 mod config_file_lower;
+pub(crate) use config_file_lower::CollabConfig;
+#[cfg(feature = "collab")]
+use config_file_lower::lower_share;
+#[cfg(not(feature = "collab"))]
+use config_file_lower::validate_share;
 use config_file_lower::{
     AdvisorFile, CollabFile, LlmFile, McpServerFile, OutputFile, ProvidersSection, ShareFile,
-    ToolsFile, lower_advisor, lower_collab, lower_mcp, lower_provider, lower_share,
-    lower_tools_approval,
+    ToolsFile, lower_advisor, lower_collab, lower_mcp, lower_provider, lower_tools_approval,
 };
-pub(crate) use config_file_lower::{CollabConfig, ShareConfig, ShareStoreKind};
+#[cfg(feature = "collab")]
+pub(crate) use config_file_lower::{ShareConfig, ShareStoreKind};
 
 #[path = "config_commit_update.rs"]
 mod config_commit_update;
@@ -601,7 +611,7 @@ use config_tui_lower::{TuiFile, lower_tui};
 mod config_sources;
 #[cfg(test)]
 pub(crate) use config_sources::resolve_prompt_text;
-pub(crate) use config_sources::{apply_no_lsp, apply_prompt_flags, apply_source_flags};
+pub(crate) use config_sources::{apply_no_lsp, apply_source_flags};
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;

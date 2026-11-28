@@ -1,13 +1,12 @@
-//! Reads providers and models in omp's `models.yml` shape (`providers: <name>: baseUrl, api,
-//! apiKey | auth, models: [id, name, contextWindow, maxTokens, reasoning, input, cost]`), so a
-//! block copies between omp's file, hrn's `~/.harness/models.yml` and the built-in defaults.
-//! omp keys hrn has no use for (`compat`, `contextPromotionTarget`, ...) are ignored.
+//! Reads providers and models in `models.yml` shape (`providers: <name>: baseUrl, api,
+//! apiKey | auth, models: [id, name, contextWindow, maxTokens, reasoning, input, cost]`), used
+//! by `~/.harness/models.yml` and the built-in defaults.
 //!
 //! Credentials are never taken from the file's text: `apiKey` names an environment variable
-//! (read from the process, then the dotenv file next to the models file) or a `!command` that
-//! reads one of the files under `auth-gateway-tokens/` (the command is not run; the file is
-//! read directly). `auth: none` is a keyless server; `auth: oauth` is a subscription login
-//! (`hrn login claude|chatgpt`) and the provider exists only while that login does.
+//! (read from the process, then `~/.harness/.env` next to the models file). `auth: none` marks
+//! a keyless local gateway server (e.g. Ollama or `local-aigw`); `auth: oauth` marks a
+//! subscription login (`hrn login claude|chatgpt|kimi-code`) and the provider exists only while
+//! that login does.
 
 use crate::catalog::Catalog;
 use crate::config::{AuthMode, ModelPreset, ProviderEntry, ProviderKind};
@@ -18,7 +17,7 @@ use std::path::Path;
 
 /// Where a models file's credentials live.
 pub(crate) struct Ctx<'a> {
-    /// Directory of the models file: `.env` and `auth-gateway-tokens/` sit in it.
+    /// Directory of the models file (`.env` sits next to it).
     pub(crate) dir: &'a Path,
     /// Directory of the `hrn login` credential files.
     pub(crate) auth_dir: &'a Path,
@@ -59,7 +58,6 @@ pub(crate) fn load(text: &str, ctx: &Ctx<'_>) -> Catalog {
     for (name, node) in providers.entries() {
         let models = node.get("models").map_or(&[][..], Yaml::items);
         if models.is_empty() {
-            // omp keeps per-model overrides under built-in providers; nothing to serve here.
             continue;
         }
         let Some(entry) = provider(name, node, ctx) else {
@@ -174,9 +172,7 @@ fn parse_compat(node: Option<&Yaml>) -> CompatFields {
     }
 }
 
-/// The `thinking:` block of a models.yml model (omp `packages/catalog` `ThinkingConfig`): the
-/// supported `efforts`, the `defaultLevel` `auto` resolves to, and the `effortBudgets` token
-/// table budget-style providers send. `None` when the row has none or names no level we know.
+/// Parse a `thinking:` block (`efforts`, `defaultLevel`, `effortBudgets`).
 fn thinking(model: &Yaml) -> Option<hrn_kernel::ThinkingBudgets> {
     let block = model.get("thinking")?;
     let efforts = block.get("efforts").map(|list| {
@@ -242,25 +238,12 @@ fn provider(name: &str, node: &Yaml, ctx: &Ctx<'_>) -> Option<ProviderEntry> {
     if auth == Some("oauth") || auth == Some("none") {
         return Some(entry);
     }
-    match node.get("apiKey").and_then(Yaml::str) {
-        None => {}
-        Some(key) if key.starts_with('!') => {
-            let file = key_file(key)?;
-            entry.token_file = Some(
-                ctx.dir
-                    .join("auth-gateway-tokens")
-                    .join(file)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        Some(raw) => {
-            let key = env_var_name(raw)?;
-            entry.token_env = Some(key.to_owned());
-            let dotenv = ctx.dir.join(".env");
-            if dotenv.is_file() {
-                entry.env_file = Some(dotenv.to_string_lossy().into_owned());
-            }
+    if let Some(raw) = node.get("apiKey").and_then(Yaml::str) {
+        let key = env_var_name(raw)?;
+        entry.token_env = Some(key.to_owned());
+        let dotenv = ctx.dir.join(".env");
+        if dotenv.is_file() {
+            entry.env_file = Some(dotenv.to_string_lossy().into_owned());
         }
     }
     if let Some(rule) = crate::provider_env::rule_for(name) {
@@ -309,14 +292,6 @@ fn subscription(entry: &mut ProviderEntry, kind: Subscription, ctx: &Ctx<'_>) ->
     Some(())
 }
 
-/// The name of the `auth-gateway-tokens/<name>` file a `!command` key reads.
-fn key_file(command: &str) -> Option<&str> {
-    let after = command.split_once("auth-gateway-tokens/")?.1;
-    let end = after.find(['\'', '"', ' ', ')'])?;
-    let name = after.get(..end)?;
-    (!name.is_empty() && !name.contains(['/', '\\'])).then_some(name)
-}
-
 fn env_var_name(raw: &str) -> Option<&str> {
     let key = raw
         .strip_prefix("${")
@@ -329,7 +304,7 @@ fn env_var_name(raw: &str) -> Option<&str> {
     ok.then_some(key)
 }
 
-/// omp's `cost: { input, output, cacheRead, cacheWrite }` (USD per million tokens).
+/// `cost: { input, output, cacheRead, cacheWrite }` (USD per million tokens).
 fn price(cost: &Yaml) -> Option<ModelPrice> {
     Some(ModelPrice {
         input: cost.get("input").and_then(Yaml::f64)?,
@@ -337,13 +312,6 @@ fn price(cost: &Yaml) -> Option<ModelPrice> {
         cache_read: cost.get("cacheRead").and_then(Yaml::f64),
         cache_write: cost.get("cacheWrite").and_then(Yaml::f64),
     })
-}
-
-/// Add the roles and cycle of omp's `config.yml` text to `catalog`.
-pub(crate) fn add_roles(catalog: &mut Catalog, config_yml: &str) {
-    if let Some(doc) = yaml::parse(config_yml) {
-        add_doc_roles(catalog, &doc);
-    }
 }
 
 /// Add the roles (`modelRoles`), `modelTags`, `ctrl+p` cycle (`cycleOrder`),
@@ -416,7 +384,7 @@ fn add_doc_roles(catalog: &mut Catalog, doc: &Yaml) {
     }
 }
 
-/// Parse omp's `modelTags:` map (`key: "label"` or `key: { name: "label", color: "cyan" }`).
+/// Parse `modelTags:` map (`key: "label"` or `key: { name: "label", color: "cyan" }`).
 fn add_doc_model_tags(catalog: &mut Catalog, doc: &Yaml) {
     let Some(tags) = doc.get("modelTags") else {
         return;
@@ -458,25 +426,20 @@ mod tests {
 
     const MODELS: &str = "\
 providers:
-  anthropic:
+  empty_only:
     modelOverrides:
       claude-opus-5:
         compactionModel: x
-  gw:
-    baseUrl: https://gw.example/v1
-    apiKey: '!powershell -Command \"(Get-Content -Raw ''C:/u/.omp/agent/auth-gateway-tokens/gw.token'').Trim()\"'
-    api: openai-completions
+  keyed:
+    baseUrl: https://k.example/v1
+    apiKey: ${K_API_KEY}
+    api: openai-chat
     models:
       - id: a/b
         name: A B
         reasoning: false
         contextWindow: 262144
         cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 }
-  keyed:
-    baseUrl: https://k.example/v1
-    apiKey: ${K_API_KEY}
-    api: openai-chat
-    models: [{ id: m }]
   local:
     baseUrl: http://localhost:1/v1
     auth: none
@@ -503,26 +466,18 @@ providers:
 
     #[test]
     fn providers_models_and_credentials_map_onto_hrn_types() {
-        let dir = Path::new("/omp");
+        let dir = Path::new("/tmp/hrn-models-yml-test");
         let cat = load(MODELS, &ctx(dir, Path::new("/nowhere")));
         assert_eq!(
             cat.providers.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["gw", "keyed", "local"],
+            ["keyed", "local"],
             "overrides-only and logged-out subscription providers are left out"
         );
-        let gw = &cat.providers["gw"];
-        assert_eq!(gw.kind, ProviderKind::OpenaiChat);
-        assert!(
-            gw.token_file
-                .as_deref()
-                .is_some_and(|f| f.replace('\\', "/") == "/omp/auth-gateway-tokens/gw.token")
-        );
-        assert_eq!(
-            cat.providers["keyed"].token_env.as_deref(),
-            Some("K_API_KEY")
-        );
+        let keyed = &cat.providers["keyed"];
+        assert_eq!(keyed.kind, ProviderKind::OpenaiChat);
+        assert_eq!(keyed.token_env.as_deref(), Some("K_API_KEY"));
         assert!(cat.providers["local"].token_env.is_none());
-        let model = &cat.presets["gw/a/b"];
+        let model = &cat.presets["keyed/a/b"];
         assert_eq!(model.name.as_deref(), Some("A B"));
         assert_eq!(model.reasoning, Some(false));
         assert_eq!(model.context_window, Some(262_144));
@@ -538,7 +493,7 @@ providers:
         let auth = std::env::temp_dir().join("hrn-models-yml-test-auth");
         std::fs::create_dir_all(&auth).expect("dir");
         std::fs::write(auth.join(Subscription::Claude.file_name()), "{}").expect("file");
-        let cat = load(MODELS, &ctx(Path::new("/omp"), &auth));
+        let cat = load(MODELS, &ctx(Path::new("/tmp"), &auth));
         let sub = &cat.providers["sub"];
         assert_eq!(sub.auth_mode, AuthMode::Claude);
         assert!(sub.prompt_cache);
@@ -550,10 +505,9 @@ providers:
 
     #[test]
     fn roles_preserve_at_refs_level_suffixes_and_cycle_role_names() {
-        let mut cat = Catalog::default();
-        add_roles(
-            &mut cat,
+        let cat = load(
             "modelRoles:\n  fast: gw/a:high\n  ref: '@fast:low'\n  odd: example/model:120b\ncycleOrder:\n  - fast\n  - nope\n",
+            &ctx(Path::new("/tmp"), Path::new("/nowhere")),
         );
         assert_eq!(cat.roles["fast"], "gw/a:high");
         assert_eq!(cat.roles["odd"], "example/model:120b");
@@ -563,9 +517,7 @@ providers:
 
     #[test]
     fn model_tags_parse_map_and_scalar_forms() {
-        let mut cat = Catalog::default();
-        add_roles(
-            &mut cat,
+        let cat = load(
             "\
 modelTags:
   default:
@@ -575,6 +527,7 @@ modelTags:
   empty:
     name: ''
 ",
+            &ctx(Path::new("/tmp"), Path::new("/nowhere")),
         );
         assert_eq!(
             cat.model_tags.get("default"),

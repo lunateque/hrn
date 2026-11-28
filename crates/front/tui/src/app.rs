@@ -85,6 +85,35 @@ struct Popup {
     dismissed_for: Option<String>,
 }
 
+/// The single active full-window overlay, if any.
+///
+/// Centralizing all full-window overlays here ensures mutual exclusion and keeps `Event::Paste`,
+/// `Ctrl+C`, burst-image detection, and rendering permanently in sync.
+pub(super) enum Overlay {
+    Picker(Box<Picker>),
+    Tree(Box<TreeOverlay>),
+    Login {
+        view: Box<LoginView>,
+        /// Suspended `/setup` wizard to restore when `/login` closes or completes.
+        return_to_setup: Option<Box<SetupWizardView>>,
+    },
+    Logout(Box<LogoutView>),
+    Setup(Box<SetupWizardView>),
+    ImageModal(Box<ImageModal>),
+    History(Box<crate::history::HistorySearch>),
+    View(Box<views::TextView>),
+    ModelHub(Box<crate::modelhub::ModelHub>),
+    SettingsUi(Box<crate::settings_ui::SettingsUi>),
+    LocalPicker(Box<LocalPicker>),
+    LinkHints(Box<LinkHintsOverlay>),
+    Btw(Box<BtwPanel>),
+    AgentHub(Box<AgentHub>),
+    AgentsHub(Box<AgentsHub>),
+    CommitModal(Box<CommitModal>),
+    GitUi(Box<GitWorkbench>),
+    RemoteQr(Box<RemoteQrOverlay>),
+}
+
 /// The interactive session: feed it terminal and backend messages, draw it after each batch.
 #[expect(
     clippy::struct_excessive_bools,
@@ -110,13 +139,9 @@ pub struct App {
     active_ask: Option<(AskPanel, AskPrompt)>,
     ask_timeout: Option<Duration>,
     ask_queue: VecDeque<AskPrompt>,
-    picker: Option<Picker>,
-    tree: Option<TreeOverlay>,
-    login: Option<LoginView>,
-    logout: Option<LogoutView>,
-    setup: Option<SetupWizardView>,
+    /// Active full-window overlay, if any.
+    overlay: Option<Overlay>,
     images: ImageTray,
-    image_modal: Option<ImageModal>,
     pre_plan_mode: PermissionMode,
     popup: Popup,
     background: background::Background,
@@ -139,24 +164,12 @@ pub struct App {
     width: usize,
     /// Named-action key chords (embedded defaults plus `~/.harness/keybindings.toml`).
     keymap: crate::keymap::Keymap,
-    /// `Ctrl+R`: the prompt-history search overlay.
-    history: Option<crate::history::HistorySearch>,
-    /// A slash-command page (`/hotkeys`, `/context`, …) or list.
-    view: Option<views::View>,
-    /// `/model` (Alt+M) Roles Hub, `Alt+P` temporary model picker, or `/modelpreset` picker.
-    model_hub: Option<crate::modelhub::ModelHub>,
-    /// Interactive tabbed `/settings` overlay.
-    settings_ui: Option<crate::settings_ui::SettingsUi>,
     /// `Ctrl+T`: whether thinking blocks are expanded by default.
     show_thinking: bool,
     /// `Ctrl+Shift+O`: whether tool call cards are visible in the transcript.
     show_tools: bool,
     /// Modal Vim editing state machine (`[tui] vim_mode`).
     vim: VimEngine,
-    /// `Alt+G`: inline picker when multiple `local://` artifacts exist.
-    local_picker: Option<LocalPicker>,
-    /// `Alt+O`: OSC-8 / URL link hint overlay.
-    link_hints: Option<LinkHintsOverlay>,
     /// Injectable external editor/URL/clipboard hooks (overridden in tests).
     io: actions::IoHooks,
     /// The live todo checklist (`todo` tool, `/todo`), rendered as the HUD above the prompt.
@@ -179,8 +192,6 @@ pub struct App {
     overlay_area: ratatui::layout::Rect,
     /// Up to 4 recent sessions in `cwd`, shown in the landing banner.
     recent_sessions: Vec<SessionMeta>,
-    /// Active `/btw` side-thread panel or topic history overlay.
-    btw: Option<BtwPanel>,
     /// Whether a `/btw` side request is currently in flight (only one allowed at a time).
     btw_running: bool,
     /// `[session] branch_summary`: default-offer branch summarization when abandoning nodes.
@@ -195,10 +206,6 @@ pub struct App {
     resume_after_compact: Option<String>,
     /// Background speculative compaction is currently running (`AgentEvent::CompactionSpeculating`).
     speculating_compact: bool,
-    /// Live Agent Hub overlay (`Alt+A` / double-`←`).
-    agent_hub: Option<AgentHub>,
-    /// `/agents` definition hub overlay.
-    agents_hub: Option<AgentsHub>,
     /// Currently focused child agent id (when swapped into a subagent session).
     focused_agent: Option<String>,
     /// Main session settings stashed while focused on a child agent.
@@ -221,11 +228,6 @@ pub struct App {
     appearance: crate::port_theme::AppearanceConfig,
     /// Optional deterministic epoch-ms clock override (used by VT render tests).
     now_ms_override: Option<i64>,
-    /// Active `/commit` confirmation overlay.
-    commit_modal: Option<CommitModal>,
-    /// Active `/git [revision]` fullscreen workbench overlay.
-    git_ui: Option<GitWorkbench>,
-    remote_qr: Option<RemoteQrOverlay>,
 }
 
 impl App {
@@ -251,13 +253,8 @@ impl App {
             active_ask: None,
             ask_timeout: options.ask_timeout,
             ask_queue: VecDeque::new(),
-            picker: None,
-            tree: None,
-            login: None,
-            logout: None,
-            setup: None,
+            overlay: None,
             images: ImageTray::default(),
-            image_modal: None,
             pre_plan_mode: PermissionMode::Default,
             popup: Popup::default(),
             background: background::Background::default(),
@@ -277,15 +274,9 @@ impl App {
             last_tick: Instant::now(),
             width: 80,
             keymap: crate::keymap::Keymap::default(),
-            history: None,
-            view: None,
-            model_hub: None,
-            settings_ui: None,
             show_thinking: true,
             show_tools: true,
             vim: VimEngine::new(options.appearance.vim_mode),
-            local_picker: None,
-            link_hints: None,
             io: actions::IoHooks::default(),
             todo: Vec::new(),
             followups: VecDeque::new(),
@@ -297,7 +288,6 @@ impl App {
             todo_editing: false,
             overlay_area: ratatui::layout::Rect::new(0, 0, 1, 1),
             recent_sessions: options.recent_sessions,
-            btw: None,
             btw_running: false,
             branch_summary: options.branch_summary,
             double_escape_action: options.double_escape_action,
@@ -305,8 +295,6 @@ impl App {
             pending_compact: None,
             resume_after_compact: None,
             speculating_compact: false,
-            agent_hub: None,
-            agents_hub: None,
             focused_agent: None,
             saved_main_settings: None,
             saved_main_prompt_tokens: 0,
@@ -318,9 +306,6 @@ impl App {
             last_live_origin_y: 0,
             appearance: options.appearance,
             now_ms_override: None,
-            commit_modal: None,
-            git_ui: None,
-            remote_qr: None,
         };
         app.init_startup(
             options.theme.as_deref(),
@@ -329,6 +314,30 @@ impl App {
             options.initial_flash,
         );
         app
+    }
+
+    /// Close any active overlay, running required cleanup side effects (cancelling in-flight OAuth
+    /// login or reverting an unsaved theme preview in `/settings`).
+    pub(super) fn close_overlay(&mut self) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        match overlay {
+            Overlay::Login { view, .. } if view.is_oauth_active() => {
+                self.backend.cancel_login();
+            }
+            Overlay::SettingsUi(ui) if ui.is_previewing_theme() => {
+                self.apply_appearance(self.appearance.clone(), false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Open `overlay`, closing any currently active overlay via [`Self::close_overlay`] first so
+    /// overlays remain mutually exclusive and cleanup side effects are never skipped.
+    pub(super) fn open_overlay(&mut self, overlay: Overlay) {
+        self.close_overlay();
+        self.overlay = Some(overlay);
     }
 
     /// Continue an interrupted turn (and any interrupted subagents first) on startup (`--restore`).

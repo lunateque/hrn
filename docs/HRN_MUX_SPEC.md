@@ -1,0 +1,200 @@
+# Architecture Spec: `hrn-mux` — Dual-Channel ConPTY Multiplexer & Scoped Subagent Trees
+
+> **Empirical foundation:** All Windows ConPTY protocol timings, launch flags, hook contracts, memory measurements, and teardown guarantees in this spec were verified across **34 live Windows 11 ConPTY benchmark runs** (`portable-pty 0.9` + `vt100 0.15` + Win32 Job Objects) covering `claude v2.1.332`, `codex v0.152.1`, `agy v1.5.18`, and `hrn v0.1.0`.
+
+---
+
+## 1. Core Principles & Boundaries
+
+1. **Native CLIs for subscriptions, `hrn NativeLoop` for local/API workloads:**
+   - Subscription-backed coding agents (`claude`, `codex`, `agy`) always run through their official interactive CLIs — zero OAuth spoofing, full vendor prompt-cache preservation, full native UX.
+   - High-volume local gateways (`local-aigw`) and API-key workloads run inside `hrn NativeLoop` (`crates/harness`) at ~25–30 MB RAM and zero PTY overhead.
+2. **Dual-Channel ConPTY (Live Interactive PTY + Structured Side-Channel):**
+   - **Channel 1 (Raw PTY):** Live interactive terminal via `portable-pty` + headless `vt100` screen buffer, attachable from local `hrn` TUI or browser/mobile `xterm.js` over WebSocket. No headless black boxes, no ANSI screen scraping.
+   - **Channel 2 (Structured Control):** Native CLI hooks POSTing JSON to a loopback HTTP sink + read-only JSONL/SQLite transcript tailers for busy/idle state, turn completion, mobile chat cards, and subagent result delivery.
+3. **2D Isolation Model (Horizontal Wall × Vertical Fan-Out):**
+   - **Horizontal (Tab ↔ Tab):** Each top-level tab is an isolated workspace ecosystem (`HRN_TAB_ID`, isolated Win32 Job Object, private artifacts directory). Sibling tabs cannot observe or address one another.
+   - **Vertical (Inside a Tab):** Every tab can fan out its own private tree of subagents across any configured runtime/model (`local-aigw`, API, `codex`, `claude`, `agy`) strictly scoped to that tab.
+   - **Flat Depth Invariant (`depth = 1`):** Subagents are always leaves (`main → leaf`). Every subagent runs with an explicit leaf role system prompt, narrow scope, and stripped spawn capabilities — a subagent cannot spawn further subagents.
+   - **Optional Tab `#0` (Control Room / Conductor):** An opt-in top-level tab explicitly granted `HRN_HUB_ADMIN=1` for cross-tab visibility and dispatch when multi-project coordination is desired.
+4. **CLI-First Subagent Interface (Zero MCP Sprawl):**
+   - Subagent fan-out uses a single `hrn sub` CLI (`batch`, `spawn`, `wait`, `result`) injected via `PATH` + a compact rule snippet (with an optional single unified `hrn_task` MCP bridge only if empirically needed).
+5. **Workspace Safety Invariants:**
+   - Strictly adheres to workspace lints (`unsafe_code = "forbid"`, no `unwrap`/`expect`/`panic` in production paths) — uses safe `win32job` wrappers matching [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs).
+
+---
+
+## 2. Workload Profile & Memory / CPU Economics
+
+Observed multi-agent coding workloads exhibit three structural properties:
+- **Subagent fan-out dominates request volume:** ~67% of all requests are high-volume local/cheap subagents (`scout`, research, lint/test helpers); subscription CLIs carry deep main-session reasoning and high-cache (~98%) heavy tasks.
+- **Single-tool-call turn habit:** ~84% of tool-calling turns emit only a single tool call → motivates a single-invocation `hrn sub batch` interface so agents fan out 5–10 parallel subagents in one turn instead of N sequential round-trips.
+- **True concurrent independent main sessions** are modest (typically 1–5 active simultaneously, peaking around 8–9), while total concurrent processes including subagents reach 15–25.
+
+### Honest RAM & CPU Breakdown
+
+| Layer | Classic Setup (N Separate Terminal / IDE Windows) | `hrn-mux` (ConPTY + NativeLoop) | Real Saving |
+|---|---|---|---|
+| **Terminal UI + shell per tab** | Windows Terminal / Electron + GPU surface + `pwsh.exe` (~80–250 MB per tab) | **1 shared UI** (`hrn` TUI or PWA) + headless `OpenConsole.exe` (**~12 MB**) + `vt100` grid (~1–2 MB) | **−70 to −235 MB / tab** + **0 GPU redraws** for background tabs |
+| **Codex npm wrapper chain** | `cmd.exe` + `node.exe` + `codex.exe` (~90–127 MB pre-MCP) | Direct native `codex.exe` (**~50 MB** pre-MCP, 1 process) | **−50 to −80 MB** + avoids npm update modal |
+| **Native CLI runtime itself** | `claude` ~250 MB / `codex+MCP` ~265 MB / `agy` ~275 MB | Same (~250–290 MB; full native fidelity preserved) | Neutral by design |
+| **High-volume local/API subagents** | Heavy standalone CLIs / external runtimes | In-daemon `hrn NativeLoop` (**~23–30 MB**, 0 PTY) | **~10× lighter** |
+
+At extreme load (20 simultaneous live ConPTY tabs + 20 active `local-aigw` NativeLoop subagents), total RAM is ~5.8 GB with near-zero GPU/UI overhead for unfocused tabs.
+
+---
+
+## 3. 2D Topology: Isolated Tabs × Flat Leaf Subagents (`depth = 1`)
+
+```mermaid
+flowchart TD
+    UI["Local hrn TUI / Mobile PWA (Chat + Live xterm.js)"]
+    Daemon["hrn-mux Daemon (Root Job + Loopback Hook Sink)"]
+    Dir["Tab #0: Conductor (Optional · HRN_HUB_ADMIN=1)"]
+
+    subgraph T1 ["Tab #1: project-a (Win32 Job #1 · HRN_TAB_ID=tab_01 · depth=0)"]
+        M1["Main: claude (Live ConPTY)"]
+        S1A["Tier A Leaf: scout-1 (local-aigw · hrn NativeLoop · 0 PTY)"]
+        S1B["Tier A Leaf: scout-2 (local-aigw · hrn NativeLoop · 0 PTY)"]
+        S1C["Tier B Leaf: native Claude Task (98% cache · observed via JSONL)"]
+        S1D["Tier C Leaf: codex reviewer (Child ConPTY / codex queue · inspectable)"]
+        A1[(".hrn/tabs/tab_01/artifacts/")]
+        M1 --> S1A
+        M1 --> S1B
+        M1 --> S1C
+        M1 --> S1D
+        M1 -.-> A1
+        S1A -.-> A1
+        S1D -.-> A1
+    end
+
+    subgraph T2 ["Tab #2: project-b (Win32 Job #2 · HRN_TAB_ID=tab_02 · depth=0)"]
+        M2["Main: agy (Live ConPTY)"]
+        S2A["Tier A Leaf: impl-1 (local-aigw · git worktree)"]
+        M2 --> S2A
+    end
+
+    UI <--> Daemon
+    Daemon --> Dir
+    Daemon --> T1
+    Daemon --> T2
+    Dir -. "explicit cross-tab admin" .-> T1
+    Dir -. "explicit cross-tab admin" .-> T2
+```
+
+### Three Subagent Tiers Behind One Interface
+All role definitions live centrally in `hrn` subagent profiles ([`crates/harness/src/profiles.rs`](../crates/harness/src/profiles.rs)): `scout`, `implementer`, `reviewer`, `codex`, `opus`, `neon`, plus arbitrary `--model` / `--runtime` overrides.
+
+1. **Tier A — Fast / High-Volume (`local-aigw`, API):** Executes in-process inside `hrn NativeLoop` ([`crates/harness/src/agents.rs`](../crates/harness/src/agents.rs)). Zero ConPTY overhead, full Rust tool suite (`ast`, `lsp`, `edit`, `browser`), optional `JobIsolation` git worktree for write-enabled roles.
+2. **Tier B — Native Same-Family:** Native `Task` inside `claude` tabs and `invoke_subagent` inside `agy` tabs remain untouched (preserving prompt caches); `hrn-mux` surfaces them passively in the tab tree via hooks and transcripts.
+3. **Tier C — Cross-Family Subscription Subagents:** E.g., a `claude` tab delegating to `codex` or `agy`, or an `hrn` tab delegating to `claude`. Runs as a **child live ConPTY pane nested inside the parent tab's tree and Win32 Job Object** — inspectable and manually steerable in TUI/Web if stuck, automatically returning its summary + artifact path on `Stop` and archiving cleanly.
+
+### Flat Depth (`depth = 1`) Double Enforcement
+
+| Leaf Runtime | Role System Prompt & Scope | Hard Recursion Block (Capabilities + Tools) |
+|---|---|---|
+| **`hrn NativeLoop`** | Role prompt (`agents/<role>.md` + leaf contract, RO vs RW-in-worktree) | `task` / `subagent` tool omitted from `ToolRegistry`; `TaskConfig.max_recursion_depth = 1`; no `spawn` token |
+| **`claude` (child ConPTY)** | `--append-system-prompt "<role + leaf contract>"` | `--disallowedTools Agent,Task` + `HRN_SUB_TOKEN` omitted (or `scope=leaf`) |
+| **`codex` (child ConPTY)** | Profile / `-c developer_instructions="..."` with leaf contract | Multi-agent/collab disabled + no `HRN_SUB_TOKEN` |
+| **`agy` (child ConPTY)** | Leaf role preamble + scoped `cwd`/worktree | No `HRN_SUB_TOKEN` + explicit leaf instruction |
+
+### Subagent Ergonomics (`hrn sub`)
+- **Inside `hrn` tabs:** Built-in `task` tool ([`crates/harness/src/subagent.rs`](../crates/harness/src/subagent.rs)), extended to route Tier C profiles alongside `AgentRuntime`.
+- **Inside external CLI tabs (`claude` / `codex` / `agy`):** Daemon injects `HRN_TAB_ID`, scoped `HRN_TAB_TOKEN` (valid ONLY for its own tab), `HRN_MUX_URL`, and `HRN_ARTIFACTS_DIR`:
+  ```bash
+  # Single-turn parallel fan-out across heterogeneous runtimes:
+  hrn sub batch --wait <<'JSON'
+  [
+    {"role": "scout", "prompt": "map all worktree call sites"},
+    {"role": "codex", "worktree": true, "prompt": "add tests for module X"},
+    {"role": "agy-neon", "prompt": "audit races in artifacts/plan.md"}
+  ]
+  JSON
+  ```
+  Async equivalents: `hrn sub spawn --role <role> [--worktree] --detach "<prompt>"`, `hrn sub wait <ids...>`, `hrn sub result <id>`. Large outputs are stored under `.hrn/tabs/<tab_id>/artifacts/<sub_id>.md`; only a concise summary + path returns to parent context.
+
+---
+
+## 4. Empirical Windows ConPTY Findings & Mandatory Driver Contracts
+
+All rules below were empirically measured on Windows 11 across 34 benchmark runs and are mandatory invariants for `hrn-mux`.
+
+### Master Benchmark Matrix (Windows 11, `portable-pty 0.9` + `vt100 0.15` + Win32 Job Objects)
+
+| Metric | `claude` v2.1.332 | `codex` v0.152.1 (native `.exe`) | `agy` v1.5.18 | `hrn` v0.1.0 |
+|---|---:|---:|---:|---:|
+| **Startup (NO ConPTY probe reply)** | 3,498 ms | 4,094 ms | 5,298 ms | 3,386 ms |
+| **Startup (WITH DSR `6n` + DA1 `c` reply)** | **313 ms** *(1,269 ms warm)* | **768 ms** *(1.9–2.2 s w/ MCP)* | **2,280–2,583 ms** | **364 ms** |
+| **Steady / Peak Tree RAM (+ `OpenConsole`)** | 241–270 / 292 MB (+13 MB) | 50 MB *(pre-MCP)* → 255–274 / 473 MB (+12 MB) | 262–291 / 487 MB (+12 MB) | **23–29 / 33 MB** (+12 MB) |
+| **Bracketed Paste (`?2004h`)** | YES | YES | YES | **NO (bug in `term.rs`)** |
+| **Sync Output (`?2026h`)** | NO | YES | Conditional *(if host replies `?2026$p`)* | YES |
+| **Alt Screen (`?1049h`) / Win32 Input (`?9001h`)** | YES / YES | Modals only / YES | NO / YES | NO / YES |
+| **Multi-line Paste (`3 lines`)** | PASS (1 turn) | PASS *(requires 200 ms delay before `\r`)* | PASS (1 turn) | **FAIL (splits 3 turns)** |
+| **Native Hooks in ConPTY (lag vs screen)** | PASS (`-15..+10 ms`) | PASS *(shell = `pwsh.exe`)* | PASS (`+24 / +112 ms`) | PASS (`+16 ms`) |
+| **Live Transcript Flush at `Stop`** | PASS (`.jsonl` 227 KB) | PASS (`rollout-*.jsonl` + `state_5.sqlite`) | PASS (`transcript_full.jsonl` + WAL DB) | `event.final_text` in hook |
+| **OSC Status Titles / `BEL`** | `OSC 0` spinner / 0 BEL | `OSC 0` *(child `cmd.exe` leaks)* / 0 BEL | **NONE** / 0 BEL | `OSC 0` working/idle / 0 BEL |
+| **Resize (`120×40 → 50×24 → 140×45`)** | PASS | PASS | PASS (compact 50-col footer) | PASS |
+| **Graceful Exit / Win32 Job Teardown** | `/exit\r` (800 ms) / **0 surv** | `Ctrl+C`/`D` FAIL (5 procs) / **0 surv** | `Ctrl+C`×2 (1,000 ms) / **0 surv** | `Ctrl+C`/`D` FAIL / **0 surv** |
+
+---
+
+### Mandatory Rule 1: Synchronous ConPTY Handshake Responder (−3,000 ms on Every Spawn)
+Every Windows `portable-pty` spawn starts `OpenConsole.exe` (~12 MB), which immediately writes a 27-byte terminal probe:
+```text
+\x1b[1t  \x1b[6n  \x1b[c  \x1b[?1004h  \x1b[?9001h
+```
+If the PTY host does not respond while detached, `OpenConsole.exe` **stalls child console I/O for exactly 3,000 ms**.
+- **Reply synchronously inside the PTY reader loop** (when no live terminal client is attached):
+  - `\x1b[6n` (DSR CPR) → `\x1b[1;1R` (or current `vt100` cursor row;col)
+  - `\x1b[c` (DA1) → `\x1b[?61;6;7;21;22;23;24;28;32;42c`
+  - Optional `\x1b[?2026$p` (DECRQM sync output) → `\x1b[?2026;2$y` (enables tear-free `?2026h` frames in `agy`).
+- **NEVER reply asynchronously to `OSC 10;?` / `OSC 11;?`:** An async reply arriving after a CLI's color-probe timeout leaked literal `]11;rgb:0000/0000/0000` straight into `hrn`'s prompt input.
+
+### Mandatory Rule 2: Standardized Prompt Injection (Never One-Shot `text + \r`)
+- **`claude`, `agy`, and `codex` (Turn 1):**
+  1. Wrap payload in Bracketed Paste: `\x1b[200~` + payload + `\x1b[201~`.
+  2. Sleep **200 ms** (required to clear Codex's paste-burst detector, which otherwise converts `\r` into a literal newline and leaves the prompt unsubmitted, and to let TUIs commit pasted state).
+  3. Write `\r` separately.
+- **`codex` (Turn 2+):** Once `SessionStart` delivers `session_id`, prefer native **`codex.exe queue --thread <UUID> --message <TEXT>`**. Verified empirically: populates `queue_1.sqlite` and the live interactive ConPTY `codex.exe` automatically dequeues and runs it within ~2 s (immune to TUI timing, works while busy or idle, multi-line safe).
+- **`hrn`:**
+  - **Bug identified in [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs#L27-L37):** `event::EnableBracketedPaste` is gated behind `#[cfg(not(windows))]`, so `hrn` never enables `?2004h` on Windows ConPTY and splits multi-line pastes into multiple turns (`\n` submits).
+  - **Fix (Phase 0):** Enable bracketed paste + `Event::Paste` handling on Windows in `hrn-tui`, and fix clean `Ctrl+C`×2 / `Ctrl+D` exit under ConPTY.
+  - **Adapter fallback (until fixed):** Replace internal `\n` with `\x1b\r` (`Alt+Enter`, verified to insert a literal newline without submitting), then send `\r`.
+
+### Mandatory Rule 3: Native Hooks + Transcripts Only (Zero Reliance on OSC/BEL)
+OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks child `cmd.exe` titles; none emit `BEL`). All state transitions flow through a tiny `hrn hook-sink` subcommand posting JSON to `hrn-mux`'s loopback HTTP endpoint (10–25 ms latency):
+
+| Driver | Launch & Trust Contract | Hook Injection (Zero User Config Mutation) | Turn-Complete Payload Source |
+|---|---|---|---|
+| **`claude`** | `claude.exe` + `--settings <tmp-file>` *(untrusted dirs show trust modal even with `--dangerously-skip-permissions`, with default selection **`> No, exit`** — send `\x1b[B` + delay + `\r` only when trust modal is detected)* | Temporary `--settings <path>` registering `SessionStart`, `UserPromptSubmit`, `Stop`, `Notification` | `Stop` hook delivers `last_assistant_message` + already-flushed `transcript_path` (`.jsonl`, −15..+10 ms) |
+| **`codex`** | **MUST spawn native `codex.exe`** (`...\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`). NEVER `"codex"` (`os error 193`) or `codex.cmd` (3 procs + blocking npm update modal). Pass `-c check_for_update_on_startup=false --dangerously-bypass-hook-trust -c 'projects={"<abs>"={trust_level="trusted"}}'` *(inline-table syntax avoids TOML dot-path errors; include canonical `\\?\` & lowercase keys; avoid retired models that trigger `?1049h` modals)* | `.codex/hooks.json` with commands **prefixed by PowerShell `&`** (`& "<hrn-exe>" hook-sink ...`) because Codex executes Windows hooks via `pwsh.exe` | `Stop` hook + live flushed `rollout-*.jsonl` & `state_5.sqlite` |
+| **`agy`** | `agy.exe --settings '{"trustedWorkspaces":["<abs-path>"]}'` *(zero file mutation)* | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) | `Stop` (`fullyIdle: true`, +112 ms) omits assistant text → read last line of `transcriptPath` (`transcript_full.jsonl`, already flushed at `PostInvocation` +24 ms) |
+| **`hrn`** | `hrn.exe chat --hook <sink>` (or in-process `AgentRuntime` for Tier A) | `--hook` flag (`session_start`, `user_prompt`, `turn_end`) | `turn_end` directly carries `event.final_text` (+16 ms) |
+
+### Mandatory Rule 4: Win32 Job Object Supervision (Zero `unsafe`, Zero Orphans)
+- [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) already provides safe `win32job::Job` (`ExtendedLimitInfo::new().limit_kill_on_job_close()`) under `unsafe_code = "forbid"`.
+- **Every root tab gets its own `win32job::Job`** nested under `guard_process_tree()`, assigned immediately on spawn — automatically enclosing `OpenConsole.exe`, `codex` Node MCP trees, and all Tier C child ConPTY subagents.
+- **Teardown sequence:**
+  1. Attempt graceful exit (`claude`: `/exit\r`, `agy`: `\x03` + 500 ms + `\x03`, `hrn`: `/exit\r`) with a **1.5 s** timeout.
+  2. Drop the tab's `win32job::Job` handle → instant kernel termination of all remaining descendants (verified **0/34 orphans**) + cleanup of ephemeral child git worktrees.
+
+---
+
+## 5. Mapping onto Existing `hrn` Crates
+
+| Capability | Existing Module | Delta Needed |
+|---|---|---|
+| **PTY & Win32 Jobs** | [`Cargo.toml`](../Cargo.toml) (`portable-pty = "0.9.0"`, `vt100 = "0.15"`, `win32job = "2.1.0"`), [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | Wire `PtyPane` into daemon tab registry + per-tab `win32job::Job` lifecycle |
+| **Loopback Daemon & Mobile PWA** | [`crates/bins/harness/src/daemon.rs`](../crates/bins/harness/src/daemon.rs), [`crates/edge/ipc/src/mobile_web.rs`](../crates/edge/ipc/src/mobile_web.rs), [`crates/edge/ipc/src/relay_ws.rs`](../crates/edge/ipc/src/relay_ws.rs), [`crates/edge/ipc/src/qr.rs`](../crates/edge/ipc/src/qr.rs) | Add `/api/hooks/{tab_id}` loopback receiver, `/ws/pty/{pane_id}` binary PTY + resize stream, Tab/Tree DTOs, and dual-view (`Chat` \| `Terminal xterm.js`) in `mobile_pwa.html` |
+| **Flat Leaf Subagents & Worktrees** | [`crates/harness/src/subagent.rs`](../crates/harness/src/subagent.rs), [`crates/harness/src/profiles.rs`](../crates/harness/src/profiles.rs), [`crates/edge/proc/src/worktree.rs`](../crates/edge/proc/src/worktree.rs) | Enforce `max_recursion_depth = 1` default; add Tier C driver dispatch; expose scoped `hrn sub {batch,spawn,wait,result}` CLI |
+| **TUI Multiplexer UI** | [`crates/front/tui/src/agents_hub.rs`](../crates/front/tui/src/agents_hub.rs), [`crates/front/tui/src/hub.rs`](../crates/front/tui/src/hub.rs), [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs) | Bare `hrn` enters mux (auto-connecting to daemon; `hrn chat` remains standalone); render collapsible `Tab → Leaf Subagents` tree + raw PTY attach/detach |
+
+---
+
+## 6. Phased Implementation Plan
+
+1. **Phase 0 — `hrn` TUI Hygiene (Done):** Bracketed Paste (`?2004h`) + `Event::Paste` on Windows in `crates/front/tui/src/{term.rs,input.rs}` and clean `Ctrl+C`×2 / `Ctrl+D` exit in ConPTY.
+2. **Phase 1 — Core ConPTY Pane Engine (`hrn-edge-proc` + `hrn-edge-ipc`):** `PtyPane` (`portable-pty` + synchronous DSR `6n`/DA1 `c` responder + `vt100` screen state + per-tab `win32job::Job`), `hrn hook-sink` subcommand, and loopback hook receiver + tab registry in `hrn daemon`.
+3. **Phase 2 — Verified CLI Drivers (`claude`, `codex`, `agy`, `hrn`):** Implement launch/trust/hook/submit/transcript/teardown adapters per Section 4 (native `codex.exe` resolver, PowerShell `&` hooks, `codex queue` Turn 2+, `agy` `transcript_full.jsonl` tailer) with automated Windows ConPTY smoke tests.
+4. **Phase 3 — Vertical Leaf Subagents (`hrn sub`, `depth = 1`):** Scoped `HRN_TAB_ID`/`HRN_TAB_TOKEN` enforcement, `hrn sub batch --wait` + async `spawn`/`wait`/`result`, routing cleanly to Tier A (`hrn NativeLoop`) and Tier C (child ConPTY under parent Job Object) with double-enforced leaf isolation.
+5. **Phase 4 — Bare `hrn` Mux TUI + Mobile PWA (`Chat` \| `xterm.js`) + Optional Tab `#0`:** Bare `hrn` launches the multiplexer (auto-starting/attaching to daemon), collapsible tree + live PTY attach/detach in `hrn` TUI, WebSocket binary PTY bridge + `xterm.js` toggle in `mobile_pwa.html`, and opt-in Tab `#0` (`HRN_HUB_ADMIN=1`) supervision.

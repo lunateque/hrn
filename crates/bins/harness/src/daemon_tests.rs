@@ -1,6 +1,8 @@
 //! Unit tests for `daemon` (orphan attach prompt and fail-closed approval gate).
 
 use super::*;
+use crate::session_hub::{ChannelApprovalGate, SessionChannel};
+use hrn_kernel::{ApprovalDecision, ApprovalGate, ApprovalGrantScope, ApprovalRequest, CancelFlag};
 
 #[test]
 fn orphan_attach_choice_parses_r_c_and_n() {
@@ -29,11 +31,7 @@ fn req(id: &str, reason: Option<&str>, choices: Vec<ApprovalGrantScope>) -> Appr
 #[tokio::test]
 async fn daemon_auto_approve_refuses_or_prompts_restricted_and_forced_calls() {
     let chan = Arc::new(SessionChannel::new());
-    let gate = DaemonApprovalGate {
-        session_id: "s1".to_owned(),
-        auto_approve: true,
-        chan: Arc::clone(&chan),
-    };
+    let gate = ChannelApprovalGate::new("s1".to_owned(), Arc::clone(&chan), true, true);
 
     // Routine multi-choice prompt with no reason auto-approves.
     let routine = gate
@@ -64,7 +62,7 @@ async fn daemon_auto_approve_refuses_or_prompts_restricted_and_forced_calls() {
     assert_eq!(no_client, ApprovalDecision::Deny);
 
     // With a subscribed client, mandatory prompts publish and wait for explicit resolution.
-    let mut rx = chan.tx.subscribe();
+    let mut rx = chan.subscribe();
     let pending = gate.await_decision(
         req(
             "3",
@@ -75,12 +73,6 @@ async fn daemon_auto_approve_refuses_or_prompts_restricted_and_forced_calls() {
     );
     let ev = rx.recv().await.expect("approval event");
     assert!(matches!(ev.event, AgentEvent::ApprovalRequested { .. }));
-    let tx = chan
-        .pending_approvals
-        .lock()
-        .unwrap()
-        .remove("3")
-        .expect("pending sender");
-    let _ = tx.send(false);
+    assert!(chan.prompts.resolve_approval_bool("3", false).is_some());
     assert_eq!(pending.await.expect("denied"), ApprovalDecision::Deny);
 }

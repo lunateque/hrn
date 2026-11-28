@@ -1,12 +1,11 @@
-//! Pure port traits for subagent worktree isolation ([`WorktreeIsolator`]) and eval-defined
-//! dynamic tool resolution ([`DynamicToolResolver`]).
+//! Pure port traits for subagent worktree isolation ([`WorktreeIsolator`]).
 //!
 //! Keeps `hrn-harness` free of process/git I/O and edge crates; the binary crate wires concrete
 //! implementations (e.g. `GitWorktreeIsolator`) via [`crate::AgentRuntime::with_isolator`].
 
 use crate::artifacts::ArtifactStore;
 use crate::task_config::TaskIsolationConfig;
-use hrn_kernel::{BoxFuture, Result, Tool};
+use hrn_kernel::{BoxFuture, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,12 +68,4 @@ pub trait WorktreeIsolator: Send + Sync {
 
     /// Remove a worktree when the agent is killed or released.
     fn cleanup(&self, worktree: &IsolatedWorktree) -> BoxFuture<Result<()>>;
-}
-
-/// Port resolving eval-defined kernel tools requested via `task` item `tools: [...]`.
-///
-/// Wired by Wave 10c (`eval` bridges) via [`crate::AgentRuntime::with_dynamic_tools`].
-pub trait DynamicToolResolver: Send + Sync {
-    /// Resolve dynamic tool names for `session_id` into callable [`Tool`] instances.
-    fn resolve(&self, session_id: &str, names: &[String]) -> Result<Vec<Arc<dyn Tool>>>;
 }

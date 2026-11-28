@@ -134,7 +134,6 @@ pub(crate) enum Command {
     Queue(Option<String>),
     Loop(Option<String>),
     Wt(Option<String>),
-    Memory(Option<String>),
     Init,
     Trace(Option<String>),
     Dump(Option<String>),
@@ -143,7 +142,6 @@ pub(crate) enum Command {
     Remote(Option<String>),
     Review(Option<String>),
     Vibe(Option<String>),
-    Agy(Option<String>),
     Help,
     Quit,
 }
@@ -204,7 +202,6 @@ impl Command {
             Self::Queue(_) => "queue",
             Self::Loop(_) => "loop",
             Self::Wt(_) => "wt",
-            Self::Memory(_) => "memory",
             Self::Init => "init",
             Self::Trace(_) => "trace",
             Self::Dump(_) => "dump",
@@ -213,7 +210,6 @@ impl Command {
             Self::Remote(_) => "remote",
             Self::Review(_) => "review",
             Self::Vibe(_) => "vibe",
-            Self::Agy(_) => "agy",
             Self::Help => "help",
             Self::Quit => "quit",
         }
@@ -291,7 +287,6 @@ pub(crate) fn parse(input: &str) -> Option<Result<Command, String>> {
         "queue" => Ok(Command::Queue(arg)),
         "loop" => Ok(Command::Loop(arg)),
         "wt" => Ok(Command::Wt(arg)),
-        "memory" => Ok(Command::Memory(arg)),
         "init" => Ok(Command::Init),
         "trace" => Ok(Command::Trace(arg)),
         "dump" => Ok(Command::Dump(arg)),
@@ -300,7 +295,6 @@ pub(crate) fn parse(input: &str) -> Option<Result<Command, String>> {
         "remote" => Ok(Command::Remote(arg)),
         "review" => Ok(Command::Review(arg)),
         "vibe" => Ok(Command::Vibe(arg)),
-        "agy" => Ok(Command::Agy(arg)),
         "help" => Ok(Command::Help),
         "quit" => Ok(Command::Quit),
         other => Err(format!("unknown command /{other} · /help lists them")),
@@ -478,7 +472,6 @@ fn complete_args(typed_name: &str, arg: &str, models: &[String]) -> Vec<Choice> 
         .map(|option| {
             let needs_arg = (canonical == "advisor" && option == "model")
                 || (canonical == "modelpreset" && matches!(option, "save" | "switch" | "delete"))
-                || (canonical == "memory" && option == "search")
                 || (canonical == "trace" && option == "export");
             Choice {
                 text: if needs_arg {

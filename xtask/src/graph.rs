@@ -112,7 +112,7 @@ fn check_internal_edge(pkg: &Package, dep: &str, dep_layer: Layer, errors: &mut 
         Layer::Harness => dep_layer == Layer::Kernel,
         Layer::Edge => matches!(dep_layer, Layer::Kernel | Layer::Edge),
         Layer::Front => matches!(dep_layer, Layer::Kernel) || dep == "hrn-edge-ipc",
-        Layer::Module => check_module_edge(pkg, dep, dep_layer),
+        Layer::Module => matches!(dep_layer, Layer::Kernel | Layer::Edge),
         Layer::Bin => dep_layer != Layer::Xtask && dep_layer != Layer::Bin,
     };
     if !allowed {
@@ -121,17 +121,6 @@ fn check_internal_edge(pkg: &Package, dep: &str, dep_layer: Layer, errors: &mut 
             pkg.name, pkg.layer
         ));
     }
-}
-
-fn check_module_edge(pkg: &Package, dep: &str, dep_layer: Layer) -> bool {
-    if pkg.name == "hrn-mod-agy" {
-        // Hard ToS fence: agy may NEVER depend on LLM, OAuth, or HTTP crates.
-        return matches!(
-            dep,
-            "hrn-kernel" | "hrn-edge-proc" | "hrn-edge-mcp" | "hrn-edge-rt"
-        );
-    }
-    matches!(dep_layer, Layer::Kernel | Layer::Edge)
 }
 
 fn check_external_dep(
@@ -149,8 +138,8 @@ fn check_external_dep(
     let ext_ok = match pkg.layer {
         Layer::Kernel | Layer::Harness => matches!(dep, "serde" | "serde_json"),
         // Modules reach serde, serde_json and tokio through the kernel and `hrn-edge-rt`
-        // re-exports; the one exception is the memory module's own SQLite file (FTS5 index).
-        Layer::Module => dep == "rusqlite" && pkg.name == "hrn-mod-memory",
+        // re-exports, so no external dependencies are permitted directly in module crates.
+        Layer::Module => false,
         Layer::Edge | Layer::Front | Layer::Bin | Layer::Xtask => true,
     };
     if !ext_ok {

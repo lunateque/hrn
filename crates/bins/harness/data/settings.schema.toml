@@ -1,5 +1,5 @@
-# Declarative settings schema for `hrn config` CLI, env overrides, and `cfg://`.
-# Every key listed here is enumerable by `hrn config list/get/set/reset` and `read cfg://`.
+# Declarative settings schema for `hrn config` CLI, env overrides, and `/settings`.
+# Every key listed here is enumerable by `hrn config list/get/set/reset`.
 
 [[settings]]
 key = "thinking"
@@ -825,75 +825,6 @@ path_scoped = true
 description = "Ordered regex rules redirecting `bash` invocations to dedicated tools."
 
 [[settings]]
-key = "desktop.display"
-type = "string"
-tab = "desktop"
-default = "active"
-description = "Default monitor selector for desktop captures."
-
-[[settings]]
-key = "desktop.max_width"
-type = "integer"
-tab = "desktop"
-default = 3840
-description = "Maximum capture width in physical pixels."
-
-[[settings]]
-key = "desktop.max_height"
-type = "integer"
-tab = "desktop"
-default = 2400
-description = "Maximum capture height in physical pixels."
-
-[[settings]]
-key = "desktop.background_fallback"
-type = "string"
-tab = "desktop"
-default = "takeover"
-values = ["takeover", "refuse"]
-description = "Fallback policy when background window input is unavailable."
-
-[[settings]]
-key = "desktop.eval_prelude"
-type = "bool"
-tab = "desktop"
-default = true
-operator_no_loosen = true
-description = "Expose the `computer.*` facade inside `eval` cells (routes through `tool.desktop` approvals)."
-
-[[settings]]
-key = "eval.py"
-type = "bool"
-tab = "eval"
-default = true
-operator_no_loosen = true
-description = "Enable the persistent Python (`py`) interpreter backend in `eval`."
-
-[[settings]]
-key = "eval.js"
-type = "bool"
-tab = "eval"
-default = true
-operator_no_loosen = true
-description = "Enable the persistent JavaScript (`js`) interpreter backend in `eval`."
-
-[[settings]]
-key = "eval.tools_enabled"
-type = "bool"
-tab = "eval"
-default = true
-operator_no_loosen = true
-description = "Allow `eval` cells to define kernel `@tool` functions shareable with `task` subagents."
-
-[[settings]]
-key = "eval.default_timeout_secs"
-type = "integer"
-tab = "eval"
-default = 30
-operator_no_loosen = true
-description = "Default per-cell timeout in seconds for `eval` (clamped 1..=3600; 0 disables timeout)."
-
-[[settings]]
 key = "browser.relay"
 type = "bool"
 tab = "browser"
@@ -952,7 +883,7 @@ description = "Maximum concurrently running subagents per session tree."
 key = "task.max_recursion_depth"
 type = "integer"
 tab = "task"
-default = 2
+default = 1
 description = "Maximum nesting depth for recursive subagent calls."
 
 [[settings]]

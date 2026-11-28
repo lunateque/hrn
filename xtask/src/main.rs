@@ -4,6 +4,7 @@
 //! module enters or leaves the tree; `removability` proves every module can leave.
 
 mod check;
+mod clean;
 mod graph;
 mod module;
 mod process;
@@ -19,6 +20,7 @@ pub(crate) type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "\
 cargo xtask check
+cargo xtask clean [--auto | --all]
 cargo xtask module new <id>
 cargo xtask module remove <id>
 cargo xtask removability
@@ -28,6 +30,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let outcome: Outcome<Vec<String>> = match args.as_slice() {
         [one] if one == "check" => check::run(),
+        [one] if one == "clean" => clean::run(clean::Mode::Default).map(|()| Vec::new()),
+        [one, flag] if one == "clean" && flag == "--auto" => {
+            clean::run(clean::Mode::Auto).map(|()| Vec::new())
+        }
+        [one, flag] if one == "clean" && flag == "--all" => {
+            clean::run(clean::Mode::All).map(|()| Vec::new())
+        }
         [one] if one == "promptstats" => promptstats::run(),
         [one] if one == "removability" => removability::run().map(|()| Vec::new()),
         [one, verb, id] if one == "module" && verb == "new" => module::new(id).map(|()| Vec::new()),

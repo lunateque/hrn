@@ -173,12 +173,9 @@ impl LlmRouter {
                 crate::codex::stream(&mut auth, prov, effective_id, effective_req, cancel, sink)
                     .await
             }
-            ProviderKind::OpenaiChat | ProviderKind::Gemini | ProviderKind::AgyAcp => {
-                Err(HrnError::Config(
-                    "subscription logins serve only anthropic, openai_responses, and kimi-code"
-                        .into(),
-                ))
-            }
+            ProviderKind::OpenaiChat | ProviderKind::Gemini => Err(HrnError::Config(
+                "subscription logins serve only anthropic, openai_responses, and kimi-code".into(),
+            )),
         }
     }
 

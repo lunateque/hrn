@@ -1,7 +1,7 @@
 //! Live Agent Hub (`Alt+A` / double-`←`), child-agent focusing/steering, `/agents` definition
 //! hub, and pinned Subagents click-to-focus orchestration on [`App`].
 
-use super::{App, Task};
+use super::{App, Overlay, Task};
 use crate::agents_hub::{AgentsHub, AgentsHubAction};
 use crate::hub::{AgentHub, AgentHubAction};
 use crate::port::{AgentHubSnapshot, AgentHubStatus};
@@ -20,7 +20,7 @@ impl App {
         if !fresh.agents.is_empty() || !fresh.activity.is_empty() {
             self.background.hub = fresh;
         }
-        if let Some(hub) = &mut self.agent_hub {
+        if let Some(Overlay::AgentHub(hub)) = &mut self.overlay {
             hub.update(self.background.hub.clone());
         }
     }
@@ -28,7 +28,7 @@ impl App {
     /// Apply a live hub snapshot pushed by the backend (`UiEvent::AgentHub`).
     pub(super) fn on_agent_hub_snapshot(&mut self, snapshot: AgentHubSnapshot) {
         self.background.hub = snapshot.clone();
-        if let Some(hub) = &mut self.agent_hub {
+        if let Some(Overlay::AgentHub(hub)) = &mut self.overlay {
             hub.update(snapshot);
         }
         if let Some(focused) = self.focused_agent.as_deref()
@@ -55,7 +55,9 @@ impl App {
     /// Open the live Agent Hub (`Alt+A` or double-`←` on an empty editor).
     pub(super) fn open_agent_hub(&mut self) {
         self.refresh_hub_snapshot();
-        self.agent_hub = Some(AgentHub::new(self.background.hub.clone()));
+        self.open_overlay(Overlay::AgentHub(Box::new(AgentHub::new(
+            self.background.hub.clone(),
+        ))));
     }
 
     /// Open the `/agents` definition hub (separate from live Agent Hub).
@@ -65,19 +67,19 @@ impl App {
             self.notice(Level::Info, "no subagent definitions discovered");
             return;
         }
-        self.agents_hub = Some(AgentsHub::new(defs));
+        self.open_overlay(Overlay::AgentsHub(Box::new(AgentsHub::new(defs))));
     }
 
-    /// Route one keystroke into the open live Agent Hub; returns `true` when consumed.
-    pub(super) fn agent_hub_key(&mut self, key: KeyEvent) -> bool {
-        let Some(hub) = &mut self.agent_hub else {
-            return false;
+    /// Route one keystroke into the open live Agent Hub.
+    pub(super) fn agent_hub_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::AgentHub(hub)) = &mut self.overlay else {
+            return;
         };
         match hub.key(key, self.overlay_area) {
             AgentHubAction::Stay => {}
-            AgentHubAction::Close => self.agent_hub = None,
+            AgentHubAction::Close => self.close_overlay(),
             AgentHubAction::Focus(id) => {
-                self.agent_hub = None;
+                self.close_overlay();
                 self.focus_agent(&id);
             }
             AgentHubAction::Revive(id) => match self.backend.revive_agent(&id) {
@@ -97,7 +99,7 @@ impl App {
             AgentHubAction::JumpToTranscript {
                 agent_id, summary, ..
             } => {
-                self.agent_hub = None;
+                self.close_overlay();
                 if agent_id == "main" {
                     if self.focused_agent.is_some() {
                         self.unfocus_agent();
@@ -109,22 +111,21 @@ impl App {
                 self.flash(format!("jumped to {agent_id}: {summary}"));
             }
         }
-        true
     }
 
-    /// Route one keystroke into the open `/agents` definition hub; returns `true` when consumed.
-    pub(super) fn agents_hub_key(&mut self, key: KeyEvent) -> bool {
-        let Some(hub) = &mut self.agents_hub else {
-            return false;
+    /// Route one keystroke into the open `/agents` definition hub.
+    pub(super) fn agents_hub_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::AgentsHub(hub)) = &mut self.overlay else {
+            return;
         };
         match hub.key(key, self.overlay_area) {
             AgentsHubAction::Stay => {}
-            AgentsHubAction::Close => self.agents_hub = None,
+            AgentsHubAction::Close => self.close_overlay(),
             AgentsHubAction::ToggleEnabled { name, enabled } => {
                 match self.backend.set_agent_enabled(&name, enabled) {
                     Ok(msg) => {
                         let defs = self.backend.agent_definitions();
-                        if let Some(h) = &mut self.agents_hub {
+                        if let Some(Overlay::AgentsHub(h)) = &mut self.overlay {
                             h.refresh(defs);
                         }
                         self.flash(msg);
@@ -139,7 +140,7 @@ impl App {
                 {
                     Ok(msg) => {
                         let defs = self.backend.agent_definitions();
-                        if let Some(h) = &mut self.agents_hub {
+                        if let Some(Overlay::AgentsHub(h)) = &mut self.overlay {
                             h.refresh(defs);
                         }
                         self.flash(msg);
@@ -148,7 +149,6 @@ impl App {
                 }
             }
         }
-        true
     }
 
     /// Swap the active TUI transcript/editor/status view onto child agent `agent_id`.

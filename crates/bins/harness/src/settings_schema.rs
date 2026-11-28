@@ -1,5 +1,5 @@
 //! Declarative settings schema (`data/settings.schema.toml`), typed parsing, secret masking,
-//! and fuzzy key suggestions for `hrn config` and `cfg://`.
+//! and fuzzy key suggestions for `hrn config` and `/settings`.
 
 use hrn_kernel::{HrnError, Result};
 use serde::Deserialize;
@@ -180,7 +180,7 @@ pub(crate) fn parse_env_value(spec: &SettingSpec, raw: &str) -> Option<toml::Val
     }
 }
 
-/// Parse a user-supplied CLI or `cfg://` value according to `spec`.
+/// Parse a user-supplied CLI or `/settings` value according to `spec`.
 pub(crate) fn parse_cli_value(spec: &SettingSpec, raw: &str) -> Result<toml::Value> {
     let trimmed = raw.trim();
     match spec.kind {

@@ -1,6 +1,5 @@
 //! Zero-token Antigravity quota reader (`agy --print /usage --output-format json`).
 
-use super::wire::now_epoch_secs;
 use crate::usage::{AccountUsage, UsageWindow};
 use crate::usage_claude::iso_to_epoch;
 use hrn_edge_proc::{RunSpec, run_streaming};
@@ -8,7 +7,7 @@ use hrn_kernel::{CancelFlag, HrnError, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default timeout for `agy --print /usage --output-format json`.
 pub const DEFAULT_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -159,4 +158,74 @@ pub fn parse_agy_usage_json(raw: &str, now_secs: u64) -> Result<AccountUsage> {
         problem: None,
         windows,
     })
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    type TestResult = std::result::Result<(), Box<dyn Error>>;
+
+    #[test]
+    fn parse_live_agy_usage_json_including_epoch_zero() -> TestResult {
+        let fixture = r#"{
+          "response": "Usage data retrieved",
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "name": "Weekly",
+                      "window": "weekly",
+                      "remaining_fraction": 0.884,
+                      "reset_time": "2026-12-01T12:00:00Z"
+                    },
+                    {
+                      "name": "Session",
+                      "window": "5h",
+                      "remaining_fraction": 1.0,
+                      "reset_time": "1970-01-01T00:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+
+        let now = 1_796_122_800_u64;
+        let acct = parse_agy_usage_json(fixture, now)?;
+        assert!(acct.problem.is_none());
+        assert_eq!(acct.windows.len(), 2);
+
+        let first = acct.windows.first().ok_or("missing first window")?;
+        assert_eq!(first.label, "Gemini Models (weekly)");
+        let used = first.used_percent.ok_or("missing used_percent")?;
+        assert!((used - 11.6).abs() < 0.01);
+        assert_eq!(first.resets_in_secs, Some(3600));
+
+        let second = acct.windows.get(1).ok_or("missing second window")?;
+        assert_eq!(second.label, "Gemini Models (5h)");
+        assert_eq!(second.used_percent, Some(0.0));
+        assert_eq!(second.resets_in_secs, None);
+
+        let err_status =
+            parse_agy_usage_json(r#"{"status":"ERROR","response":"Not authenticated"}"#, now)?;
+        assert_eq!(err_status.problem.as_deref(), Some("Not authenticated"));
+        assert!(err_status.windows.is_empty());
+
+        assert!(parse_agy_usage_json("{not json", now).is_err());
+        Ok(())
+    }
 }

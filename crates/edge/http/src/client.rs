@@ -57,6 +57,11 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    /// Numeric HTTP status code (e.g. `200`).
+    pub fn status_code(&self) -> u16 {
+        self.status.as_u16()
+    }
+
     /// Decode body as lossy UTF-8 string.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -220,6 +225,26 @@ impl HttpClient {
             });
         }
         Ok(buffered)
+    }
+
+    /// Perform an HTTP `POST` with a byte-vector body and buffer the response, bounded overall by
+    /// `timeout` (including DNS/connect).
+    ///
+    /// Unlike `web_fetch`, this does not enforce public-IP SSRF filtering, allowing local loopback
+    /// endpoints such as `http://127.0.0.1:<port>`.
+    pub async fn post_bytes(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<HttpResponse> {
+        tokio::time::timeout(
+            timeout,
+            self.post_raw(url, headers, Bytes::from(body), timeout),
+        )
+        .await
+        .map_err(|_| transport_err("HTTP request timed out".to_owned()))?
     }
 
     /// Perform an HTTP `POST` and return a streaming [`SseStream`]; a non-2xx reply becomes

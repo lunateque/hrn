@@ -88,19 +88,11 @@ pub(super) fn enforce_operator_policies(
                 enforce_bool_lock(root, layers, &spec.key, false);
             }
             "shell.allowed_env_vars" => enforce_allowed_env_vars(root, layers),
-            "eval.py"
-            | "eval.js"
-            | "eval.tools_enabled"
-            | "desktop.eval_prelude"
-            | "lsp.enabled"
-            | "commit.enabled" => {
+            "lsp.enabled" | "commit.enabled" => {
                 enforce_operator_disable_lock(root, layers, &spec.key);
             }
             "edit.block_auto_generated" | "edit.enforce_seen_lines" | "lsp.lazy" => {
                 enforce_default_true_lock(root, layers, &spec.key);
-            }
-            "eval.default_timeout_secs" => {
-                enforce_timeout_cap(root, layers, "eval.default_timeout_secs", 30);
             }
             "gc.retain_days" => enforce_min_floor(root, layers, "gc.retain_days", 90),
             "gc.retain_newest_per_cwd" => {
@@ -473,38 +465,6 @@ fn enforce_default_true_lock(
     });
     if op_explicit != Some(false) && proj_val == Some(false) {
         insert_dotted(root, key, toml::Value::Boolean(true));
-    }
-}
-
-/// Prevent a project config from disabling (`<= 0`) or raising an operator-capped timeout above
-/// the operator's effective cap (or `default_cap` when unset).
-fn enforce_timeout_cap(
-    root: &mut toml::Table,
-    layers: &[(LayerSource, toml::Table)],
-    key: &str,
-    default_cap: i64,
-) {
-    if has_higher_operator(layers, key) {
-        return;
-    }
-    let op_explicit = layers.iter().rev().find_map(|(src, tbl)| {
-        is_operator_layer(src)
-            .then(|| lookup_dotted(tbl, key))
-            .flatten()
-            .and_then(toml::Value::as_integer)
-    });
-    let proj_val = layers.iter().rev().find_map(|(src, tbl)| {
-        matches!(src, LayerSource::Project)
-            .then(|| lookup_dotted(tbl, key))
-            .flatten()
-            .and_then(toml::Value::as_integer)
-    });
-    let Some(proj) = proj_val else {
-        return;
-    };
-    let op_cap = op_explicit.unwrap_or(default_cap);
-    if op_cap > 0 && (proj <= 0 || proj > op_cap) {
-        insert_dotted(root, key, toml::Value::Integer(op_cap));
     }
 }
 

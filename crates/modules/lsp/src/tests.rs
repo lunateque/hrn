@@ -587,3 +587,53 @@ async fn deduplicate_diagnostics_and_evict_idle_clients() {
     task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hook_reports_diagnostics_for_worktree_ctx_cwd() {
+    let root = temp_dir("hook-wt-root");
+    let wt = root.join(".harness").join("wt").join("task-wt1");
+    std::fs::create_dir_all(wt.join("src")).expect("wt src");
+    std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("cargo");
+    let wt_file = wt.join("src").join("main.rs");
+    std::fs::write(&wt_file, "fn main() { let x: u32 = \"bad\"; }\n").expect("main.rs");
+
+    let (c2s_read, c2s_write) = tokio::io::duplex(8 * 1024);
+    let (s2c_read, s2c_write) = tokio::io::duplex(8 * 1024);
+    let server_task = spawn_mock_lsp(c2s_read, s2c_write, path_to_uri(&wt_file), None);
+
+    let mgr = Arc::new(LspManager::new(LspConfig::default()));
+    mgr.insert_test_server(
+        "rust-analyzer",
+        wt.clone(),
+        LspClient::from_streams(s2c_read, c2s_write),
+    )
+    .await;
+
+    // Hook was created against the main repository `root`, while the tool executed inside the
+    // isolated worktree `wt`.
+    let hook = LspDiagnosticsHook::new(Arc::clone(&mgr), root.clone());
+    assert!(hook.inherit_in_subagent());
+    let wt_ctx = make_ctx(wt.clone());
+    let out = hook
+        .after_tool(
+            &wt_ctx,
+            "write",
+            &json!({"path": "src/main.rs"}),
+            ToolOutput::ok("wrote"),
+        )
+        .await
+        .expect("after_tool");
+    assert!(
+        out.content.contains("[LSP diagnostics]"),
+        "expected LSP diagnostics for worktree write, got: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("mismatched types"),
+        "expected diagnostic body from worktree LSP, got: {}",
+        out.content
+    );
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

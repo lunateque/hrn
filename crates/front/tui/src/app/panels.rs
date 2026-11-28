@@ -2,7 +2,7 @@
 //! `/pin`/`/unpin`/`/delete`/`/rename`, `/retry`, `/copy`, `/hotkeys` and the `Alt+M` model
 //! list. Each renders into a scrollable view (`crate::views`) or acts on the store.
 
-use super::App;
+use super::{App, Overlay};
 use crate::port::{ContextBreakdown, ToolInfo};
 use crate::transcript::Level;
 use crate::views;
@@ -31,10 +31,10 @@ pub(crate) fn table(rows: &[(&str, String)]) -> String {
 impl App {
     /// Open a text page view.
     pub(super) fn open_view(&mut self, title: &str, text: &str) {
-        self.view = Some(views::View::Text(views::TextView::new(
+        self.open_overlay(Overlay::View(Box::new(views::TextView::new(
             title.to_owned(),
             text,
-        )));
+        ))));
     }
 
     /// `/hotkeys` (and `Ctrl+H`): the merged keymap, from the embedded defaults plus the user's
@@ -141,7 +141,7 @@ impl App {
         text
     }
 
-    /// `/mcp [resources]`: servers and state, or advertised `mcp://` resources.
+    /// `/mcp [resources]`: servers and state, or advertised MCP resources.
     pub(super) fn handle_mcp(&mut self, arg: Option<&str>) {
         match arg.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sub) if sub.eq_ignore_ascii_case("resources") => {
@@ -182,12 +182,12 @@ impl App {
             );
         }
         text.push_str(
-            "\ndeferred MCP tools activate through `tool_search` · `/mcp resources` lists mcp://",
+            "\ndeferred MCP tools activate through `tool_search` · `/mcp resources` lists resources",
         );
         text
     }
 
-    /// `/mcp resources`: advertised MCP resources addressable via `read mcp://<uri>`.
+    /// `/mcp resources`: advertised MCP resources across configured servers.
     pub(super) fn mcp_resources_report(&self) -> String {
         let resources = self.backend.mcp_resources();
         if resources.is_empty() {
@@ -195,7 +195,7 @@ impl App {
         }
         let mut text = String::new();
         for res in &resources {
-            let _ = write!(text, "mcp://{}  [{}]", res.uri, res.server);
+            let _ = write!(text, "{}  [{}]", res.uri, res.server);
             if !res.name.is_empty() && res.name != res.uri {
                 let _ = write!(text, "  {}", res.name);
             }
@@ -209,7 +209,6 @@ impl App {
                 let _ = writeln!(text, "    {}", desc.trim());
             }
         }
-        text.push_str("\nread any resource with `read mcp://<uri>`");
         text
     }
 
@@ -286,7 +285,7 @@ impl App {
     pub(super) fn toggle_pin(&mut self, session: Option<&str>, pinned: bool) {
         match self.backend.set_pinned(session, pinned) {
             Ok(()) => {
-                if let (Some(id), Some(picker)) = (session, self.picker.as_mut()) {
+                if let (Some(id), Some(Overlay::Picker(picker))) = (session, &mut self.overlay) {
                     picker.set_pinned(id, pinned);
                 }
                 self.flash(if pinned {
@@ -317,7 +316,7 @@ impl App {
         match self.backend.delete_session(&id) {
             Ok(true) => {
                 self.notice(Level::Info, format!("deleted session {id}"));
-                if let Some(picker) = self.picker.as_mut() {
+                if let Some(Overlay::Picker(picker)) = &mut self.overlay {
                     picker.remove(&id);
                 }
                 if session.is_none() {
@@ -354,7 +353,7 @@ impl App {
     pub(super) fn open_import_picker(&mut self) {
         match self.backend.discover_external_sessions() {
             Ok(items) => {
-                if let Some(picker) = self.picker.as_mut() {
+                if let Some(Overlay::Picker(picker)) = &mut self.overlay {
                     picker.enter_import(items);
                 }
             }
@@ -364,7 +363,7 @@ impl App {
 
     /// Enter inside `/sessions` import sub-view: import the external session and switch to it.
     pub(super) fn import_external_session(&mut self, source: &str, id: &str) {
-        self.picker = None;
+        self.close_overlay();
         match self.backend.import_external_session(source, id) {
             Ok((meta, nodes)) => {
                 self.show_session(&meta, &nodes);

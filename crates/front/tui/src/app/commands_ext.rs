@@ -1,4 +1,4 @@
-//! Wave 11c slash command handlers: `/wt` (`/worktree`), `/memory`, `/init`, `/trace`, `/dump`.
+//! Slash command handlers: `/wt` (`/worktree`), `/init`, `/trace`, `/dump`, `/review`, `/vibe`.
 
 use super::App;
 use crate::git;
@@ -39,14 +39,6 @@ impl App {
                 }
                 self.notice(Level::Info, msg);
             }
-            Err(err) => self.notice(Level::Error, err.to_string()),
-        }
-    }
-
-    /// `/memory [view|stats|search|enqueue|clear] [arg]`.
-    pub(super) fn handle_memory(&mut self, arg: Option<&str>) {
-        match self.backend.memory_command(arg) {
-            Ok(text) => self.notice(Level::Info, text),
             Err(err) => self.notice(Level::Error, err.to_string()),
         }
     }
@@ -224,14 +216,5 @@ impl App {
             "vibe → off (default mode)"
         };
         self.flash(label);
-    }
-
-    /// `/agy [status|[--model M] [--effort E] [--mode MODE] [--worktree] <prompt>]`.
-    pub(super) fn handle_agy(&mut self, arg: Option<&str>) {
-        match self.backend.agy_command(arg) {
-            Ok(text) if !text.trim().is_empty() => self.notice(Level::Info, text),
-            Ok(_) => {}
-            Err(err) => self.notice(Level::Error, err.to_string()),
-        }
     }
 }

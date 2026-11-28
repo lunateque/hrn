@@ -40,7 +40,20 @@ impl AgentRuntime {
         rules: Option<&Rulebook>,
         model: Option<&str>,
     ) -> String {
-        let parts = self.assembled(cwd, rules, model);
+        let has_ask = !self.config.subagent && self.tools.get("ask").is_some();
+        self.build_system_prompt_for(cwd, rules, model, has_ask)
+    }
+
+    /// Assemble the system prompt for a turn whose interactive `ask` availability is explicitly
+    /// known (`io.ask.is_some()` and the `ask` tool is present).
+    pub(crate) fn build_system_prompt_for(
+        &self,
+        cwd: &Path,
+        rules: Option<&Rulebook>,
+        model: Option<&str>,
+        has_ask: bool,
+    ) -> String {
+        let parts = self.assembled(cwd, rules, model, has_ask);
         let mut out = parts.static_block;
         if let Some(rest) = parts.dynamic_tail {
             out.push('\n');
@@ -57,7 +70,8 @@ impl AgentRuntime {
     /// excluded; the last row is the whole static+dynamic system string.
     #[must_use]
     pub fn prompt_breakdown(&self, cwd: &Path) -> Vec<(&'static str, usize)> {
-        let parts = self.assembled(cwd, None, None);
+        let has_ask = !self.config.subagent && self.tools.get("ask").is_some();
+        let parts = self.assembled(cwd, None, None, has_ask);
         let mut rows = vec![("base variant", tokens(&parts.base))];
         for (name, text) in parts.static_rest {
             rows.push((name, tokens(&text)));
@@ -65,16 +79,36 @@ impl AgentRuntime {
         for (name, text) in parts.dynamic {
             rows.push((name, tokens(&text)));
         }
-        let full = self.build_system_prompt(cwd, None, None);
+        let full = self.build_system_prompt_for(cwd, None, None, has_ask);
         rows.push(("system total", tokens(&full)));
         rows
     }
 
-    fn assembled(&self, cwd: &Path, rules: Option<&Rulebook>, model: Option<&str>) -> Assembled {
+    fn assembled(
+        &self,
+        cwd: &Path,
+        rules: Option<&Rulebook>,
+        model: Option<&str>,
+        has_ask: bool,
+    ) -> Assembled {
         let budgets = budgets();
         let base = self.base_prompt(cwd, model);
         let mut static_rest: Vec<Section> = Vec::new();
-        static_rest.push(("module sections", self.config.module_sections.join("\n\n")));
+        let mut module_parts: Vec<&str> = self
+            .config
+            .module_sections
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if has_ask {
+            module_parts.extend(
+                self.config
+                    .interactive_module_sections
+                    .iter()
+                    .map(String::as_str),
+            );
+        }
+        static_rest.push(("module sections", module_parts.join("\n\n")));
         if self.tools.get("bash").is_some() {
             static_rest.push(("tool commands", TOOL_COMMANDS.trim_end().to_owned()));
         }
@@ -206,18 +240,15 @@ struct Assembled {
     dynamic_tail: Option<String>,
 }
 
-/// Read one instruction file (§4.4): the user layer is `~/.harness/<name>`, else — as a
-/// read-compatible fallback — `~/.omp/agent/<name>`; the project `.harness/<name>` concatenates
-/// after it (the later block wins). CRLF is normalized; each file is capped at 16 KiB.
+/// Read one instruction file (§4.4): the user layer is `~/.harness/<name>`; the project
+/// `.harness/<name>` concatenates after it (the later block wins). CRLF is normalized; each file
+/// is capped at 16 KiB.
 pub(crate) fn append_layers(fs: &dyn WorkspaceFs, cwd: &Path, name: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(home) = fs.home_dir() {
-        for dir in [home.join(".harness"), home.join(".omp").join("agent")] {
-            if let Some(text) = read_instruction(fs, &dir.join(name)) {
-                parts.push(text);
-                break;
-            }
-        }
+    if let Some(home) = fs.home_dir()
+        && let Some(text) = read_instruction(fs, &home.join(".harness").join(name))
+    {
+        parts.push(text);
     }
     if let Some(text) = read_instruction(fs, &cwd.join(".harness").join(name)) {
         parts.push(text);
@@ -367,6 +398,143 @@ mod tests {
         assert!(
             lean.len() * 2 < default.len(),
             "the claude variant is leaner than half the prescriptive one"
+        );
+    }
+
+    struct DummyAskTool;
+    impl hrn_kernel::Tool for DummyAskTool {
+        fn spec(&self) -> hrn_kernel::ToolSpec {
+            hrn_kernel::ToolSpec {
+                name: "ask".to_owned(),
+                description: "ask".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn effect(&self) -> hrn_kernel::ToolEffect {
+            hrn_kernel::ToolEffect::Mutating
+        }
+        fn execute(
+            &self,
+            _ctx: &hrn_kernel::ToolContext,
+            _args: serde_json::Value,
+        ) -> hrn_kernel::BoxFuture<hrn_kernel::Result<hrn_kernel::ToolOutput>> {
+            Box::pin(async { Ok(hrn_kernel::ToolOutput::ok("ok")) })
+        }
+    }
+
+    struct DummyAskHandler;
+    impl hrn_kernel::AskHandler for DummyAskHandler {
+        fn ask(
+            &self,
+            _request: hrn_kernel::AskRequest,
+            _cancel: hrn_kernel::CancelFlag,
+        ) -> hrn_kernel::BoxFuture<hrn_kernel::Result<hrn_kernel::Submission>> {
+            Box::pin(async {
+                Ok(hrn_kernel::Submission {
+                    values: serde_json::json!({}),
+                    timed_out: false,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn interactive_ask_prompt_is_suppressed_when_headless_or_subagent() {
+        use crate::control::SessionControl;
+        use crate::runtime::TurnIo;
+        use crate::testutil::{VecEvents, block_on};
+        use hrn_kernel::{CancelFlag, FinishReason, LlmResponse, PermissionMode, ThinkingLevel};
+
+        let ask_line =
+            "If blocked or uncertain about a design decision, ask concisely using the `ask` tool.";
+        let reply = || LlmResponse {
+            model_used: "m".into(),
+            fallback_from: None,
+            content: "done".into(),
+            reasoning: String::new(),
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            finish_reason: FinishReason::Stop,
+        };
+        let llm = Arc::new(ScriptedLlm::default());
+        llm.responses
+            .lock()
+            .expect("lock")
+            .extend([Ok(reply()), Ok(reply())]);
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(DummyAskTool));
+        let rt = AgentRuntime::new(
+            llm.clone(),
+            Arc::new(MemStore::default()),
+            tools,
+            Arc::new(MemFs::default()),
+            HarnessConfig {
+                module_sections: vec!["Always visible section.".into()],
+                interactive_module_sections: vec![ask_line.into()],
+                ..HarnessConfig::default()
+            },
+        );
+
+        let sess = rt
+            .create_session(
+                "t",
+                Path::new("/ws"),
+                Some("m".into()),
+                ThinkingLevel::Off,
+                PermissionMode::Yolo,
+            )
+            .expect("session");
+
+        // 1. Headless turn (`io.ask = None`): interactive ask guidance is suppressed.
+        block_on(rt.run_turn(
+            &sess.id,
+            "first",
+            &SessionControl::default(),
+            TurnIo {
+                cancel: CancelFlag::new(),
+                events: Arc::new(VecEvents::default()),
+                approval: None,
+                ask: None,
+            },
+        ))
+        .expect("headless turn");
+
+        // 2. Interactive turn (`io.ask = Some(...)`): interactive ask guidance is preserved.
+        block_on(rt.run_turn(
+            &sess.id,
+            "second",
+            &SessionControl::default(),
+            TurnIo {
+                cancel: CancelFlag::new(),
+                events: Arc::new(VecEvents::default()),
+                approval: None,
+                ask: Some(Arc::new(DummyAskHandler)),
+            },
+        ))
+        .expect("interactive turn");
+
+        let reqs = llm.requests.lock().expect("reqs");
+        assert_eq!(reqs.len(), 2);
+        let headless_sys = &reqs[0].messages[0].content;
+        let interactive_sys = &reqs[1].messages[0].content;
+        assert!(headless_sys.contains("Always visible section."));
+        assert!(
+            !headless_sys.contains(ask_line),
+            "headless turn must suppress ASK_PROMPT: {headless_sys}"
+        );
+        assert!(
+            interactive_sys.contains(ask_line),
+            "interactive turn must retain ASK_PROMPT: {interactive_sys}"
+        );
+
+        // 3. Subagent runtime drops interactive sections even on direct prompt builds.
+        let sub_prompt = rt
+            .as_subagent()
+            .build_system_prompt(Path::new("/ws"), None, None);
+        assert!(
+            !sub_prompt.contains(ask_line),
+            "subagent prompt must suppress ASK_PROMPT: {sub_prompt}"
         );
     }
 }

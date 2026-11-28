@@ -2,7 +2,7 @@
 //! `app.tools.toggleVisibility`, `app.clipboard.pasteTextRaw`, `app.tree.nextBranch`,
 //! `app.tree.previousBranch`, and live profile-merged keymap reload.
 
-use super::App;
+use super::{App, Overlay};
 use crate::keymap::{Action, Keymap};
 use crate::links::{self, LinkAction, LinkHintsOverlay};
 use crate::local_picker::{self, LocalPicker, LocalPickerAction};
@@ -57,7 +57,9 @@ impl App {
             Action::DisplayRedraw => self.flow.replay = true,
             Action::HistorySearch => {
                 let entries = self.editor.history().to_vec();
-                self.history = Some(crate::history::HistorySearch::new(entries));
+                self.open_overlay(Overlay::History(Box::new(
+                    crate::history::HistorySearch::new(entries),
+                )));
             }
             Action::EditorExternal => self.open_external_editor(),
             Action::LocalOpen => self.open_local_artifact(),
@@ -135,24 +137,25 @@ impl App {
         match artifacts.as_slice() {
             [] => self.notice(Level::Info, "no local:// artifacts in this session yet"),
             [single] => self.open_validated_local_file(&dir, &single.rel),
-            _ => self.local_picker = Some(LocalPicker::new(dir, artifacts)),
+            _ => self.open_overlay(Overlay::LocalPicker(Box::new(LocalPicker::new(
+                dir, artifacts,
+            )))),
         }
     }
 
-    pub(super) fn local_picker_key(&mut self, key: KeyEvent) -> bool {
-        let Some(picker) = &mut self.local_picker else {
-            return false;
+    pub(super) fn local_picker_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::LocalPicker(picker)) = &mut self.overlay else {
+            return;
         };
         match picker.key(key) {
             LocalPickerAction::Stay => {}
-            LocalPickerAction::Close => self.local_picker = None,
+            LocalPickerAction::Close => self.close_overlay(),
             LocalPickerAction::Open(art) => {
                 let root = picker.root().to_path_buf();
-                self.local_picker = None;
+                self.close_overlay();
                 self.open_validated_local_file(&root, &art.rel);
             }
         }
-        true
     }
 
     fn open_validated_local_file(&mut self, root: &Path, rel: &str) {
@@ -178,18 +181,18 @@ impl App {
             self.flash("no links in transcript");
             return;
         }
-        self.link_hints = Some(LinkHintsOverlay::new(found));
+        self.open_overlay(Overlay::LinkHints(Box::new(LinkHintsOverlay::new(found))));
     }
 
-    pub(super) fn link_hints_key(&mut self, key: KeyEvent) -> bool {
-        let Some(overlay) = &mut self.link_hints else {
-            return false;
+    pub(super) fn link_hints_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::LinkHints(overlay)) = &mut self.overlay else {
+            return;
         };
         match overlay.key(key) {
             LinkAction::Stay => {}
-            LinkAction::Close => self.link_hints = None,
+            LinkAction::Close => self.close_overlay(),
             LinkAction::Copy(url) => {
-                self.link_hints = None;
+                self.close_overlay();
                 if self.io.raw_clipboard.write_text(&url) {
                     self.flash(format!("copied {url}"));
                 } else {
@@ -197,14 +200,14 @@ impl App {
                 }
             }
             LinkAction::Open(url) => {
-                self.link_hints = None;
+                self.close_overlay();
                 if let Some(rel) = url.strip_prefix("local://") {
                     if let Some(dir) = self.backend.local_artifacts_dir() {
                         self.open_validated_local_file(&dir, rel);
                     } else {
                         self.notice(Level::Warn, "no local:// artifacts in this session");
                     }
-                    return true;
+                    return;
                 }
                 let copied = self.io.raw_clipboard.write_text(&url);
                 match (self.io.link_opener)(&url) {
@@ -214,7 +217,6 @@ impl App {
                 }
             }
         }
-        true
     }
 
     /// `app.tree.nextBranch` / `app.tree.previousBranch`: cycle between sibling branch leaves of

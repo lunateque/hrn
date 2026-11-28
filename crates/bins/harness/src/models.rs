@@ -1,4 +1,4 @@
-//! `hrn models`: every model hrn can talk to, named `<provider>/<id>` as omp names them.
+//! `hrn models`: every model hrn can talk to, named `<provider>/<id>`.
 
 use crate::config::Config;
 use crate::term::out;

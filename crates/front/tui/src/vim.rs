@@ -300,7 +300,10 @@ impl VimEngine {
         }
         if (ctrl && !alt)
             || (alt && !ctrl)
-            || matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab)
+            || matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('\x04')
+            )
         {
             self.cancel_pending();
             return VimAction::PassThrough;

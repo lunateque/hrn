@@ -10,8 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-hrn-edge-ast.workspace = true
-hrn-edge-rt.workspace = true
+hrn-edge-ast = { workspace = true, features = ["client"] }
 hrn-edge-tools.workspace = true
 hrn-kernel.workspace = true
 

@@ -6,32 +6,28 @@
 //! - Enforces a loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]`).
 //! - Requires a valid `Authorization: Bearer <token>` verified in constant time (`401`).
 
-use crate::auth::ct_eq;
+use crate::http_util::{
+    HeaderProfile, RespBody, SseOptions, err_to_response, is_loopback_host, json_error, json_ok,
+    read_json, sse_response, verify_bearer,
+};
 use crate::protocol::{
-    ApproveRequest, CreateSessionRequest, DaemonEvent, ErrorResponse, HealthResponse, OkResponse,
+    ApproveRequest, CreateSessionRequest, DaemonEvent, HealthResponse, OkResponse,
     RestoreSessionRequest, RestoreSessionResponse, SessionSummaryDto, StartTurnRequest,
     SteerRequest,
 };
-use bytes::Bytes;
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use http::{Method, Request, Response, StatusCode, header};
-use http_body::{Body, Frame};
-use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
-const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
+const PROFILE: HeaderProfile = HeaderProfile::Loopback;
 
 /// Backend port implemented by the `hrn` binary to connect [`DaemonServer`] to `AgentRuntime`.
 pub trait DaemonBackend: Send + Sync + 'static {
@@ -57,31 +53,6 @@ pub trait DaemonBackend: Send + Sync + 'static {
     }
     /// Subscribe to live [`DaemonEvent`] updates for `session_id`.
     fn subscribe(&self, session_id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>>;
-}
-
-/// Streaming HTTP body backed by an unbounded-free bounded `mpsc` byte channel.
-enum RespBody {
-    Once(Option<Bytes>),
-    Stream(mpsc::Receiver<Bytes>),
-}
-
-impl Body for RespBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        match &mut *self {
-            Self::Once(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
-            Self::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
-            },
-        }
-    }
 }
 
 struct ServerState {
@@ -171,13 +142,21 @@ impl DaemonServer {
 
 async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<RespBody> {
     if req.headers().contains_key(header::ORIGIN) {
-        return json_error(StatusCode::FORBIDDEN, "Origin header is forbidden");
+        return json_error(PROFILE, StatusCode::FORBIDDEN, "Origin header is forbidden");
     }
     if !is_loopback_host(req.headers().get(header::HOST)) {
-        return json_error(StatusCode::FORBIDDEN, "non-loopback Host header rejected");
+        return json_error(
+            PROFILE,
+            StatusCode::FORBIDDEN,
+            "non-loopback Host header rejected",
+        );
     }
     if !verify_bearer(req.headers().get(header::AUTHORIZATION), &state.token) {
-        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
+        return json_error(
+            PROFILE,
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token",
+        );
     }
 
     let method = req.method().clone();
@@ -187,6 +166,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
     match (&method, segs.as_slice()) {
         (&Method::GET, ["v1", "health"]) => match state.backend.list_sessions().await {
             Ok(sessions) => json_ok(
+                PROFILE,
                 StatusCode::OK,
                 &HealthResponse {
                     status: "ok".to_owned(),
@@ -196,188 +176,88 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                     sessions: sessions.len(),
                 },
             ),
-            Err(err) => err_to_response(&err),
+            Err(err) => err_to_response(PROFILE, &err),
         },
         (&Method::GET, ["v1", "sessions"]) => match state.backend.list_sessions().await {
-            Ok(list) => json_ok(StatusCode::OK, &list),
-            Err(err) => err_to_response(&err),
+            Ok(list) => json_ok(PROFILE, StatusCode::OK, &list),
+            Err(err) => err_to_response(PROFILE, &err),
         },
-        (&Method::POST, ["v1", "sessions"]) => match read_json::<CreateSessionRequest>(req).await {
+        (&Method::GET, ["v1", "sessions", id, "events"]) => {
+            match state.backend.subscribe((*id).to_owned()).await {
+                Ok(rx) => sse_response(
+                    rx,
+                    SseOptions {
+                        event_name: "agent",
+                        keepalive: None,
+                        shutdown_rx: None,
+                        profile: PROFILE,
+                    },
+                ),
+                Err(err) => err_to_response(PROFILE, &err),
+            }
+        }
+        (&Method::POST, _) => route_post(&state, segs.as_slice(), req).await,
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown daemon route"),
+    }
+}
+
+async fn route_post(
+    state: &ServerState,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match segs {
+        ["v1", "sessions"] => match read_json::<CreateSessionRequest>(req, PROFILE).await {
             Ok(body) => match state.backend.create_session(body).await {
-                Ok(created) => json_ok(StatusCode::CREATED, &created),
-                Err(err) => err_to_response(&err),
+                Ok(created) => json_ok(PROFILE, StatusCode::CREATED, &created),
+                Err(err) => err_to_response(PROFILE, &err),
             },
             Err(resp) => *resp,
         },
-        (&Method::POST, ["v1", "sessions", id, "turns"]) => {
-            match read_json::<StartTurnRequest>(req).await {
+        ["v1", "sessions", id, "turns"] => {
+            match read_json::<StartTurnRequest>(req, PROFILE).await {
                 Ok(body) => match state.backend.start_turn((*id).to_owned(), body).await {
-                    Ok(()) => json_ok(StatusCode::ACCEPTED, &OkResponse { ok: true }),
-                    Err(err) => err_to_response(&err),
+                    Ok(()) => json_ok(PROFILE, StatusCode::ACCEPTED, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
                 },
                 Err(resp) => *resp,
             }
         }
-        (&Method::POST, ["v1", "sessions", id, "steer"]) => {
-            match read_json::<SteerRequest>(req).await {
-                Ok(body) => match state.backend.steer((*id).to_owned(), body.text).await {
-                    Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                    Err(err) => err_to_response(&err),
-                },
-                Err(resp) => *resp,
-            }
-        }
-        (&Method::POST, ["v1", "sessions", id, "interrupt"]) => {
-            match state.backend.interrupt((*id).to_owned()).await {
-                Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(&err),
-            }
-        }
-        (&Method::POST, ["v1", "sessions", id, "approve"]) => {
-            match read_json::<ApproveRequest>(req).await {
-                Ok(body) => match state.backend.approve((*id).to_owned(), body).await {
-                    Ok(()) => json_ok(StatusCode::OK, &OkResponse { ok: true }),
-                    Err(err) => err_to_response(&err),
-                },
-                Err(resp) => *resp,
-            }
-        }
-        (&Method::POST, ["v1", "sessions", id, "restore"]) => {
-            match read_json::<RestoreSessionRequest>(req).await {
-                Ok(body) => match state.backend.restore_session((*id).to_owned(), body).await {
-                    Ok(restored) => {
-                        json_ok(StatusCode::ACCEPTED, &RestoreSessionResponse { restored })
-                    }
-                    Err(err) => err_to_response(&err),
-                },
-                Err(resp) => *resp,
-            }
-        }
-        (&Method::GET, ["v1", "sessions", id, "events"]) => {
-            match state.backend.subscribe((*id).to_owned()).await {
-                Ok(rx) => sse_response(rx),
-                Err(err) => err_to_response(&err),
-            }
-        }
-        _ => json_error(StatusCode::NOT_FOUND, "unknown daemon route"),
-    }
-}
-
-fn sse_response(mut rx: broadcast::Receiver<DaemonEvent>) -> Response<RespBody> {
-    let (tx, body_rx) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(async move {
-        if tx
-            .send(Bytes::from_static(b": connected\n\n"))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(json) = serde_json::to_string(&ev) {
-                        let frame = format!("id: {}\nevent: agent\ndata: {json}\n\n", ev.seq);
-                        if tx.send(Bytes::from(frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    let frame = format!(": lagged {n} events\n\n");
-                    if tx.send(Bytes::from(frame)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .body(RespBody::Stream(body_rx))
-        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "sse response error"))
-}
-
-async fn read_json<T: DeserializeOwned>(
-    req: Request<Incoming>,
-) -> std::result::Result<T, Box<Response<RespBody>>> {
-    let mut body = req.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| {
-            Box::new(json_error(
-                StatusCode::BAD_REQUEST,
-                &format!("read body: {e}"),
-            ))
-        })?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY {
-                return Err(Box::new(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds limit",
-                )));
-            }
-            buf.extend_from_slice(chunk);
-        }
-    }
-    serde_json::from_slice(&buf).map_err(|e| {
-        Box::new(json_error(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid JSON: {e}"),
-        ))
-    })
-}
-
-fn is_loopback_host(host: Option<&http::HeaderValue>) -> bool {
-    let Some(raw) = host.and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("[::1]") {
-        return rest.is_empty() || rest.starts_with(':');
-    }
-    let name = trimmed.split(':').next().unwrap_or("");
-    name.eq_ignore_ascii_case("127.0.0.1") || name.eq_ignore_ascii_case("localhost")
-}
-
-fn verify_bearer(auth: Option<&http::HeaderValue>, expected_token: &str) -> bool {
-    let Some(raw) = auth.and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Some(token) = raw.strip_prefix("Bearer ") else {
-        return false;
-    };
-    ct_eq(token.trim().as_bytes(), expected_token.as_bytes())
-}
-
-fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> Response<RespBody> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(RespBody::Once(Some(Bytes::from(body))))
-        .unwrap_or_else(|_| Response::new(RespBody::Once(None)))
-}
-
-fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
-    json_ok(
-        status,
-        &ErrorResponse {
-            error: msg.to_owned(),
+        ["v1", "sessions", id, "steer"] => match read_json::<SteerRequest>(req, PROFILE).await {
+            Ok(body) => match state.backend.steer((*id).to_owned(), body.text).await {
+                Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(PROFILE, &err),
+            },
+            Err(resp) => *resp,
         },
-    )
-}
-
-fn err_to_response(err: &HrnError) -> Response<RespBody> {
-    let status = match err {
-        HrnError::Auth(_) => StatusCode::UNAUTHORIZED,
-        HrnError::Config(_) | HrnError::Tool(_) => StatusCode::BAD_REQUEST,
-        HrnError::Store(_) => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    json_error(status, &err.to_string())
+        ["v1", "sessions", id, "interrupt"] => {
+            match state.backend.interrupt((*id).to_owned()).await {
+                Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(PROFILE, &err),
+            }
+        }
+        ["v1", "sessions", id, "approve"] => {
+            match read_json::<ApproveRequest>(req, PROFILE).await {
+                Ok(body) => match state.backend.approve((*id).to_owned(), body).await {
+                    Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        ["v1", "sessions", id, "restore"] => {
+            match read_json::<RestoreSessionRequest>(req, PROFILE).await {
+                Ok(body) => match state.backend.restore_session((*id).to_owned(), body).await {
+                    Ok(restored) => json_ok(
+                        PROFILE,
+                        StatusCode::ACCEPTED,
+                        &RestoreSessionResponse { restored },
+                    ),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown daemon route"),
+    }
 }

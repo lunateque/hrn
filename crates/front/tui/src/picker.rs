@@ -287,14 +287,14 @@ impl Picker {
                 ),
             ];
             if is_sel {
-                apply_selected_bg(&mut spans, inner_width);
+                crate::list_util::pad_selected_row(&mut spans, inner_width);
             }
             let y = inner.y + 2 + u16::try_from(i - first).unwrap_or(0);
             buf.set_line(inner.x, y, &Line::from(spans), inner.width);
         }
         if visible.is_empty() {
             let msg = if self.sessions.is_empty() {
-                "no stored sessions yet · press I to import from Claude/Codex/OMP"
+                "no stored sessions yet · press I to import from Claude/Codex"
             } else {
                 "no matching sessions"
             };
@@ -359,23 +359,13 @@ fn inset_with_search(
     Some(inner)
 }
 
-fn apply_selected_bg(spans: &mut Vec<Span<'static>>, inner_width: usize) {
-    let total_w: usize = spans.iter().map(Span::width).sum();
-    if inner_width > total_w {
-        spans.push(Span::raw(" ".repeat(inner_width - total_w)));
-    }
-    for span in spans {
-        span.style = span.style.bg(theme::SELECTED_BG);
-    }
-}
-
 fn draw_import(imp: &ImportState, area: Rect, buf: &mut Buffer, now_ms: i64) {
     Clear.render(area, buf);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border())
         .title(Span::styled(
-            " Import Claude / Codex / OMP session (read-only) ",
+            " Import Claude / Codex session (read-only) ",
             theme::bold(),
         ))
         .title_bottom(Line::from(vec![
@@ -388,7 +378,7 @@ fn draw_import(imp: &ImportState, area: Rect, buf: &mut Buffer, now_ms: i64) {
         area,
         block,
         &imp.query,
-        "type to filter claude/codex/omp sessions…",
+        "type to filter claude/codex sessions…",
         buf,
     ) else {
         return;
@@ -425,14 +415,14 @@ fn draw_import(imp: &ImportState, area: Rect, buf: &mut Buffer, now_ms: i64) {
             ),
         ];
         if is_sel {
-            apply_selected_bg(&mut spans, inner_width);
+            crate::list_util::pad_selected_row(&mut spans, inner_width);
         }
         let y = inner.y + 2 + u16::try_from(i - first).unwrap_or(0);
         buf.set_line(inner.x, y, &Line::from(spans), inner.width);
     }
     if visible.is_empty() {
         let msg = if imp.items.is_empty() {
-            "no Claude, Codex, or OMP sessions found"
+            "no Claude or Codex sessions found"
         } else {
             "no matching external sessions"
         };

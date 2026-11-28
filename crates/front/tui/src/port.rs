@@ -535,10 +535,6 @@ pub trait Backend: Send {
     fn relocate_worktree(&mut self, _branch: Option<&str>) -> Result<WorktreeOutcome> {
         no_tool("git worktree relocation")
     }
-    /// Execute a `/memory [view|stats|search|enqueue|clear]` command over `modules/memory`.
-    fn memory_command(&mut self, _arg: Option<&str>) -> Result<String> {
-        no_cfg("memory")
-    }
     /// One-shot prompt submitted by `/init` to generate or refresh `AGENTS.md`.
     fn init_prompt(&self) -> String {
         "Inspect this repository and generate or refresh a concise, human-editable AGENTS.md \
@@ -586,9 +582,5 @@ pub trait Backend: Send {
     /// Revoke all remote pairings and stop the `/remote` server.
     fn remote_stop(&mut self) -> Result<String> {
         no_cfg("/remote")
-    }
-    /// Run `/agy [status|[flags] <prompt>]` via the optional `agy` CLI bridge module.
-    fn agy_command(&mut self, _arg: Option<&str>) -> Result<String> {
-        no_tool("/agy")
     }
 }

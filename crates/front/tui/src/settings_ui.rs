@@ -474,11 +474,7 @@ fn compute_scroll_top(
         return 0;
     }
     let mut top = prev_top.min(rows.len().saturating_sub(visible_h));
-    if selected < top {
-        top = selected;
-    } else if selected >= top + visible_h {
-        top = selected + 1 - visible_h;
-    }
+    crate::list_util::keep_visible(selected, &mut top, visible_h);
     if visible_h >= 2
         && top > 0
         && selected == top

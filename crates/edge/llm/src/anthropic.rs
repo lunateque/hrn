@@ -114,11 +114,6 @@ pub(crate) async fn stream(
         AuthMode::Default | AuthMode::ApiKey => {
             headers.push(("x-api-key".to_owned(), token.to_owned()));
         }
-        AuthMode::Agy => {
-            return Err(HrnError::Config(
-                "auth_mode = agy is only valid for agy_acp providers".into(),
-            ));
-        }
     }
     headers.extend(provider.resolve_env_headers());
 

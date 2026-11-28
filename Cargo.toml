@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/kernel",
     "crates/harness",
-    "crates/edge/dap",
     "crates/edge/http",
     "crates/edge/ipc",
     "crates/edge/mcp",
@@ -14,22 +13,15 @@ members = [
     "crates/edge/store",
     "crates/edge/ast",
     "crates/edge/tools",
-    "crates/front/rpc",
     "crates/front/tui",
-    "crates/modules/agy",
     "crates/modules/ast",
     "crates/modules/browser",
     "crates/modules/checkpoint",
-    "crates/modules/debug",
-    "crates/modules/desktop",
     "crates/modules/edit",
-    "crates/modules/eval",
     "crates/modules/find",
     "crates/modules/fs",
-    "crates/modules/github",
     "crates/modules/hooks",
     "crates/modules/lsp",
-    "crates/modules/memory",
     "crates/modules/meta",
     "crates/modules/shell",
     "crates/modules/web",
@@ -94,10 +86,10 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 toml = "1.2.1"
 toml_edit = "0.25.20"
 unicode-width = "0.2.2"
+vt100 = "0.15"
 win32job = "2.1.0"
 
 hrn-kernel = { path = "crates/kernel" }
-hrn-edge-dap = { path = "crates/edge/dap" }
 hrn-edge-http = { path = "crates/edge/http" }
 hrn-edge-ipc = { path = "crates/edge/ipc" }
 hrn-edge-mcp = { path = "crates/edge/mcp" }
@@ -109,22 +101,15 @@ hrn-edge-ast = { path = "crates/edge/ast" }
 hrn-edge-store = { path = "crates/edge/store" }
 hrn-edge-tools = { path = "crates/edge/tools" }
 hrn-harness = { path = "crates/harness" }
-hrn-rpc = { path = "crates/front/rpc" }
 hrn-tui = { path = "crates/front/tui" }
-hrn-mod-agy = { path = "crates/modules/agy" }
 hrn-mod-ast = { path = "crates/modules/ast" }
 hrn-mod-browser = { path = "crates/modules/browser" }
 hrn-mod-checkpoint = { path = "crates/modules/checkpoint" }
-hrn-mod-debug = { path = "crates/modules/debug" }
-hrn-mod-desktop = { path = "crates/modules/desktop" }
 hrn-mod-edit = { path = "crates/modules/edit" }
-hrn-mod-eval = { path = "crates/modules/eval" }
 hrn-mod-find = { path = "crates/modules/find" }
 hrn-mod-fs = { path = "crates/modules/fs" }
-hrn-mod-github = { path = "crates/modules/github" }
 hrn-mod-hooks = { path = "crates/modules/hooks" }
 hrn-mod-lsp = { path = "crates/modules/lsp" }
-hrn-mod-memory = { path = "crates/modules/memory" }
 hrn-mod-meta = { path = "crates/modules/meta" }
 hrn-mod-shell = { path = "crates/modules/shell" }
 hrn-mod-web = { path = "crates/modules/web" }

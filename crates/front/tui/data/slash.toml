@@ -310,13 +310,6 @@ hint = "optional branch name"
 help = "create a git worktree carrying uncommitted changes and relocate the session"
 
 [[command]]
-name = "memory"
-args = "[view|stats|search|enqueue|clear] [arg]"
-subcommands = ["view", "stats", "search", "enqueue", "clear"]
-hint = "memory action"
-help = "inspect, search, enqueue, or clear cross-session memory"
-
-[[command]]
 name = "init"
 help = "inspect the repository and generate or refresh AGENTS.md"
 
@@ -363,10 +356,3 @@ args = "[on|off|status]"
 subcommands = ["on", "off", "status"]
 hint = "vibe mode"
 help = "toggle low-friction auto-edit coding mode"
-
-[[command]]
-name = "agy"
-args = "[status|[--model M] [--effort E] [--mode MODE] [--worktree] <prompt>]"
-subcommands = ["status"]
-hint = "agy CLI status or prompt"
-help = "check agy CLI status or run a prompt via the official agy binary"

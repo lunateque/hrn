@@ -140,7 +140,6 @@ pub(crate) fn probe_url(provider_id: &str, kind: ProviderKind, base_url: &str) -
             }
         }
         ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => format!("{base}/models"),
-        ProviderKind::AgyAcp => "acp://stdio".to_owned(),
     }
 }
 
@@ -164,12 +163,6 @@ fn sanitize_error_text(raw: &str, secret: &str) -> String {
 
 /// Validate `target` against the upstream endpoint before saving credentials to disk.
 pub(crate) async fn probe_api_key(http: &HttpClient, target: &ProbeTarget) -> Result {
-    if target.kind == ProviderKind::AgyAcp {
-        return Err(HrnError::Config(
-            "`agy_acp` authenticates through the `agy` CLI over stdio; run `hrn login agy` or `hrn doctor`"
-                .to_owned(),
-        ));
-    }
     let url = probe_url(&target.provider_id, target.kind, &target.base_url);
     guard::check_outbound_url(&url)?;
     let host = guard::extract_host(&url)
@@ -202,7 +195,6 @@ pub(crate) async fn probe_api_key(http: &HttpClient, target: &ProbeTarget) -> Re
                 headers.push(("authorization".to_owned(), format!("Bearer {key}")));
             }
         }
-        ProviderKind::AgyAcp => {}
     }
 
     let resp = http

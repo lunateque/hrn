@@ -2,10 +2,9 @@
 
 use crate::config::Config;
 use crate::mcp;
-use crate::mcp_urls::McpScheme;
 use crate::modules;
 use crate::paths;
-use crate::url_adapters::{DiskAttachmentAdapter, RemoteSshTransport, out_event_emitter};
+use crate::url_adapters::{DiskAttachmentAdapter, out_event_emitter};
 use hrn_edge_http::HttpClient;
 use hrn_edge_llm::{Catalog, LlmConfig, LlmRouter, RouterOverrides};
 use hrn_edge_mcp::{McpManager, McpResources, McpToolSet};
@@ -13,13 +12,13 @@ use hrn_edge_oauth::{CredentialPool, OAuthManager};
 use hrn_edge_store::{HistoryAgentEntry, HistoryScheme, SqliteStore};
 use hrn_edge_tools::{DiskAttachmentStore, PngSnapRenderer, SkillScheme, StdWorkspaceFs};
 use hrn_harness::{
-    AgentRegistry, AgentRuntime, AgentScheme, ArtifactStore, AttachmentScheme, CfgScheme,
-    HarnessConfig, OutScheme, ProcScheme, RuleScheme, SettingsPort, Spawn, SshScheme, SubagentTool,
-    ToolRegistry, WaitTool, discover_skills,
+    AgentRegistry, AgentRuntime, AgentScheme, ArtifactStore, AttachmentScheme, HarnessConfig,
+    OutScheme, ProcScheme, RuleScheme, Spawn, SubagentTool, ToolRegistry, WaitTool,
+    discover_skills,
 };
 use hrn_kernel::{
     BoxFuture, CancelFlag, HelpScheme, Host, HrnError, LlmProvider, ProcSource, ProcTable,
-    Registry, Result, SessionStore, Shared, UrlRouter, UrlScheme, WorkspaceFs as _,
+    Registry, Result, SessionStore, Shared, UrlRouter, UrlScheme,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +66,6 @@ pub(crate) struct Background {
     /// Session-scoped runtime overrides (`/fast`, `/slow`, `/extended-context`, `--service-tier`).
     pub(crate) overrides: RouterOverrides,
     shared: Arc<Shared>,
-    settings: Arc<std::sync::Mutex<Option<Arc<dyn SettingsPort>>>>,
     mcp_resources: Arc<std::sync::Mutex<McpResources>>,
     discovered: Arc<std::sync::Mutex<Option<Vec<Catalog>>>>,
 }
@@ -79,7 +77,6 @@ impl Background {
             pool: Arc::new(CredentialPool::default()),
             overrides: RouterOverrides::default(),
             shared: Arc::new(Shared::new()),
-            settings: Arc::new(std::sync::Mutex::new(None)),
             mcp_resources: Arc::new(std::sync::Mutex::new(McpResources::empty())),
             discovered: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -125,23 +122,7 @@ impl Background {
         Ok(())
     }
 
-    /// Attach a [`SettingsPort`] so the assembled runtime exposes `cfg://`.
-    pub(crate) fn with_settings(self, port: Arc<dyn SettingsPort>) -> Self {
-        *self
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(port);
-        self
-    }
-
-    fn settings(&self) -> Option<Arc<dyn SettingsPort>> {
-        self.settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Store the live MCP resource registry so `mcp://` and `/mcp resources` survive reloads.
+    /// Store the live MCP resource registry so `/mcp resources` survives reloads.
     pub(crate) fn set_mcp_resources(&self, resources: McpResources) {
         *self
             .mcp_resources
@@ -208,9 +189,9 @@ pub(crate) fn absorb_filtered(llm: &mut LlmConfig, catalogs: &[Catalog]) {
     }
 }
 
-/// Load layered config and absorb startup-discovered providers (`ollama`, `openrouter`, and
-/// auto-detected `agy_acp`), bootstrapping zero-config machines where an auto-discovered provider
-/// supplies the only default model.
+/// Load layered config and absorb startup-discovered providers (`ollama` and `openrouter`),
+/// bootstrapping zero-config machines where an auto-discovered provider supplies the only default
+/// model.
 pub(crate) async fn load_config_with_discovery(
     overlays: &[PathBuf],
 ) -> Result<(
@@ -322,14 +303,12 @@ fn assemble_runtime(
         cwd: cwd.to_path_buf(),
         data_dir: data_dir.clone(),
     };
-    let eval_host = Arc::new(crate::eval_host::RuntimeEvalHost::new());
     let registry = Registry::new(
         host,
         cfg.module_tables.clone(),
         Arc::clone(&background.shared),
     )
-    .with_llm(Arc::clone(&router) as Arc<dyn LlmProvider>)
-    .with_eval_host(Arc::clone(&eval_host) as Arc<dyn hrn_kernel::EvalHost>);
+    .with_llm(Arc::clone(&router) as Arc<dyn LlmProvider>);
     let registered = modules::registry(registry)?.finish()?;
     let mut tools = assemble_tools(
         cfg.premium_defer,
@@ -339,11 +318,6 @@ fn assemble_runtime(
         mcp_tools,
     );
 
-    let eval_hints = background
-        .shared
-        .get_or_init(|| Ok(hrn_edge_tools::EvalRuntimeHints::default()))?;
-    eval_hints.set_max_concurrency(cfg.task.max_concurrency);
-    eval_hints.set_desktop_tool_registered(tools.get("desktop").is_some());
     let edit_hint = background
         .shared
         .get_or_init(|| Ok(hrn_edge_tools::EditModeHint::new()))?;
@@ -365,7 +339,6 @@ fn assemble_runtime(
         &procs,
         registered.help_pages,
         registered.schemes,
-        &grants,
         cfg.out_enabled,
     )?;
     let mut base = AgentRuntime::new(
@@ -376,6 +349,7 @@ fn assemble_runtime(
         harness_config(
             cfg,
             registered.prompt_sections,
+            registered.interactive_prompt_sections,
             edit_hint.recover_inline_edits(),
         ),
     )
@@ -395,32 +369,24 @@ fn assemble_runtime(
     for hook in registered.hooks {
         base = base.with_hook(hook);
     }
-    let dyn_tools_slot = background
-        .shared
-        .get_or_init(|| Ok(hrn_edge_tools::EvalDynamicToolsSlot::default()))?;
-    if dyn_tools_slot.is_enabled() {
-        base = base.with_dynamic_tools(Arc::new(crate::eval_host::SharedDynamicToolResolver::new(
-            dyn_tools_slot,
-        )));
-    }
     // `task` needs a runtime to spawn children from, so it joins the registry afterwards.
     tools.register(Arc::new(WaitTool::new(Arc::clone(base.procs()))));
     tools.register(Arc::new(SubagentTool::new(base.clone())));
-    eval_hints.set_registered_tool_names(tools.names());
     let runtime = base.with_tools(tools);
-    eval_host.bind(&runtime);
     Ok(runtime)
 }
 
 fn harness_config(
     cfg: &Config,
     module_sections: Vec<String>,
+    interactive_module_sections: Vec<String>,
     recover_inline_edits: bool,
 ) -> HarnessConfig {
     HarnessConfig {
         system_prompt_override: cfg.system_prompt_override.clone(),
         append_system_override: cfg.append_system_override.clone(),
         module_sections,
+        interactive_module_sections,
         advisor: cfg.advisor.clone(),
         context: cfg.sources.clone(),
         task: cfg.task.clone(),
@@ -444,8 +410,8 @@ fn assemble_tools(
     mcp_tools: &McpToolSet,
 ) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
-    // The hidden tools (omp's HIDDEN_TOOLS): the runtime activates their schemas per session
-    // state; they are callable the moment they appear.
+    // Hidden tools: the runtime activates their schemas per session state; they are callable the
+    // moment they appear.
     tools.register(Arc::new(hrn_harness::goal::GoalTool));
     tools.register(Arc::new(hrn_harness::ThinkTool));
     tools.register(Arc::new(hrn_harness::YieldTool));
@@ -469,10 +435,6 @@ fn assemble_tools(
     tools
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single assembly seam connecting every built-in and module URL scheme"
-)]
 fn assemble_urls(
     history: Arc<dyn SessionStore>,
     data_dir: std::path::PathBuf,
@@ -480,13 +442,9 @@ fn assemble_urls(
     procs: &Arc<ProcTable>,
     help_pages: hrn_kernel::HelpPages,
     module_schemes: Vec<Arc<dyn UrlScheme>>,
-    grants: &hrn_harness::GrantCache,
     out_enabled: bool,
 ) -> Result<UrlRouter> {
     let attachments = background.attachments(&data_dir)?;
-    let hosts_path = paths::remote_hosts_path(StdWorkspaceFs.home_dir().as_deref())
-        .unwrap_or_else(|_| data_dir.join("remote-hosts.json"));
-    let rt_handle = tokio::runtime::Handle::try_current().ok();
     let mut urls = [
         Arc::new(SkillScheme::new(Arc::new(|cwd| {
             Ok(discover_skills(&StdWorkspaceFs, cwd)?
@@ -509,11 +467,6 @@ fn assemble_urls(
         Arc::new(AgentScheme::new(Arc::clone(&background.agents))),
         Arc::new(ProcScheme::new(Arc::clone(procs))),
         Arc::new(HelpScheme::new(help_pages)),
-        Arc::new(SshScheme::new(Arc::new(RemoteSshTransport::new(
-            hosts_path,
-            rt_handle.clone(),
-        )))),
-        Arc::new(McpScheme::new(background.mcp_resources(), rt_handle)),
         Arc::new(AttachmentScheme::new(Arc::new(DiskAttachmentAdapter::new(
             attachments,
         )))),
@@ -522,11 +475,6 @@ fn assemble_urls(
     .fold(UrlRouter::new(), UrlRouter::with_builtin);
     if out_enabled {
         urls = urls.with_builtin(Arc::new(OutScheme::with_emitter(out_event_emitter())));
-    }
-    if let Some(port) = background.settings() {
-        let cfg_scheme = Arc::new(CfgScheme::new(port));
-        cfg_scheme.bind_grant_cache(grants);
-        urls = urls.with_builtin(cfg_scheme);
     }
     for scheme in module_schemes {
         if scheme.scheme().eq_ignore_ascii_case("out") {

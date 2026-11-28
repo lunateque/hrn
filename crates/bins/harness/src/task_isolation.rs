@@ -1,11 +1,11 @@
-//! Concrete [`WorktreeIsolator`] backed by `hrn-edge-ipc::worktree` git worktrees:
+//! Concrete [`WorktreeIsolator`] backed by `hrn-edge-proc::worktree` git worktrees:
 //! prepares `<repo>/.harness/wt/task-<id>` on branch `hrn/task/<id>` from `HEAD`, verifies diff
 //! scope on settle, saves `<id>.patch` into [`ArtifactStore`], optionally commits the branch
 //! (`merge == "branch"`) and/or applies the patch to the parent working tree (`apply == true`).
 
-use hrn_edge_ipc::{
+use hrn_edge_proc::{
     add_worktree_on_branch, apply_patch, capture_patch, check_diff_scope, commit_worktree_branch,
-    remove_worktree,
+    remove_worktree, sanitize_worktree_slug,
 };
 use hrn_harness::{
     ArtifactStore, IsolatedWorktree, IsolationFinalize, IsolationOutcome, WorktreeIsolator,
@@ -27,28 +27,10 @@ impl GitWorktreeIsolator {
     }
 }
 
-fn sanitize_slug(agent_id: &str) -> String {
-    let mut out = String::with_capacity(agent_id.len());
-    for ch in agent_id.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            out.push(ch);
-        } else {
-            out.push('-');
-        }
-    }
-    let collapsed = out.replace("..", "-");
-    let trimmed = collapsed.trim_matches(|c| c == '-' || c == '.');
-    if trimmed.is_empty() {
-        "agent".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 impl WorktreeIsolator for GitWorktreeIsolator {
     fn prepare(&self, repo_cwd: &Path, agent_id: &str) -> BoxFuture<Result<IsolatedWorktree>> {
         let repo = repo_cwd.to_path_buf();
-        let clean = sanitize_slug(agent_id);
+        let clean = sanitize_worktree_slug(agent_id, "agent");
         let slug = format!("task-{clean}");
         let branch = format!("hrn/task/{clean}");
         Box::pin(async move {
@@ -275,5 +257,262 @@ mod tests {
 
         isolator.cleanup(&wt).await.expect("cleanup 1");
         isolator.cleanup(&wt2).await.expect("cleanup 2");
+    }
+
+    struct TokioSpawn;
+    impl hrn_harness::Spawn for TokioSpawn {
+        fn spawn(&self, task: hrn_kernel::BoxFuture<()>) -> hrn_kernel::Result {
+            tokio::spawn(task);
+            Ok(())
+        }
+    }
+
+    struct NullSink;
+    impl hrn_kernel::EventSink for NullSink {
+        fn emit(&self, _event: hrn_kernel::AgentEvent) -> hrn_kernel::BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    struct ScriptedLlm(std::sync::Mutex<std::collections::VecDeque<hrn_kernel::LlmResponse>>);
+    impl hrn_kernel::LlmProvider for ScriptedLlm {
+        fn models(&self) -> Vec<hrn_kernel::ModelInfo> {
+            Vec::new()
+        }
+        fn stream_chat<'a>(
+            &'a self,
+            _req: &'a hrn_kernel::LlmRequest,
+            _cancel: &'a hrn_kernel::CancelFlag,
+            _sink: &'a dyn hrn_kernel::ChunkSink,
+        ) -> hrn_kernel::ScopedFuture<'a, hrn_kernel::Result<hrn_kernel::LlmResponse>> {
+            let resp = self
+                .0
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted response");
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    struct WriteTool;
+    impl hrn_kernel::Tool for WriteTool {
+        fn spec(&self) -> hrn_kernel::ToolSpec {
+            hrn_kernel::ToolSpec {
+                name: "write".into(),
+                description: "write file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn effect(&self) -> hrn_kernel::ToolEffect {
+            hrn_kernel::ToolEffect::Mutating
+        }
+        fn execute(
+            &self,
+            ctx: &hrn_kernel::ToolContext,
+            args: serde_json::Value,
+        ) -> hrn_kernel::BoxFuture<hrn_kernel::Result<hrn_kernel::ToolOutput>> {
+            let path = ctx.cwd.join(
+                args.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("a.txt"),
+            );
+            let content = args
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            Box::pin(async move {
+                std::fs::write(&path, content)?;
+                Ok(hrn_kernel::ToolOutput::ok("wrote file"))
+            })
+        }
+    }
+
+    fn subagent_test_runtime(
+        artifacts: &Arc<ArtifactStore>,
+        responses: Vec<hrn_kernel::LlmResponse>,
+    ) -> hrn_harness::AgentRuntime {
+        use hrn_edge_store::SqliteStore;
+        use hrn_edge_tools::StdWorkspaceFs;
+        use hrn_harness::{AgentRegistry, AgentRuntime, HarnessConfig, TaskConfig, ToolRegistry};
+        let isolator = Arc::new(GitWorktreeIsolator::new(Some(Arc::clone(artifacts))));
+        let llm = Arc::new(ScriptedLlm(std::sync::Mutex::new(responses.into())));
+        let store = Arc::new(SqliteStore::open_in_memory().expect("in-memory store"));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(WriteTool));
+        let agents = Arc::new(
+            AgentRegistry::new(Arc::new(TokioSpawn)).with_artifacts(Arc::clone(artifacts)),
+        );
+        AgentRuntime::new(
+            llm,
+            store,
+            tools,
+            Arc::new(StdWorkspaceFs),
+            HarnessConfig {
+                task: TaskConfig {
+                    isolation: TaskIsolationConfig {
+                        enabled: true,
+                        merge: "branch".into(),
+                        apply: false,
+                    },
+                    ..TaskConfig::default()
+                },
+                ..HarnessConfig::default()
+            },
+        )
+        .with_agents(agents)
+        .with_isolator(isolator)
+    }
+
+    fn write_and_stop_responses(path: &str, content: &str) -> Vec<hrn_kernel::LlmResponse> {
+        use hrn_kernel::{FinishReason, LlmResponse, ToolCall};
+        use serde_json::json;
+        vec![
+            LlmResponse {
+                model_used: "m".into(),
+                fallback_from: None,
+                content: String::new(),
+                reasoning: String::new(),
+                thinking_blocks: Vec::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": path, "content": content}).to_string(),
+                    signature: None,
+                }],
+                usage: None,
+                finish_reason: FinishReason::ToolCalls,
+            },
+            LlmResponse {
+                model_used: "m".into(),
+                fallback_from: None,
+                content: format!("updated {path}"),
+                reasoning: String::new(),
+                thinking_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                finish_reason: FinishReason::Stop,
+            },
+        ]
+    }
+
+    fn root_tool_ctx(
+        rt: &hrn_harness::AgentRuntime,
+        session_id: &str,
+        cwd: &Path,
+    ) -> hrn_kernel::ToolContext {
+        hrn_kernel::ToolContext {
+            session_id: session_id.into(),
+            turn_id: "t1".into(),
+            call_id: "call1".into(),
+            cwd: cwd.to_path_buf(),
+            permission_mode: hrn_kernel::PermissionMode::Yolo,
+            cancel: hrn_kernel::CancelFlag::new(),
+            events: Arc::new(NullSink),
+            ask: None,
+            approval: None,
+            urls: Arc::default(),
+            root_session_id: session_id.into(),
+            inbox: Arc::clone(rt.agents().inbox()),
+            caller: None,
+            todos: Arc::new(hrn_kernel::todo::TodoBoards::new()),
+            yield_data: Arc::default(),
+            is_subagent: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_isolated_subagent_removes_worktree_and_preserves_patch_and_branch() {
+        use hrn_harness::{JobStatus, SubagentTool};
+        use hrn_kernel::{PermissionMode, ThinkingLevel, Tool};
+        use serde_json::json;
+
+        let repo = init_repo("subagent-cleanup");
+        let data = TempDir::new("subagent-artifacts");
+        let artifacts = Arc::new(ArtifactStore::new(data.0.clone()));
+        let rt = subagent_test_runtime(
+            &artifacts,
+            write_and_stop_responses("a.txt", "from subagent\n"),
+        );
+
+        let parent = rt
+            .create_session(
+                "root",
+                &repo.0,
+                Some("m".into()),
+                ThinkingLevel::Off,
+                PermissionMode::Yolo,
+            )
+            .expect("parent session");
+        let ctx = root_tool_ctx(&rt, &parent.id, &repo.0);
+
+        let out = SubagentTool::new(rt.clone())
+            .execute(
+                &ctx,
+                json!({
+                    "name": "worker-clean",
+                    "agent": "task",
+                    "task": "edit a.txt",
+                    "solutionSpace": "a.txt",
+                    "isolated": true,
+                }),
+            )
+            .await
+            .expect("subagent execute");
+        assert!(!out.is_error, "{}", out.content);
+
+        let rec = rt.agents().get("worker-clean").expect("record");
+        let waited = hrn_harness::wait::wait_for_records(
+            rt.agents(),
+            &[Arc::clone(&rec)],
+            &parent.id,
+            Some(10_000),
+            &ctx.cancel,
+        )
+        .await
+        .expect("wait_for_records");
+        assert!(waited.first().is_some_and(|w| w.done && !w.timed_out));
+
+        let snap = rec.snapshot();
+        assert_eq!(snap.status, JobStatus::Idle);
+        assert_eq!(
+            snap.isolated_branch.as_deref(),
+            Some("hrn/task/worker-clean")
+        );
+        assert!(snap.patch_path.as_ref().is_some_and(|p| p.is_file()));
+
+        let wt_dir = repo.0.join(".harness").join("wt").join("task-worker-clean");
+        assert!(
+            !wt_dir.exists(),
+            "worktree checkout {} must be cleaned up on completion",
+            wt_dir.display()
+        );
+        let wt_list = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&repo.0)
+            .output()
+            .expect("git worktree list");
+        let wt_stdout = String::from_utf8_lossy(&wt_list.stdout);
+        assert!(
+            !wt_stdout.contains("task-worker-clean"),
+            "git worktree entry leaked: {wt_stdout}"
+        );
+
+        let patch = artifacts
+            .read_patch(&parent.id, "worker-clean")
+            .expect("read patch")
+            .expect("patch exists");
+        assert!(patch.contains("from subagent"), "{patch}");
+
+        let branch_check = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/hrn/task/worker-clean"])
+            .current_dir(&repo.0)
+            .status()
+            .expect("git rev-parse");
+        assert!(
+            branch_check.success(),
+            "committed branch hrn/task/worker-clean must be preserved after worktree cleanup"
+        );
     }
 }

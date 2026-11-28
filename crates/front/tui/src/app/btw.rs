@@ -1,7 +1,7 @@
 //! TUI handlers for Wave 9a2: `/handoff`, `/branch` (`/rewind`), shared tree leaf rules,
 //! inline node labels, abandoned-branch summaries, and `/btw` side-thread overlay.
 
-use super::{App, Task};
+use super::{App, Overlay, Task};
 use crate::btw::{BtwAction, BtwPanel};
 use crate::clipboard;
 use crate::transcript::Level;
@@ -13,28 +13,33 @@ impl App {
     pub(super) fn open_tree_mode(&mut self, mode: TreeMode) {
         match self.backend.current_tree() {
             Ok(Some((head, nodes))) if !nodes.is_empty() => {
-                self.tree = Some(TreeOverlay::new(head, nodes, mode, self.branch_summary));
+                self.open_overlay(Overlay::Tree(Box::new(TreeOverlay::new(
+                    head,
+                    nodes,
+                    mode,
+                    self.branch_summary,
+                ))));
             }
             Ok(_) => self.notice(Level::Info, "no messages in this session yet"),
             Err(err) => self.notice(Level::Error, err.to_string()),
         }
     }
 
-    pub(super) fn handle_tree_key(&mut self, key: KeyEvent) -> bool {
-        let Some(tree) = &mut self.tree else {
-            return false;
+    pub(super) fn handle_tree_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Tree(tree)) = &mut self.overlay else {
+            return;
         };
         match tree.key(key) {
             TreeAction::Stay => {}
-            TreeAction::Close => self.tree = None,
+            TreeAction::Close => self.close_overlay(),
             TreeAction::AlreadyAtLeaf => {
-                self.tree = None;
+                self.close_overlay();
                 self.flash("Already at this point");
             }
             TreeAction::SetLabel { node_id, label } => {
                 match self.backend.set_node_label(&node_id, label.as_deref()) {
                     Ok(()) => {
-                        if let Some(tree) = &mut self.tree {
+                        if let Some(Overlay::Tree(tree)) = &mut self.overlay {
                             tree.apply_local_label(&node_id, label.as_deref());
                         }
                         match label {
@@ -49,7 +54,7 @@ impl App {
                 selection,
                 summarize,
             } => {
-                self.tree = None;
+                self.close_overlay();
                 match self
                     .backend
                     .checkout_optional(selection.target_head.as_deref(), summarize)
@@ -72,11 +77,10 @@ impl App {
                 }
             }
             TreeAction::Fork(id) => {
-                self.tree = None;
+                self.close_overlay();
                 self.fork_session(Some(&id));
             }
         }
-        true
     }
 
     pub(super) fn handle_handoff(&mut self, focus: Option<&str>) {
@@ -105,7 +109,10 @@ impl App {
         let question = arg.map(str::trim).filter(|s| !s.is_empty());
         let Some(question) = question else {
             match self.backend.btw_topics() {
-                Ok(topics) => self.btw = Some(BtwPanel::history(topics, self.btw_inject)),
+                Ok(topics) => self.open_overlay(Overlay::Btw(Box::new(BtwPanel::history(
+                    topics,
+                    self.btw_inject,
+                )))),
                 Err(err) => self.notice(Level::Error, err.to_string()),
             }
             return;
@@ -131,20 +138,23 @@ impl App {
                     }],
                     updated_at_ms: 0,
                 };
-                self.btw = Some(BtwPanel::streaming(topic, self.btw_inject));
+                self.open_overlay(Overlay::Btw(Box::new(BtwPanel::streaming(
+                    topic,
+                    self.btw_inject,
+                ))));
             }
             Err(err) => self.notice(Level::Error, err.to_string()),
         }
     }
 
-    pub(super) fn btw_key(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn btw_key(&mut self, key: KeyEvent) {
         let inject_chord = self.keymap.is("app.btw.inject", key);
-        let Some(panel) = &mut self.btw else {
-            return false;
+        let Some(Overlay::Btw(panel)) = &mut self.overlay else {
+            return;
         };
         match panel.key(key, inject_chord) {
             BtwAction::Stay => {}
-            BtwAction::Close => self.btw = None,
+            BtwAction::Close => self.close_overlay(),
             BtwAction::CancelStream => {
                 self.backend.cancel_btw();
                 self.btw_running = false;
@@ -169,7 +179,7 @@ impl App {
             }
             BtwAction::Inject { topic, payload } => {
                 let _ = self.backend.save_btw_topic(&topic);
-                self.btw = None;
+                self.close_overlay();
                 self.send_prompt(&payload, None);
                 self.flash("injected /btw block");
             }
@@ -177,18 +187,17 @@ impl App {
                 self.flash("/btw block was already injected");
             }
         }
-        true
     }
 
     pub(super) fn on_btw_delta(&mut self, topic_id: &str, delta: &str) {
-        if let Some(panel) = &mut self.btw {
+        if let Some(Overlay::Btw(panel)) = &mut self.overlay {
             panel.push_delta(topic_id, delta);
         }
     }
 
     pub(super) fn on_btw_done(&mut self, topic: BtwTopic) {
         self.btw_running = false;
-        if let Some(panel) = &mut self.btw {
+        if let Some(Overlay::Btw(panel)) = &mut self.overlay {
             panel.finish(topic);
         }
     }

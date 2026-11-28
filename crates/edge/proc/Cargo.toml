@@ -10,6 +10,7 @@ hrn-kernel = { workspace = true }
 portable-pty = { workspace = true }
 process-wrap = { workspace = true }
 tokio = { workspace = true }
+vt100 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 win32job = { workspace = true }

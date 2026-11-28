@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Default loopback discovery budget for local Ollama (omp: 150-250 ms).
+/// Default loopback discovery budget for local Ollama (150-250 ms).
 pub const DEFAULT_OLLAMA_TIMEOUT: Duration = Duration::from_millis(250);
 /// Default context window for Ollama models when `/api/show` omits `model_info`.
 const OLLAMA_FALLBACK_CONTEXT: u64 = 128_000;
@@ -19,18 +19,13 @@ const OLLAMA_DEFAULT_MAX_TOKENS: u32 = 8_192;
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 /// Default timeout for remote `OpenRouter` / `OpenAI` `/models` discovery.
 const REMOTE_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Freshness TTL for cached Antigravity (`agy_acp`) model catalogs so warm startups avoid
-/// spawning an ACP discovery subprocess on every launch.
-pub const AGY_CACHE_TTL: Duration = Duration::from_secs(3_600);
-
-pub use crate::agy_acp::discover::{build_agy_catalog, default_agy_provider};
 
 /// Discover models from a local Ollama server (`/api/tags` + `/api/show`).
 ///
 /// Implicit keyless provider: returns `None` silently within `timeout` when Ollama is not running
 /// or unreachable. Context length is extracted from `model_info` keys (`*.context_length`,
 /// `*.num_ctx`, `*.context_window`), falling back to `128_000` with `max_tokens = 8_192`.
-pub async fn discover_ollama(
+pub(crate) async fn discover_ollama(
     http: &HttpClient,
     root_override: Option<&str>,
     timeout: Duration,
@@ -211,7 +206,7 @@ pub async fn openai_models_list(
 }
 
 /// Credential-scoped `OpenRouter` `/api/v1/models` discovery, keeping only tool-capable models.
-pub async fn discover_openrouter(
+pub(crate) async fn discover_openrouter(
     http: &HttpClient,
     entry: &ProviderEntry,
     timeout: Duration,
@@ -316,60 +311,8 @@ fn parse_openrouter_price(pricing: Option<&Value>) -> Option<ModelPrice> {
     })
 }
 
-/// Discover models exposed by an Antigravity (`agy_acp`) provider via ACP `session/new`.
-async fn discover_agy_catalog(
-    provider_name: &str,
-    entry: &ProviderEntry,
-    timeout: Duration,
-) -> Option<Catalog> {
-    let binary = crate::agy_acp::discover_agy_binary(entry.agy.binary.as_deref())?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let discovered = crate::agy_acp::discover_agy_models(&binary, &cwd, timeout)
-        .await
-        .ok()?;
-    build_agy_catalog(provider_name, entry, &discovered)
-}
-
-fn load_fresh_agy_cache(cache_dir: &Path, provider: &str, max_age: Duration) -> Option<Catalog> {
-    let path = cache_dir.join(format!("{provider}.json"));
-    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-    if modified.elapsed().ok()? > max_age {
-        return None;
-    }
-    let cat = load_cache(cache_dir, provider)?;
-    let complete = !cat.presets.is_empty()
-        && cat.presets.values().all(|p| p.context_window.is_some())
-        && cat.roles.contains_key(provider);
-    complete.then_some(cat)
-}
-
-fn patch_cached_agy(mut cat: Catalog, provider_name: &str, entry: &ProviderEntry) -> Catalog {
-    cat.providers
-        .insert(provider_name.to_owned(), entry.clone());
-    for preset in cat.presets.values_mut() {
-        // Recompute default context window & reasoning on cache load so stale caches upgrade
-        // immediately when model window heuristics improve (user overrides still win in absorb).
-        preset.context_window = Some(crate::agy_acp::discover::default_agy_context_window(
-            &preset.id,
-        ));
-        if preset.reasoning != Some(true)
-            && crate::agy_acp::discover::default_agy_reasoning(&preset.id)
-        {
-            preset.reasoning = Some(true);
-        }
-    }
-    if !cat.roles.contains_key(provider_name)
-        && let Some(first) = cat.presets.keys().next().cloned()
-    {
-        cat.roles.insert(provider_name.to_owned(), first.clone());
-        cat.roles.entry("default".to_owned()).or_insert(first);
-    }
-    cat
-}
-
-/// Run startup discovery (Ollama loopback + credential-scoped `OpenRouter` + explicit or
-/// auto-detected `agy_acp`) concurrently under hard timeouts, reading/writing offline-tolerant
-/// cache files in `cache_dir`.
+/// Run startup discovery (Ollama loopback + credential-scoped `OpenRouter`) concurrently under
+/// hard timeouts, reading/writing offline-tolerant cache files in `cache_dir`.
 pub async fn discover_startup(
     http: &HttpClient,
     cfg: &LlmConfig,
@@ -402,21 +345,6 @@ async fn discover_startup_inner(
         })
         .cloned();
 
-    let mut agy_targets: Vec<(String, ProviderEntry)> = cfg
-        .providers
-        .iter()
-        .filter(|(name, entry)| entry.kind == ProviderKind::AgyAcp && !disabled(name))
-        .map(|(name, entry)| (name.clone(), entry.clone()))
-        .collect();
-    let has_explicit_agy = cfg
-        .providers
-        .values()
-        .any(|entry| entry.kind == ProviderKind::AgyAcp);
-    if !has_explicit_agy && !disabled("agy") && crate::agy_acp::discover_agy_binary(None).is_some()
-    {
-        agy_targets.push(("agy".to_owned(), default_agy_provider()));
-    }
-
     let ollama_fut = async {
         if !run_ollama {
             return None;
@@ -443,33 +371,7 @@ async fn discover_startup_inner(
         }
     };
 
-    let agy_fut = async {
-        let mut cats = Vec::new();
-        for (name, entry) in agy_targets {
-            if crate::agy_acp::discover_agy_binary(entry.agy.binary.as_deref()).is_none() {
-                continue;
-            }
-            if let Some(cached) =
-                cache_dir.and_then(|dir| load_fresh_agy_cache(dir, &name, AGY_CACHE_TTL))
-            {
-                cats.push(patch_cached_agy(cached, &name, &entry));
-                continue;
-            }
-            if let Some(cat) =
-                discover_agy_catalog(&name, &entry, crate::agy_acp::DEFAULT_DISCOVER_TIMEOUT).await
-            {
-                if let Some(dir) = cache_dir {
-                    save_cache(dir, &name, &cat);
-                }
-                cats.push(cat);
-            } else if let Some(cached) = cache_dir.and_then(|dir| load_cache(dir, &name)) {
-                cats.push(patch_cached_agy(cached, &name, &entry));
-            }
-        }
-        cats
-    };
-
-    let (ollama_cat, openrouter_cat, agy_cats) = tokio::join!(ollama_fut, openrouter_fut, agy_fut);
+    let (ollama_cat, openrouter_cat) = tokio::join!(ollama_fut, openrouter_fut);
     let mut out = Vec::new();
     if let Some(cat) = ollama_cat {
         out.push(cat);
@@ -477,7 +379,6 @@ async fn discover_startup_inner(
     if let Some(cat) = openrouter_cat {
         out.push(cat);
     }
-    out.extend(agy_cats);
     out
 }
 
@@ -491,9 +392,7 @@ pub async fn discover_provider(
     timeout: Duration,
 ) -> Option<Catalog> {
     let base = entry.effective_base_url();
-    let live = if entry.kind == ProviderKind::AgyAcp {
-        discover_agy_catalog(provider_name, entry, timeout).await
-    } else if provider_name.eq_ignore_ascii_case("ollama") {
+    let live = if provider_name.eq_ignore_ascii_case("ollama") {
         discover_ollama(http, Some(base), timeout).await
     } else if provider_name.eq_ignore_ascii_case("openrouter")
         || crate::openai_chat::is_openrouter_url(base)

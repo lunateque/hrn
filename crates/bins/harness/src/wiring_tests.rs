@@ -57,7 +57,6 @@ fn test_urls(
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let bg = Background::new();
     let procs = Arc::new(ProcTable::new(Vec::new()));
-    let grants = hrn_harness::GrantCache::memory();
     assemble_urls(
         store,
         data_dir,
@@ -65,7 +64,6 @@ fn test_urls(
         &procs,
         HelpPages::default(),
         module_schemes,
-        &grants,
         out_enabled,
     )
 }
@@ -76,8 +74,6 @@ fn scheme_shadowing_rejected() {
     for builtin in [
         "out",
         "OUT",
-        "ssh",
-        "mcp",
         "attachment",
         "history",
         "skill",
@@ -159,19 +155,27 @@ fn attachment_scheme_end_to_end_read_and_query() {
 }
 
 #[test]
-fn reapply_discovered_preserves_agy_and_respects_disabled_providers() {
-    let discovered = hrn_edge_llm::agy_acp::DiscoveredAgyModels {
-        models: vec![hrn_edge_llm::agy_acp::AcpModelOption {
-            value: "claude-sonnet-4-6".to_owned(),
-            name: "Claude Sonnet 4.6".to_owned(),
-        }],
-        current_model: Some("claude-sonnet-4-6".to_owned()),
-        tier_name: None,
-        agent_version: "1.5.18".to_owned(),
-    };
-    let cat =
-        hrn_edge_llm::build_agy_catalog("agy", &hrn_edge_llm::default_agy_provider(), &discovered)
-            .expect("agy catalog");
+fn reapply_discovered_preserves_catalog_and_respects_disabled_providers() {
+    let mut cat = Catalog::default();
+    cat.providers.insert(
+        "ollama".to_owned(),
+        hrn_edge_llm::ProviderEntry {
+            kind: hrn_edge_llm::ProviderKind::OpenaiChat,
+            base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+            ..hrn_edge_llm::ProviderEntry::default()
+        },
+    );
+    cat.presets.insert(
+        "ollama/qwen3-coder".to_owned(),
+        hrn_edge_llm::ModelPreset {
+            provider: "ollama".to_owned(),
+            id: "qwen3-coder".to_owned(),
+            context_window: Some(131_072),
+            ..hrn_edge_llm::ModelPreset::default()
+        },
+    );
+    cat.roles
+        .insert("ollama".to_owned(), "ollama/qwen3-coder".to_owned());
 
     let bg = Background::new();
     bg.set_discovered(vec![cat]);
@@ -193,11 +197,11 @@ default = "stub/m1"
 
     let mut cfg = Config::parse_with_home(base_toml, None).expect("base config");
     bg.reapply_discovered(&mut cfg);
-    assert!(cfg.llm.providers.contains_key("agy"));
-    assert!(cfg.llm.presets.contains_key("agy/claude-sonnet-4-6"));
+    assert!(cfg.llm.providers.contains_key("ollama"));
+    assert!(cfg.llm.presets.contains_key("ollama/qwen3-coder"));
     assert_eq!(
-        cfg.llm.roles.get("agy").map(String::as_str),
-        Some("agy/claude-sonnet-4-6")
+        cfg.llm.roles.get("ollama").map(String::as_str),
+        Some("ollama/qwen3-coder")
     );
     assert_eq!(
         cfg.llm.roles.get("default").map(String::as_str),
@@ -205,9 +209,9 @@ default = "stub/m1"
     );
 
     let mut disabled = Config::parse_with_home(base_toml, None).expect("disabled config");
-    disabled.llm.disabled_providers.push("agy".to_owned());
+    disabled.llm.disabled_providers.push("ollama".to_owned());
     bg.reapply_discovered(&mut disabled);
-    assert!(!disabled.llm.providers.contains_key("agy"));
-    assert!(!disabled.llm.presets.contains_key("agy/claude-sonnet-4-6"));
-    assert!(!disabled.llm.roles.contains_key("agy"));
+    assert!(!disabled.llm.providers.contains_key("ollama"));
+    assert!(!disabled.llm.presets.contains_key("ollama/qwen3-coder"));
+    assert!(!disabled.llm.roles.contains_key("ollama"));
 }

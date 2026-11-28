@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub(crate) use super::codex_discover::{discover, readonly_immutable_uri};
+pub(crate) use super::codex_discover::discover;
 
 /// Prefix used for imported Codex compaction summary nodes.
 pub const CODEX_COMPACTION_PREFIX: &str = "Imported Codex compaction";
@@ -418,7 +418,7 @@ impl CodexParseState {
     }
 }
 
-pub(super) fn str_field(val: &Value, key: &str) -> Option<String> {
+pub(crate) fn str_field(val: &Value, key: &str) -> Option<String> {
     val.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -426,7 +426,7 @@ pub(super) fn str_field(val: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn extract_codex_text(content: Option<&Value>) -> String {
+pub(crate) fn extract_codex_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(items)) => items
@@ -438,7 +438,7 @@ pub(super) fn extract_codex_text(content: Option<&Value>) -> String {
     }
 }
 
-fn extract_reasoning_text(payload: &Value) -> String {
+pub(crate) fn extract_reasoning_text(payload: &Value) -> String {
     if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
         let parts: Vec<&str> = summary
             .iter()
@@ -451,7 +451,7 @@ fn extract_reasoning_text(payload: &Value) -> String {
     str_field(payload, "text").unwrap_or_default()
 }
 
-fn parse_codex_usage(payload: &Value) -> Option<Usage> {
+pub(crate) fn parse_codex_usage(payload: &Value) -> Option<Usage> {
     let raw = payload
         .get("info")
         .and_then(|i| {

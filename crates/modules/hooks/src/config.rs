@@ -4,7 +4,6 @@
 use hrn_kernel::serde_json::{self, Value};
 use hrn_kernel::{HrnError, Registry, Result};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 /// The defaults, as data.
 const DEFAULTS: &str = include_str!("../defaults.json");
@@ -21,16 +20,22 @@ pub(crate) const EVENTS: [&str; 5] = [
 
 /// The resolved `[hooks]` settings.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent [hooks] module feature toggles"
+)]
 pub(crate) struct Config {
     pub(crate) enabled: bool,
     pub(crate) timeout_secs: u64,
     pub(crate) max_output_bytes: usize,
     pub(crate) discover_tools: bool,
     pub(crate) discover_claude_settings: bool,
+    /// Whether leaf subagents inherit user hooks (defaults to `false`).
+    pub(crate) subagents: bool,
     /// Event name → commands, from `[hooks] pre_tool = [...]`.
     pub(crate) events: BTreeMap<String, Vec<String>>,
-    /// Hook executables added by `--hook <path>` (injected into the table by the binary).
-    pub(crate) extra: Vec<PathBuf>,
+    /// Hook executables or command lines added by `--hook <cmd>` (injected into the table by the binary).
+    pub(crate) extra: Vec<String>,
 }
 
 /// Read and validate the `[hooks]` table of `registry`; the defaults come from `defaults.json`.
@@ -65,6 +70,7 @@ pub(crate) fn load(registry: &mut Registry) -> Result<Config> {
         "max_output_bytes",
         "discover_tools",
         "discover_claude_settings",
+        "subagents",
         "extra",
     ];
     let mut events = BTreeMap::new();
@@ -94,13 +100,15 @@ pub(crate) fn load(registry: &mut Registry) -> Result<Config> {
         None => Vec::new(),
         Some(value) => {
             let items = value.as_array().ok_or_else(|| {
-                HrnError::Config("[hooks] `extra` must be a list of paths".to_owned())
+                HrnError::Config("[hooks] `extra` must be a list of paths or commands".to_owned())
             })?;
             items
                 .iter()
                 .map(|item| {
-                    item.as_str().map(PathBuf::from).ok_or_else(|| {
-                        HrnError::Config("[hooks] `extra` entries must be paths".to_owned())
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        HrnError::Config(
+                            "[hooks] `extra` entries must be path or command strings".to_owned(),
+                        )
                     })
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -113,6 +121,7 @@ pub(crate) fn load(registry: &mut Registry) -> Result<Config> {
             .map_err(|_| HrnError::Config("[hooks] `max_output_bytes` is too large".to_owned()))?,
         discover_tools: bool_of("discover_tools")?,
         discover_claude_settings: bool_of("discover_claude_settings")?,
+        subagents: bool_of("subagents")?,
         events,
         extra,
     })

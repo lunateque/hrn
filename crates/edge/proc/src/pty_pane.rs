@@ -1,0 +1,634 @@
+//! Reusable interactive PTY / `ConPTY` pane ([`PtyPane`]) with live `vt100` screen emulation,
+//! raw byte broadcast, dynamic resize, bracketed paste, synchronous [`TerminalQueryScanner`]
+//! replies, and [`ProcessJob`] tree containment.
+
+use crate::process_job::ProcessJob;
+use crate::terminal_query::TerminalQueryScanner;
+use crate::{lock, resolve_program};
+use hrn_kernel::{HrnError, Result};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+
+/// Default terminal width in columns.
+const DEFAULT_COLS: u16 = 120;
+/// Default terminal height in rows.
+const DEFAULT_ROWS: u16 = 40;
+/// Default `vt100` scrollback depth in lines.
+const DEFAULT_SCROLLBACK_LEN: usize = 1000;
+/// Default broadcast channel capacity (raw output chunks).
+const DEFAULT_BROADCAST_CAPACITY: usize = 256;
+/// Grace period after process exit before closing the PTY master so trailing `ConPTY` bytes flush.
+const FLUSH_GRACE: Duration = Duration::from_millis(80);
+/// ANSI bracketed-paste start sequence.
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+/// ANSI bracketed-paste end sequence.
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Configuration for spawning a direct-executable [`PtyPane`].
+#[derive(Clone, Debug)]
+pub struct PtyPaneConfig {
+    /// Executable name or path (resolved via `PATHEXT` on Windows; spawned directly without a
+    /// forced shell wrapper).
+    pub program: String,
+    /// Arguments passed directly to `program`.
+    pub args: Vec<String>,
+    /// Working directory for the child process.
+    pub cwd: PathBuf,
+    /// Extra environment variables (if `TERM` is unset, defaults to `xterm-256color`).
+    pub env: BTreeMap<String, String>,
+    /// Initial terminal width in columns (clamped to `>= 1`).
+    pub cols: u16,
+    /// Initial terminal height in rows (clamped to `>= 1`).
+    pub rows: u16,
+    /// Optional shared [`ProcessJob`] container. When `None`, the pane owns a dedicated
+    /// [`ProcessJob`] terminated on [`PtyPane::kill`] / drop. When `Some`, the child is assigned
+    /// to the shared job without terminating sibling processes when a single pane closes.
+    pub job: Option<Arc<ProcessJob>>,
+    /// Whether the reader thread synchronously answers terminal queries (`\x1b[6n`, `\x1b[c`,
+    /// `\x1b[0c`, `\x1b[?2026$p`) using live `vt100` cursor state.
+    pub reply_queries: bool,
+    /// Scrollback buffer depth retained by the embedded `vt100::Parser`.
+    pub scrollback_len: usize,
+    /// Capacity of the raw-byte `tokio::sync::broadcast` channel.
+    pub broadcast_capacity: usize,
+}
+
+impl PtyPaneConfig {
+    /// Construct a default configuration running `program` directly in `cwd`.
+    pub fn new(program: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: cwd.into(),
+            env: BTreeMap::new(),
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            job: None,
+            reply_queries: true,
+            scrollback_len: DEFAULT_SCROLLBACK_LEN,
+            broadcast_capacity: DEFAULT_BROADCAST_CAPACITY,
+        }
+    }
+}
+
+/// Terminal exit status reported by [`PtyPane::try_wait`] and [`PtyPane::wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyExitStatus {
+    /// Process exit code, if reported by the OS.
+    pub exit_code: Option<i32>,
+    /// Whether termination was triggered by [`PtyPane::kill`] or pane drop.
+    pub killed: bool,
+}
+
+/// Live pseudo-terminal pane backed by `portable-pty`, `vt100::Parser`, raw byte broadcast, and
+/// [`ProcessJob`] containment.
+pub struct PtyPane {
+    pid: Option<u32>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    broadcast_tx: broadcast::Sender<Vec<u8>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    owned_job: Mutex<Option<ProcessJob>>,
+    /// Retains a reference to a caller-supplied shared job for the pane's lifetime without
+    /// terminating sibling processes when this pane closes.
+    _shared_job: Option<Arc<ProcessJob>>,
+    killed: Arc<AtomicBool>,
+    exit_rx: watch::Receiver<Option<PtyExitStatus>>,
+}
+
+impl PtyPane {
+    /// Spawn a new interactive PTY pane directly executing `config.program` with `config.args`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pseudo-terminal, process containment job, child process, or reader
+    /// threads cannot be initialized.
+    pub fn spawn(config: PtyPaneConfig) -> Result<Self> {
+        let cols = config.cols.max(1);
+        let rows = config.rows.max(1);
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+
+        let resolved = resolve_program(&config.program, &config.cwd);
+        let mut cmd = CommandBuilder::new(resolved);
+        cmd.args(&config.args);
+        cmd.cwd(&config.cwd);
+        let mut has_term = false;
+        for (k, v) in &config.env {
+            if k.eq_ignore_ascii_case("TERM") {
+                has_term = true;
+            }
+            cmd.env(k, v);
+        }
+        if !has_term {
+            cmd.env("TERM", "xterm-256color");
+        }
+
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(|e| pty_error("open pseudo-terminal", e))?;
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| pty_error(&format!("spawn `{}` on a pty", config.program), e))?;
+        drop(pair.slave);
+
+        let pid = child.process_id();
+        let killer = child.clone_killer();
+        let (owned_job, shared_job) = contain_child(child.as_mut(), config.job)?;
+
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| pty_error("clone pty reader", e))?;
+        let raw_writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| pty_error("take pty writer", e))?;
+
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let writer = Arc::new(Mutex::new(Some(raw_writer)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            rows,
+            cols,
+            config.scrollback_len,
+        )));
+        let (broadcast_tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let terminated = Arc::new(AtomicBool::new(false));
+
+        let reader_thread = spawn_thread("hrn-pty-pane-read", {
+            let parser = Arc::clone(&parser);
+            let writer = Arc::clone(&writer);
+            let broadcast_tx = broadcast_tx.clone();
+            let reply_queries = config.reply_queries;
+            move || read_loop(reader, &parser, &writer, &broadcast_tx, reply_queries)
+        })?;
+
+        spawn_thread("hrn-pty-pane-wait", {
+            let master = Arc::clone(&master);
+            let writer = Arc::clone(&writer);
+            let terminated = Arc::clone(&terminated);
+            move || {
+                let exit_code = child
+                    .wait()
+                    .ok()
+                    .and_then(|status| i32::try_from(status.exit_code()).ok());
+                std::thread::sleep(FLUSH_GRACE);
+                *lock(&writer) = None;
+                *lock(&master) = None;
+                let _ = reader_thread.join();
+                let status = PtyExitStatus {
+                    exit_code,
+                    killed: terminated.load(Ordering::Acquire),
+                };
+                let _ = exit_tx.send(Some(status));
+            }
+        })?;
+
+        Ok(Self {
+            pid,
+            master,
+            writer,
+            parser,
+            broadcast_tx,
+            killer: Mutex::new(killer),
+            owned_job: Mutex::new(owned_job),
+            _shared_job: shared_job,
+            killed: terminated,
+            exit_rx,
+        })
+    }
+
+    /// Subscribe to the raw unmodified PTY output byte stream (ideal for `xterm.js` or relays).
+    pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.broadcast_tx.subscribe()
+    }
+
+    /// Write raw input bytes to the PTY and flush immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PTY writer is already closed or writing fails.
+    pub fn write_input(&self, data: &[u8]) -> Result<()> {
+        let mut guard = lock(&self.writer);
+        let Some(writer) = guard.as_mut() else {
+            return Err(HrnError::Io("pty pane input is closed".to_owned()));
+        };
+        writer
+            .write_all(data)
+            .and_then(|()| writer.flush())
+            .map_err(|e| pty_error("write pty input", e))
+    }
+
+    /// Write `text` wrapped in ANSI bracketed paste delimiters (`\x1b[200~` ... `\x1b[201~`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PTY writer is closed or writing fails.
+    pub fn write_bracketed_paste(&self, text: &str) -> Result<()> {
+        let mut payload = Vec::with_capacity(
+            BRACKETED_PASTE_START.len() + text.len() + BRACKETED_PASTE_END.len(),
+        );
+        payload.extend_from_slice(BRACKETED_PASTE_START);
+        payload.extend_from_slice(text.as_bytes());
+        payload.extend_from_slice(BRACKETED_PASTE_END);
+        self.write_input(&payload)
+    }
+
+    /// Dynamically resize both the underlying PTY and the embedded `vt100` terminal screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resizing the underlying PTY fails.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if let Some(master) = lock(&self.master).as_ref() {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| pty_error("resize pty", e))?;
+        }
+        lock(&self.parser).set_size(rows, cols);
+        Ok(())
+    }
+
+    /// Render the current visible screen text from the embedded `vt100` emulator.
+    pub fn screen_text(&self) -> String {
+        self.with_screen(vt100::Screen::contents)
+    }
+
+    /// Current 0-based `(row, col)` cursor position tracked by the embedded `vt100` emulator.
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.with_screen(vt100::Screen::cursor_position)
+    }
+
+    /// Current terminal dimensions as `(cols, rows)`.
+    pub fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.with_screen(vt100::Screen::size);
+        (cols, rows)
+    }
+
+    /// Inspect the embedded `vt100::Screen` under the parser lock.
+    pub fn with_screen<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> R {
+        let guard = lock(&self.parser);
+        f(guard.screen())
+    }
+
+    /// Child process ID reported by the PTY backend, if available.
+    pub const fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Whether the child process has not yet exited and flushed.
+    pub fn is_alive(&self) -> bool {
+        self.try_wait().is_none()
+    }
+
+    /// Non-blocking check for child termination. Returns `None` while still running.
+    pub fn try_wait(&self) -> Option<PtyExitStatus> {
+        *self.exit_rx.borrow()
+    }
+
+    /// Wait asynchronously until the child process exits and all trailing PTY bytes have drained.
+    pub async fn wait(&self) -> PtyExitStatus {
+        let mut rx = self.exit_rx.clone();
+        loop {
+            if let Some(status) = *rx.borrow_and_update() {
+                return status;
+            }
+            if rx.changed().await.is_err() {
+                return PtyExitStatus {
+                    exit_code: None,
+                    killed: self.killed.load(Ordering::Acquire),
+                };
+            }
+        }
+    }
+
+    /// Terminate this pane's child process (and its dedicated [`ProcessJob`], if owned).
+    ///
+    /// Safe to call multiple times or after the child has already exited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if the OS refuses to terminate a still-running child process.
+    pub fn kill(&self) -> Result<()> {
+        if !self.is_alive() {
+            return Ok(());
+        }
+        self.killed.store(true, Ordering::Release);
+        let had_owned_job = if let Some(job) = lock(&self.owned_job).take() {
+            let _ = job.terminate();
+            true
+        } else {
+            false
+        };
+        #[cfg(windows)]
+        {
+            if !had_owned_job && let Some(pid) = self.pid {
+                crate::process_job::terminate_windows_pid_tree(pid);
+            }
+            // Note: `portable-pty` 0.9.0's `WinChildKiller::kill` has an inverted Win32
+            // `TerminateProcess` check (`if res != 0 { Err(last_os_error()) } else { Ok(()) }`),
+            // so a successful kill returns a stale thread-local error. Issue it as a fallback
+            // without trusting its `Result`.
+            let _ = lock(&self.killer).kill();
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            match lock(&self.killer).kill() {
+                Ok(()) => Ok(()),
+                Err(_) if had_owned_job || !self.is_alive() => Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(3) =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(pty_error("kill pty child", err)),
+            }
+        }
+    }
+}
+
+impl Drop for PtyPane {
+    fn drop(&mut self) {
+        if self.is_alive() {
+            let _ = self.kill();
+        }
+        *lock(&self.writer) = None;
+        *lock(&self.master) = None;
+    }
+}
+
+fn pty_error(what: &str, err: impl std::fmt::Display) -> HrnError {
+    HrnError::Io(format!("{what}: {err}"))
+}
+
+fn spawn_thread(
+    name: &str,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(body)
+        .map_err(|e| pty_error(&format!("start {name} thread"), e))
+}
+
+fn assign_child_to_job(child: &mut (dyn Child + Send + Sync), job: &ProcessJob) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let handle: std::os::windows::io::RawHandle = child.as_raw_handle().ok_or_else(|| {
+            let _ = child.kill();
+            HrnError::Io("pty child exposes no process handle".to_owned())
+        })?;
+        match job.assign_raw_handle(handle) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    Ok(false)
+                } else {
+                    let _ = child.kill();
+                    Err(pty_error("assign pty process to job", err))
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(pid) = child.process_id() {
+            let _ = job.assign_pid(pid);
+        }
+        Ok(true)
+    }
+}
+
+fn contain_child(
+    child: &mut (dyn Child + Send + Sync),
+    shared: Option<Arc<ProcessJob>>,
+) -> Result<(Option<ProcessJob>, Option<Arc<ProcessJob>>)> {
+    if let Some(job) = shared {
+        let assigned = assign_child_to_job(child, &job)?;
+        // Best-effort nested per-pane job so killing one pane tears down its entire child tree
+        // without terminating sibling panes in `shared`. On environments that disallow nested
+        // jobs, fall back cleanly to `None` (handled by PID-tree teardown in `PtyPane::kill`).
+        let nested = if assigned {
+            ProcessJob::new().ok().and_then(|pane_job| {
+                #[cfg(windows)]
+                {
+                    child
+                        .as_raw_handle()
+                        .and_then(|h| pane_job.assign_raw_handle(h).ok())
+                        .map(|()| pane_job)
+                }
+                #[cfg(not(windows))]
+                {
+                    child
+                        .process_id()
+                        .and_then(|pid| pane_job.assign_pid(pid).ok())
+                        .map(|()| pane_job)
+                }
+            })
+        } else {
+            None
+        };
+        return Ok((nested, Some(job)));
+    }
+    let job = ProcessJob::new().map_err(|e| {
+        let _ = child.kill();
+        pty_error("create pty process job", e)
+    })?;
+    let assigned = assign_child_to_job(child, &job)?;
+    Ok((assigned.then_some(job), None))
+}
+
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    parser: &Mutex<vt100::Parser>,
+    writer: &Mutex<Option<Box<dyn Write + Send>>>,
+    broadcast_tx: &broadcast::Sender<Vec<u8>>,
+    reply_queries: bool,
+) {
+    let mut scanner = TerminalQueryScanner::new();
+    let mut raw = [0u8; 4096];
+    loop {
+        match reader.read(&mut raw) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = raw.get(..n).unwrap_or_default();
+                let replies = {
+                    let mut guard = lock(parser);
+                    if reply_queries && (scanner.in_escape() || chunk.contains(&0x1B)) {
+                        for &byte in chunk {
+                            guard.process(&[byte]);
+                            scanner.feed_byte_with_cursor(byte, || {
+                                let (row, col) = guard.screen().cursor_position();
+                                (row.saturating_add(1), col.saturating_add(1))
+                            });
+                        }
+                        scanner.take_replies()
+                    } else {
+                        guard.process(chunk);
+                        Vec::new()
+                    }
+                };
+                if !replies.is_empty()
+                    && let Some(input) = lock(writer).as_mut()
+                {
+                    let _ = input.write_all(&replies).and_then(|()| input.flush());
+                }
+                let _ = broadcast_tx.send(chunk.to_vec());
+            }
+            // The PTY closing mid-read surfaces as BrokenPipe on Windows and EIO (5) on Linux.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(err) if err.raw_os_error() == Some(5) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn echo_config(token: &str) -> PtyPaneConfig {
+        #[cfg(windows)]
+        let mut cfg = {
+            let mut c = PtyPaneConfig::new("cmd", std::env::temp_dir());
+            c.args = vec!["/C".to_owned(), format!("echo {token}")];
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cfg = {
+            let mut c = PtyPaneConfig::new("sh", std::env::temp_dir());
+            c.args = vec!["-c".to_owned(), format!("printf '%s\\n' '{token}'")];
+            c
+        };
+        cfg.cols = 100;
+        cfg.rows = 30;
+        cfg
+    }
+
+    fn sleeper_config(ready_token: &str) -> PtyPaneConfig {
+        #[cfg(windows)]
+        let cfg = {
+            let mut c = PtyPaneConfig::new("cmd", std::env::temp_dir());
+            c.args = vec![
+                "/C".to_owned(),
+                format!("echo {ready_token} & ping -n 30 127.0.0.1 >NUL"),
+            ];
+            c
+        };
+        #[cfg(not(windows))]
+        let cfg = {
+            let mut c = PtyPaneConfig::new("sh", std::env::temp_dir());
+            c.args = vec![
+                "-c".to_owned(),
+                format!("printf '%s\\n' '{ready_token}'; sleep 30"),
+            ];
+            c
+        };
+        cfg
+    }
+
+    #[tokio::test]
+    async fn spawns_direct_command_captures_output_and_exits_cleanly() {
+        let pane = PtyPane::spawn(echo_config("PTY_PANE_OK")).expect("spawn pane");
+        assert_eq!(pane.size(), (100, 30));
+        let mut rx = pane.subscribe();
+        let mut raw_stream = Vec::new();
+        let drain = tokio::spawn(async move {
+            while let Ok(chunk) = rx.recv().await {
+                raw_stream.extend_from_slice(&chunk);
+            }
+            raw_stream
+        });
+
+        let status = tokio::time::timeout(Duration::from_secs(15), pane.wait())
+            .await
+            .expect("pane should finish promptly");
+        assert_eq!(status.exit_code, Some(0));
+        assert!(!status.killed);
+        assert!(!pane.is_alive());
+        assert_eq!(pane.try_wait(), Some(status));
+
+        let screen = pane.screen_text();
+        assert!(
+            screen.contains("PTY_PANE_OK"),
+            "screen text should include echoed output: {screen:?}"
+        );
+        // Ensure raw broadcast captured bytes as well (if subscribed before flush completed).
+        drop(pane);
+        let raw = drain.await.expect("join drain");
+        let raw_text = String::from_utf8_lossy(&raw);
+        assert!(
+            screen.contains("PTY_PANE_OK") || raw_text.contains("PTY_PANE_OK"),
+            "expected output in screen or broadcast"
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_updates_vt100_dimensions_and_kill_terminates_cleanly() {
+        let shared_job = Arc::new(ProcessJob::new().expect("shared job"));
+        let mut cfg = sleeper_config("PANE_READY");
+        cfg.job = Some(Arc::clone(&shared_job));
+        let pane = PtyPane::spawn(cfg).expect("spawn sleeper pane");
+        assert!(pane.pid().is_some());
+
+        // Wait until the pane outputs its readiness marker.
+        let mut rx = pane.subscribe();
+        let wait_ready = async {
+            while !pane.screen_text().contains("PANE_READY") {
+                if !pane.is_alive() {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), wait_ready)
+            .await
+            .expect("sleeper pane should become ready");
+        assert!(pane.screen_text().contains("PANE_READY"));
+
+        // Dynamic resize updates both PTY and vt100 screen.
+        pane.resize(132, 43).expect("resize pane");
+        assert_eq!(pane.size(), (132, 43));
+        let _ = pane.cursor_position();
+
+        // Bracketed paste helper succeeds while alive.
+        pane.write_bracketed_paste("hello").expect("paste");
+
+        // Kill terminates only this pane without closing the shared ProcessJob.
+        let started = Instant::now();
+        pane.kill().expect("kill pane");
+        let status = tokio::time::timeout(Duration::from_secs(15), pane.wait())
+            .await
+            .expect("killed pane should exit promptly");
+        assert!(status.killed);
+        assert!(!pane.is_alive());
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(
+            shared_job.is_active(),
+            "killing one pane must not terminate a shared ProcessJob"
+        );
+    }
+}

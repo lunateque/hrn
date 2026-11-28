@@ -314,7 +314,7 @@ impl McpResources {
             return Ok((server.to_owned(), inner.to_owned()));
         }
         Err(HrnError::Tool(format!(
-            "MCP resource `{uri}` not found; read `mcp://` to list advertised resources"
+            "MCP resource `{uri}` not found; run `/mcp resources` to list advertised resources"
         )))
     }
 }

@@ -1138,8 +1138,8 @@ impl GrantCache {
         }
     }
 
-    /// Register a callback invoked whenever [`Self::clear`] runs (e.g. to clear `cfg://` session
-    /// grants alongside `/forget-approvals`).
+    /// Register a callback invoked whenever [`Self::clear`] runs (e.g. alongside
+    /// `/forget-approvals`).
     pub fn register_on_clear(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.on_clear
             .lock()
@@ -1384,7 +1384,6 @@ impl GrantCache {
 // ===== merged from approvals_path.rs =====
 // Path/selector normalization, target extraction, and restricted-folder matching for approvals.
 
-use crate::eval_support::extract_eval_load_targets;
 use crate::scope::{extract_patch_paths, hashline_paths, lexical_normalize};
 
 const PATH_ARG_KEYS: [&str; 10] = [
@@ -1699,13 +1698,6 @@ pub fn extract_targets(tool_name: &str, args: &Value) -> Vec<String> {
     };
     if tool_name == "bash" {
         return out;
-    }
-    if tool_name == "eval"
-        && let Some(code) = args.get("code").and_then(Value::as_str)
-    {
-        for target in extract_eval_load_targets(code) {
-            push(&target);
-        }
     }
     if tool_name == "edit" {
         if let Some(input) = args.get("input").and_then(Value::as_str) {

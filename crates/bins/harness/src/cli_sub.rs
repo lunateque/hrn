@@ -13,7 +13,7 @@ pub(crate) enum UsageCommand {
 /// Arguments of `hrn dry-balance`.
 #[derive(Debug, Args)]
 pub(crate) struct DryBalanceArgs {
-    /// Optional subscription provider to simulate (`claude` or `chatgpt`); omit for all stored.
+    /// Optional subscription provider to simulate (`claude`, `chatgpt`, or `kimi-code`); omit for all stored.
     pub(crate) provider: Option<String>,
     /// Number of synthetic sessions to distribute through the account pool (default 100).
     #[arg(long, default_value_t = 100, value_name = "N")]
@@ -124,6 +124,7 @@ pub(crate) enum McpCommand {
 }
 
 /// Arguments of `hrn share`.
+#[cfg(feature = "collab")]
 #[derive(Debug, Args)]
 pub(crate) struct ShareArgs {
     /// Session id or unique id prefix (omit to share the latest session in cwd).
@@ -134,6 +135,7 @@ pub(crate) struct ShareArgs {
 }
 
 /// Arguments of `hrn join`.
+#[cfg(feature = "collab")]
 #[derive(Debug, Args)]
 pub(crate) struct JoinArgs {
     /// Collab room link (`<relay>/r/<room>#<key>[.<write_token>]` or `<room>.<key>[.<write_token>]`).
@@ -158,14 +160,12 @@ pub(crate) enum ImportSourceArg {
     Claude,
     /// Codex CLI (`~/.codex`).
     Codex,
-    /// OMP (`~/.omp/agent`).
-    Omp,
 }
 
-/// Arguments of `hrn sessions import <claude|codex|omp>`.
+/// Arguments of `hrn sessions import <claude|codex>`.
 #[derive(Debug, Args)]
 pub(crate) struct ImportArgs {
-    /// Source harness (`claude`, `codex`, or `omp`).
+    /// Source harness (`claude` or `codex`).
     #[arg(value_enum)]
     pub(crate) source: ImportSourceArg,
     /// Import the most recently updated session from the source.
@@ -174,40 +174,9 @@ pub(crate) struct ImportArgs {
     /// Source session id or unique prefix to import.
     #[arg(long, value_name = "SOURCE_ID", conflicts_with = "latest")]
     pub(crate) id: Option<String>,
-    /// Override source root directory (defaults to `~/.claude`, `~/.codex`, or `~/.omp/agent`).
+    /// Override source root directory (defaults to `~/.claude` or `~/.codex`).
     #[arg(long, value_name = "PATH")]
     pub(crate) dir: Option<PathBuf>,
-}
-
-/// `hrn providers <command>`.
-#[derive(Debug, Subcommand)]
-pub(crate) enum ProvidersCommand {
-    /// Import providers, model roles, and compatible settings from an external harness.
-    Import(ProvidersImportArgs),
-}
-
-/// External provider config source for `hrn providers import`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ProvidersImportSource {
-    /// OMP (`~/.omp/agent/models.yml`, `config.yml`, `.env`, `auth-gateway-tokens/`).
-    Omp,
-}
-
-/// Arguments of `hrn providers import omp [--dir <path>] [--dry-run] [--force]`.
-#[derive(Debug, Args)]
-pub(crate) struct ProvidersImportArgs {
-    /// Source harness (`omp`).
-    #[arg(value_enum)]
-    pub(crate) source: ProvidersImportSource,
-    /// Override source OMP agent directory (defaults to `$OMP_CODING_AGENT_DIR` or `~/.omp/agent`).
-    #[arg(long, value_name = "PATH")]
-    pub(crate) dir: Option<PathBuf>,
-    /// Preview imported providers, roles, and settings without writing any files.
-    #[arg(long)]
-    pub(crate) dry_run: bool,
-    /// Overwrite existing providers, tokens, env keys, and config keys in `~/.harness/`.
-    #[arg(long)]
-    pub(crate) force: bool,
 }
 
 /// Arguments of `hrn sessions export`.

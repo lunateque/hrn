@@ -1,4 +1,4 @@
-//! Built-in `omp`-style subagent profiles (`scout` / alias `explore`, `task`,
+//! Built-in subagent profiles (`scout` / alias `explore`, `task`,
 //! `sonic` / alias `quick_task`, `plan`, `reviewer`, `security-reviewer`) and auto-discovery
 //! of custom `agents/*.md` profiles across global and project directories.
 
@@ -14,10 +14,6 @@ use std::path::Path;
 /// Named profile configuring a subagent's role, tools, model, thinking effort, spawning policy,
 /// structured output schema, and step budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors omp agent frontmatter boolean switches (read_only, blocking, structured, prewalk)"
-)]
 pub struct SubagentProfile {
     /// Canonical profile name (`scout`, `task`, `sonic`, `plan`, `reviewer`, `security-reviewer`,
     /// or custom `<name>.md`).
@@ -53,8 +49,6 @@ pub struct SubagentProfile {
     pub structured: bool,
     /// Optional override enabling/disabling the passive advisor for this subagent.
     pub advisor: Option<bool>,
-    /// Metadata flag noting that `prewalk` frontmatter was parsed and ignored (documented divergence).
-    pub prewalk_ignored: bool,
     /// Discovery layer where this profile came from.
     pub source: DiscoverySource,
 }
@@ -129,8 +123,8 @@ const BUILTIN_PROFILES: &[BuiltinSpec] = &[
     },
 ];
 
-/// Built-in default subagent profiles matching `omp`'s bundled agent set (`scout` with alias
-/// `explore`, `task`, `sonic` with alias `quick_task`, `plan`, `reviewer`, `security-reviewer`).
+/// Built-in default subagent profiles (`scout` with alias `explore`, `task`, `sonic` with alias
+/// `quick_task`, `plan`, `reviewer`, `security-reviewer`).
 pub fn default_subagent_profiles() -> BTreeMap<String, SubagentProfile> {
     BUILTIN_PROFILES
         .iter()
@@ -153,7 +147,6 @@ pub fn default_subagent_profiles() -> BTreeMap<String, SubagentProfile> {
                     blocking: false,
                     structured: false,
                     advisor: None,
-                    prewalk_ignored: false,
                     source: DiscoverySource::BuiltIn,
                 },
             )
@@ -191,27 +184,13 @@ pub fn available_profile_names(profiles: &BTreeMap<String, SubagentProfile>) -> 
         .collect()
 }
 
-/// Normalize `omp` tool names to `hrn` ones: `hrn` names its tools after omp's, so only `find`
-/// (omp's file finder) differs.
-fn normalize_tool_name(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "find" => "glob".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-/// Normalize `omp` model shorthands (`pi/smol` -> `fast`, `pi/slow` -> `plan`, `pi/default` -> none).
-fn normalize_model_ref(raw: &str) -> Option<String> {
+/// Parse the primary model selector from a front-matter `model:` field (`default` inherits parent).
+fn parse_model_ref(raw: &str) -> Option<String> {
     let first = raw.split(',').next().map(str::trim).unwrap_or_default();
-    if first.is_empty() {
+    if first.is_empty() || first.eq_ignore_ascii_case("default") {
         return None;
     }
-    match first.to_ascii_lowercase().as_str() {
-        "pi/smol" => Some("fast".to_owned()),
-        "pi/slow" => Some("plan".to_owned()),
-        "pi/default" | "default" => None,
-        _ => Some(first.to_owned()),
-    }
+    Some(first.to_owned())
 }
 
 fn parse_bool_field(path: &Path, key: &str, raw: Option<&str>) -> Result<bool> {
@@ -314,8 +293,8 @@ fn parse_output_field(path: &Path, fm: &FrontMatter) -> Result<Option<Value>> {
 }
 
 /// Load built-in profiles merged with auto-discovered `*.md` profiles across global
-/// (`~/.agents`, `~/.agent`, `~/.codex`, `~/.claude`, `~/.omp/agent`, `~/.harness`) and project
-/// (`.claude`, `.agent`, `.omp`, `.harness`) `agents/` directories (later wins).
+/// (`~/.agents`, `~/.agent`, `~/.codex`, `~/.claude`, `~/.harness`) and project
+/// (`.claude`, `.agent`, `.harness`) `agents/` directories (later wins).
 ///
 /// # Errors
 /// Propagates unreadable directories/files or invalid typed front-matter values.
@@ -359,23 +338,24 @@ fn parse_profile_file(
     let read_only = parse_bool_field(path, "read_only", fm.get("read_only"))?;
     let thinking = parse_thinking_field(path, fm.get_any(&["thinking", "thinking_level"]))?;
     let max_steps = parse_max_steps_field(path, fm.get("max_steps"))?;
-    let model = fm.get("model").and_then(normalize_model_ref);
+    let model = fm.get("model").and_then(parse_model_ref);
     let tools: Vec<String> = fm
         .get_list(&["tools"])
         .into_iter()
-        .map(|t| normalize_tool_name(&t))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
         .collect();
     let deny_tools: Vec<String> = fm
         .get_list(&["deny_tools", "disallowed_tools"])
         .into_iter()
-        .map(|t| normalize_tool_name(&t))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
         .collect();
     let spawns = parse_spawns_field(&fm);
     let output = parse_output_field(path, &fm)?;
     let blocking = parse_bool_field(path, "blocking", fm.get("blocking"))?;
     let structured = parse_bool_field(path, "structured", fm.get("structured"))?;
     let advisor = parse_optional_bool_field(path, "advisor", fm.get("advisor"))?;
-    let prewalk_ignored = fm.has_any(&["prewalk"]);
     let aliases = fm
         .get_list(&["aliases"])
         .into_iter()
@@ -406,7 +386,6 @@ fn parse_profile_file(
         blocking,
         structured,
         advisor,
-        prewalk_ignored,
         source,
     })
 }
@@ -489,17 +468,13 @@ fn profile_line(profile: &SubagentProfile) -> String {
 const MAX_CATALOG_CUSTOM: usize = 16;
 
 #[cfg(test)]
-#[path = "profiles_omp_tests.rs"]
-mod omp_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::MemFs;
     use serde_json::json;
 
     #[test]
-    fn built_in_profiles_match_omp_roles() {
+    fn built_in_profiles_cover_default_roles() {
         let profiles = default_subagent_profiles();
         for name in [
             "scout",
@@ -540,12 +515,12 @@ mod tests {
         let fs = MemFs::default()
             .with_home("/home/u")
             .with(
-                "/home/u/.omp/agent/agents/auditor.md",
-                "---\ndescription: Global auditor\nmodel: pi/slow\nthinking-level: high\ntools: read, grep\n---\nGlobal body.",
+                "/home/u/.claude/agents/auditor.md",
+                "---\ndescription: Global auditor\nmodel: plan\nthinking-level: high\ntools: read, grep\n---\nGlobal body.",
             )
             .with(
                 "/ws/.agent/agents/auditor.md",
-                "---\ndescription: Project auditor\nread_only: true\nmodel: strong\nthinking: xhigh\nmax_steps: 12\ntools:\n  - read\n  - find\ndeny-tools: [bash]\nspawns: [scout, reviewer]\noutput: {\"type\":\"object\",\"required\":[\"ok\"]}\nblocking: true\nstructured: true\nadvisor: false\nprewalk:\n  into: @smol\n---\nAudit the change.",
+                "---\ndescription: Project auditor\nread_only: true\nmodel: strong\nthinking: xhigh\nmax_steps: 12\ntools:\n  - read\n  - glob\ndeny-tools: [bash]\nspawns: [scout, reviewer]\noutput: {\"type\":\"object\",\"required\":[\"ok\"]}\nblocking: true\nstructured: true\nadvisor: false\n---\nAudit the change.",
             )
             .with(
                 "/ws/.agent/agents/plain.md",
@@ -571,7 +546,6 @@ mod tests {
         assert!(auditor.blocking);
         assert!(auditor.structured);
         assert_eq!(auditor.advisor, Some(false));
-        assert!(auditor.prewalk_ignored);
         assert_eq!(auditor.instructions, "Audit the change.");
         assert_eq!(auditor.source, DiscoverySource::Project(".agent".into()));
         assert!(!profiles.get("plain").expect("plain").read_only);
@@ -582,10 +556,8 @@ mod tests {
     }
 
     #[test]
-    fn omp_model_aliases_map_cleanly() {
-        assert_eq!(normalize_model_ref("pi/smol").as_deref(), Some("fast"));
-        assert_eq!(normalize_model_ref("pi/slow").as_deref(), Some("plan"));
-        assert_eq!(normalize_model_ref("pi/default"), None);
-        assert_eq!(normalize_model_ref("opus, sonnet").as_deref(), Some("opus"));
+    fn model_ref_picks_first_and_ignores_default() {
+        assert_eq!(parse_model_ref("default"), None);
+        assert_eq!(parse_model_ref("opus, sonnet").as_deref(), Some("opus"));
     }
 }

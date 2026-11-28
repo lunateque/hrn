@@ -14,10 +14,10 @@
 //!   beat the per-tree assignment) and the kernel closes its only handle when hrn goes away.
 //!   Per-tree jobs nest under it.
 
+use crate::process_job::ProcessJob;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, CommandWrapper};
 use std::io;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-use win32job::{ExtendedLimitInfo, Job};
 
 /// `CREATE_BREAKAWAY_FROM_JOB`: lets one spawn leave the hrn-wide job (see [`guard_process_tree`]).
 pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -28,12 +28,10 @@ pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 /// Call once, early in `main`. A spawn that must outlive hrn (a browser opened for a login) passes
 /// [`CREATE_BREAKAWAY_FROM_JOB`].
 pub fn guard_process_tree() -> io::Result<()> {
-    let mut limits = ExtendedLimitInfo::new();
-    limits.limit_kill_on_job_close().limit_breakaway_ok();
-    let job = Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
-    job.assign_current_process().map_err(io::Error::other)?;
+    let job = ProcessJob::new_with_breakaway()?;
+    job.assign_current_process()?;
     // Keep the handle open for the rest of the process lifetime; closing it would kill hrn itself.
-    let _kept_open = job.into_handle();
+    job.leak();
     Ok(())
 }
 
@@ -47,17 +45,15 @@ impl CommandWrapper for TreeJob {
         mut inner: Box<dyn ChildWrapper>,
         _core: &CommandWrap,
     ) -> io::Result<Box<dyn ChildWrapper>> {
-        let Some(process) = inner.process_handle().map(|h| h.as_raw_handle() as isize) else {
+        let Some(handle) = inner.process_handle().map(|h| h.as_raw_handle()) else {
             let _ = inner.start_kill();
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "spawned child exposes no Windows process handle",
             ));
         };
-        let mut limits = ExtendedLimitInfo::new();
-        limits.limit_kill_on_job_close();
-        let job = Job::create_with_limit_info(&limits).map_err(|e| kill_and(&mut *inner, e))?;
-        let job = match job.assign_process(process) {
+        let job = ProcessJob::new().map_err(|e| kill_and(&mut *inner, e))?;
+        let job = match job.assign_raw_handle(handle) {
             Ok(()) => Some(job),
             // A child that already exited (`cmd /c exit`) cannot be assigned and has no tree left
             // to track; anything else is a real failure.
@@ -71,9 +67,9 @@ impl CommandWrapper for TreeJob {
 }
 
 /// Kill the half-wrapped child and turn `err` into an `io::Error`.
-fn kill_and(child: &mut dyn ChildWrapper, err: win32job::JobError) -> io::Error {
+fn kill_and(child: &mut dyn ChildWrapper, err: io::Error) -> io::Error {
     let _ = child.start_kill();
-    io::Error::other(err)
+    err
 }
 
 /// A child whose whole process tree lives in `job`; dropping or killing it closes the job.
@@ -81,7 +77,7 @@ fn kill_and(child: &mut dyn ChildWrapper, err: win32job::JobError) -> io::Error 
 struct TreeChild {
     inner: Box<dyn ChildWrapper>,
     /// `None` once killed, or when the child had already exited at wrap time.
-    job: Option<Job>,
+    job: Option<ProcessJob>,
 }
 
 impl ChildWrapper for TreeChild {
@@ -97,7 +93,7 @@ impl ChildWrapper for TreeChild {
         let Self { inner, job } = *self;
         // Unwrapping must not kill the tree it just stopped tracking: leak the job handle.
         if let Some(job) = job {
-            let _ = job.into_handle();
+            job.leak();
         }
         inner
     }
@@ -109,10 +105,7 @@ impl ChildWrapper for TreeChild {
     /// Closing the kill-on-close job terminates the leader and every descendant.
     fn start_kill(&mut self) -> io::Result<()> {
         match self.job.take() {
-            Some(job) => {
-                drop(job);
-                Ok(())
-            }
+            Some(job) => job.terminate(),
             None => self.inner.start_kill(),
         }
     }

@@ -1,6 +1,6 @@
 //! `/remote` QR pairing overlay actions and live remote supervision handlers on [`App`].
 
-use super::{App, Task};
+use super::{App, Overlay, Task};
 use crate::port::RemoteCommandOutcome;
 use crate::remote_qr::{RemoteQrAction, RemoteQrOverlay};
 use crate::transcript::{Entry, Level, SteerState};
@@ -22,7 +22,7 @@ impl App {
     fn apply_remote_outcome(&mut self, outcome: hrn_kernel::Result<RemoteCommandOutcome>) {
         match outcome {
             Ok(RemoteCommandOutcome::Open(view)) => {
-                self.remote_qr = Some(RemoteQrOverlay::new(view));
+                self.open_overlay(Overlay::RemoteQr(Box::new(RemoteQrOverlay::new(view))));
             }
             Ok(RemoteCommandOutcome::Notice(msg)) => {
                 self.notice(Level::Info, msg);
@@ -33,38 +33,37 @@ impl App {
         }
     }
 
-    pub(super) fn remote_qr_key(&mut self, key: KeyEvent) -> bool {
-        let Some(overlay) = &mut self.remote_qr else {
-            return false;
+    pub(super) fn remote_qr_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::RemoteQr(overlay)) = &mut self.overlay else {
+            return;
         };
         match overlay.key(key) {
             RemoteQrAction::Stay => {}
             RemoteQrAction::Close => {
-                self.remote_qr = None;
+                self.close_overlay();
                 self.flash("remote running in background · /remote to show QR · /remote stop");
             }
             RemoteQrAction::Rotate(control) => match self.backend.remote_rotate(control) {
                 Ok(view) => {
-                    if let Some(qr) = &mut self.remote_qr {
+                    if let Some(Overlay::RemoteQr(qr)) = &mut self.overlay {
                         qr.set_view(view);
                     }
                     let label = if control { "control" } else { "view-only" };
                     self.flash(format!("fresh {label} QR minted"));
                 }
                 Err(err) => {
-                    self.remote_qr = None;
+                    self.close_overlay();
                     self.notice(Level::Error, err.to_string());
                 }
             },
             RemoteQrAction::Stop => {
-                self.remote_qr = None;
+                self.close_overlay();
                 match self.backend.remote_stop() {
                     Ok(msg) => self.notice(Level::Info, msg),
                     Err(err) => self.notice(Level::Error, err.to_string()),
                 }
             }
         }
-        true
     }
 
     /// Dispatch a prompt sent from a paired phone/browser without resolving host `@path` images

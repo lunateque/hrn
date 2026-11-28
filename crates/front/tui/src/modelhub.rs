@@ -1,8 +1,9 @@
 //! Searchable `/switch` (`Alt+P`) temporary model picker, tabbed `/model` (`Alt+M`) Roles &
 //! Models Hub, and `/modelpreset` picker state and key routing.
 
+use crate::list_util::keep_visible;
 use crate::modelhub_draw;
-use crate::modelhub_ops::{collect_providers, keep_visible, role_matches, score_model};
+use crate::modelhub_ops::{collect_providers, role_matches, score_model};
 use crate::port::{ModelInfo, RoleAssignment};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hrn_kernel::ThinkingLevel;

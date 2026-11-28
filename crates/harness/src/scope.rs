@@ -213,6 +213,10 @@ impl ScopeGuardHook {
 }
 
 impl HarnessHook for ScopeGuardHook {
+    fn inherit_in_subagent(&self) -> bool {
+        true
+    }
+
     fn before_llm(&self, messages: &mut Vec<Msg>) -> BoxFuture<Result> {
         let notice = self.format_system_notice();
         if let Some(first) = messages.first_mut()
@@ -403,13 +407,7 @@ pub(crate) fn lexical_normalize(path: &Path) -> Vec<String> {
     parts
 }
 
-pub(crate) fn eq_seg(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
+pub(crate) use hrn_kernel::eq_path_segment as eq_seg;
 
 fn strip_prefix_ci(target: &[String], base: &[String]) -> Option<String> {
     if target.len() < base.len() {
@@ -424,91 +422,7 @@ fn strip_prefix_ci(target: &[String], base: &[String]) -> Option<String> {
     Some(rest.join("/"))
 }
 
-/// Match a slash-normalized relative path against a glob pattern (`*`, `**`, `?`) or directory
-/// prefix (`crates/front/tui` matches `crates/front/tui/src/lib.rs`).
-pub fn path_matches_pattern(rel_path: &str, pattern: &str) -> bool {
-    let path_norm = rel_path.replace('\\', "/");
-    let path_trimmed = path_norm.trim_start_matches("./").trim_matches('/');
-    let glob_norm = pattern.replace('\\', "/");
-    let glob_trimmed = glob_norm.trim().trim_start_matches("./").trim_matches('/');
-    if glob_trimmed.is_empty() {
-        return false;
-    }
-    let path_segs: Vec<&str> = path_trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    let glob_segs: Vec<&str> = glob_trimmed.split('/').filter(|s| !s.is_empty()).collect();
-
-    if match_segments(&path_segs, &glob_segs) {
-        return true;
-    }
-    if !glob_trimmed.contains(['*', '?']) && path_segs.len() > glob_segs.len() {
-        return glob_segs
-            .iter()
-            .zip(path_segs.iter())
-            .all(|(p, s)| eq_seg(p, s));
-    }
-    false
-}
-
-fn match_segments(path: &[&str], pat: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            let rest_pat = pat.get(1..).unwrap_or_default();
-            if match_segments(path, rest_pat) {
-                return true;
-            }
-            if let Some(rest_path) = path.get(1..) {
-                return match_segments(rest_path, pat);
-            }
-            false
-        }
-        (Some(p), Some(s)) => {
-            wildcard_match(s, p)
-                && match_segments(
-                    path.get(1..).unwrap_or_default(),
-                    pat.get(1..).unwrap_or_default(),
-                )
-        }
-        _ => false,
-    }
-}
-
-fn wildcard_match(text: &str, pat: &str) -> bool {
-    let t: Vec<char> = if cfg!(windows) {
-        text.to_ascii_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
-    };
-    let p: Vec<char> = if cfg!(windows) {
-        pat.to_ascii_lowercase().chars().collect()
-    } else {
-        pat.chars().collect()
-    };
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < t.len() {
-        let tc = t.get(ti).copied();
-        let pc = p.get(pi).copied();
-        if pc == Some('*') {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if pc == Some('?') || (pc.is_some() && pc == tc) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while p.get(pi) == Some(&'*') {
-        pi += 1;
-    }
-    pi == p.len()
-}
+pub use hrn_kernel::path_matches_pattern;
 
 /// Whether a tool target `rel` (possibly a glob pattern or directory for `ast_edit`) matches or
 /// could overlap a `denied_paths` entry `pat`.

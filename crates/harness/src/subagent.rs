@@ -6,7 +6,6 @@
 use crate::agents::run as run_agent_job;
 use crate::agents::{AgentRecord, GuardSlot, JobStatus, LiveHandle, NewAgent, ReviveSpec};
 use crate::agents::{Job, JobIsolation};
-use crate::eval_support::{attach_dynamic_tools, build_job_prompts, resolve_child_thinking};
 use crate::join::join_all;
 use crate::registry::ToolRegistry;
 use crate::runtime::AgentRuntime;
@@ -49,68 +48,12 @@ impl SubagentTool {
         }
     }
 
-    /// Construct a `task` tool at explicit recursion `depth` (used by `eval` `agent()` spawns).
-    pub(crate) fn with_depth(runtime: AgentRuntime, depth: usize) -> Self {
-        Self {
-            runtime,
-            depth,
-            parent_profile: None,
-        }
-    }
-
     fn nested(runtime: AgentRuntime, depth: usize, parent_profile: SubagentProfile) -> Self {
         Self {
             runtime,
             depth,
             parent_profile: Some(parent_profile),
         }
-    }
-
-    /// Spawn a single asynchronous background subagent on behalf of an `eval` cell (`agent()`).
-    ///
-    /// Leaves the session inbox expectation active so unwaited handles auto-deliver their results;
-    /// callers that explicitly `.wait()` consume the inbox item on settlement.
-    ///
-    /// # Errors
-    /// Fails if recursion depth or concurrency limits are hit, arguments are invalid, or startup fails.
-    pub async fn spawn_eval_agent(
-        &self,
-        ctx: &ToolContext,
-        args: Value,
-    ) -> Result<Arc<AgentRecord>> {
-        let max_depth = self.runtime.task_config().max_recursion_depth;
-        if self.depth >= max_depth {
-            return Err(HrnError::Tool(format!(
-                "subagent recursion depth limit ({max_depth}) reached"
-            )));
-        }
-        let batch = prepare_call(&self.runtime, ctx, &args, self.parent_profile.as_ref())?;
-        let mut items = batch.items.into_iter();
-        let Some(prepared) = items.next() else {
-            return Err(HrnError::Tool(
-                "eval agent(): missing task specification".into(),
-            ));
-        };
-        if items.next().is_some() {
-            return Err(HrnError::Tool(
-                "eval agent(): spawns one agent per call".into(),
-            ));
-        }
-        let parent = self
-            .runtime
-            .store
-            .get_session(&ctx.session_id)?
-            .ok_or_else(|| {
-                HrnError::Store(format!("unknown parent session `{}`", ctx.session_id))
-            })?;
-        let launch = Launch {
-            runtime: &self.runtime,
-            ctx,
-            depth: self.depth,
-            parent: &parent,
-            context: batch.context.as_deref(),
-        };
-        launch.start_async_record(prepared).await
     }
 }
 
@@ -179,7 +122,6 @@ enum Started {
     Running {
         id: String,
         profile: String,
-        record: Arc<AgentRecord>,
     },
     Sync {
         record: Arc<AgentRecord>,
@@ -199,19 +141,12 @@ struct Launch<'a> {
 
 impl Launch<'_> {
     /// Register, set up (including worktree isolation if requested), and spawn or stage one agent.
-    async fn start(&self, p: Prepared) -> Result<Started> {
+    async fn start(&self, p: PreparedSubagentItem) -> Result<Started> {
         let sync = !self.runtime.task_config().async_mode || p.profile.blocking;
         self.start_inner(p, sync).await
     }
 
-    async fn start_async_record(&self, p: Prepared) -> Result<Arc<AgentRecord>> {
-        match self.start_inner(p, false).await? {
-            Started::Running { record, .. } | Started::Sync { record, .. } => Ok(record),
-            Started::Refused(why) => Err(HrnError::Tool(why)),
-        }
-    }
-
-    async fn start_inner(&self, p: Prepared, sync: bool) -> Result<Started> {
+    async fn start_inner(&self, p: PreparedSubagentItem, sync: bool) -> Result<Started> {
         let agents = self.runtime.agents();
         agents.attach_host(self.runtime);
         let max_concurrency = self.runtime.task_config().max_concurrency;
@@ -266,13 +201,12 @@ impl Launch<'_> {
         Ok(Started::Running {
             id: record.id.clone(),
             profile: record.profile.clone(),
-            record,
         })
     }
 
     async fn prepare_isolation(
         &self,
-        p: &Prepared,
+        p: &PreparedSubagentItem,
         record: &AgentRecord,
     ) -> Result<(std::path::PathBuf, Option<JobIsolation>)> {
         if !p.isolated {
@@ -298,7 +232,7 @@ impl Launch<'_> {
 
     async fn prepare_job(
         &self,
-        p: Prepared,
+        p: PreparedSubagentItem,
         record: &AgentRecord,
         slot: &GuardSlot,
     ) -> Result<Job> {
@@ -309,15 +243,6 @@ impl Launch<'_> {
         if p.output_schema.is_some() && child_tools.get("yield").is_none() {
             child_tools.register(Arc::new(YieldTool));
         }
-        attach_dynamic_tools(
-            self.runtime,
-            &self.ctx.session_id,
-            &profile,
-            &p.scope,
-            plan_mode,
-            &p.tools,
-            &mut child_tools,
-        )?;
 
         let mut child_runtime = self.runtime.with_tools(child_tools).as_subagent();
         if profile.advisor != Some(true) {
@@ -470,10 +395,7 @@ impl Tool for SubagentTool {
         ToolSpec {
             name: TOOL_NAME.to_owned(),
             description: DESCRIPTION.to_owned(),
-            parameters: build_spec_parameters(
-                self.runtime.task_config(),
-                self.runtime.dynamic_tools().is_some(),
-            ),
+            parameters: build_spec_parameters(self.runtime.task_config()),
         }
     }
 
@@ -530,7 +452,7 @@ impl Tool for SubagentTool {
                     "subagent recursion depth limit ({max_depth}) reached"
                 )));
             }
-            let batch = prepare_call(&runtime, &ctx, &args, parent_profile.as_ref())?;
+            let batch = prepare_subagent_batch(&runtime, &ctx, &args, parent_profile.as_ref())?;
             let parent = runtime.store.get_session(&ctx.session_id)?.ok_or_else(|| {
                 HrnError::Store(format!("unknown parent session `{}`", ctx.session_id))
             })?;
@@ -549,7 +471,7 @@ impl Tool for SubagentTool {
                 notes.append(&mut p.warnings);
                 let label = p.name.clone().unwrap_or_else(|| p.profile.name.clone());
                 match launch.start(p).await {
-                    Ok(Started::Running { id, profile, .. }) => async_started.push((id, profile)),
+                    Ok(Started::Running { id, profile }) => async_started.push((id, profile)),
                     Ok(Started::Sync { record, job }) => {
                         sync_records.push(record);
                         sync_futs.push(Box::pin(run_agent_job(*job)));
@@ -583,8 +505,11 @@ use hrn_kernel::{LevelSuffix, ThinkingLevel, split_level_suffix};
 use std::collections::BTreeMap;
 
 /// One validated `task` item ready to launch.
-pub(crate) struct Prepared {
+#[derive(Clone, Debug)]
+pub struct PreparedSubagentItem {
+    /// Optional user-chosen unique agent name.
     pub name: Option<String>,
+    /// Primary task prompt text (or step summary when `steps` is non-empty).
     pub task: String,
     /// Bucketed prompt chain (`len <= 4`); empty when a plain `task` string was given.
     pub steps: Vec<String>,
@@ -598,35 +523,71 @@ pub(crate) struct Prepared {
     pub schema_mode: SchemaMode,
     /// Whether this item runs in a dedicated git worktree.
     pub isolated: bool,
-    /// Requested eval-defined dynamic tool names (wired in Wave 10c).
-    pub tools: Vec<String>,
+    /// Resolved subagent profile.
     pub profile: SubagentProfile,
+    /// Resolved model override selector (without trailing `:level` suffix), if any.
     pub model: Option<String>,
+    /// Whether `model` originated from the profile front matter rather than config or per-call args.
     pub model_from_profile: bool,
+    /// Optional thinking level extracted from a `:level` suffix on the model selector.
     pub model_level: Option<ThinkingLevel>,
+    /// Path, tool, read-only, and step-limit scope constraints for this item.
     pub scope: ScopePolicy,
     /// Non-fatal lenient-validation warnings (e.g. blank `solutionSpace` fallback).
     pub warnings: Vec<String>,
 }
 
 /// Validated `task` invocation (either batch `{ context, tasks[] }` or flat single item).
-pub(crate) struct PreparedBatch {
+#[derive(Clone, Debug)]
+pub struct PreparedSubagentBatch {
+    /// Optional shared context prepended to every item in the batch.
     pub context: Option<String>,
-    pub items: Vec<Prepared>,
+    /// Validated subagent items ready for launch.
+    pub items: Vec<PreparedSubagentItem>,
 }
 
 /// Parse and validate a `task` tool call in either batch (`{ context, tasks[] }`) or flat
-/// single-item (`{ agent?, task|steps, solutionSpace?, ... }`) shape.
-pub(crate) fn prepare_call(
+/// single-item (`{ agent?, task|steps, solutionSpace?, ... }`) shape using an active
+/// [`ToolContext`].
+///
+/// # Errors
+/// Returns an error if the call shape, profile, spawn policy, effort, structured schema,
+/// isolation flag, or per-call model override is invalid.
+pub fn prepare_subagent_batch(
     runtime: &AgentRuntime,
     ctx: &ToolContext,
     args: &Value,
     parent_profile: Option<&SubagentProfile>,
-) -> Result<PreparedBatch> {
+) -> Result<PreparedSubagentBatch> {
+    prepare_subagent_batch_for_cwd(
+        runtime,
+        &ctx.cwd,
+        ctx.permission_mode,
+        Some(ctx.session_id.as_str()),
+        args,
+        parent_profile,
+    )
+}
+
+/// Parse and validate a subagent batch or flat single-item spec against `cwd`, `permission_mode`,
+/// and an optional parent `session_id` (shared by [`SubagentTool`] and CLI entrypoints).
+///
+/// # Errors
+/// Returns an error if the call shape, profile, spawn policy, effort, structured schema,
+/// isolation flag, or per-call model override is invalid.
+pub fn prepare_subagent_batch_for_cwd(
+    runtime: &AgentRuntime,
+    cwd: &std::path::Path,
+    permission_mode: PermissionMode,
+    session_id: Option<&str>,
+    args: &Value,
+    parent_profile: Option<&SubagentProfile>,
+) -> Result<PreparedSubagentBatch> {
     let (context, raw_items) = extract_shape(args)?;
-    let profiles = load_subagent_profiles(runtime.fs.as_ref(), &ctx.cwd)?;
+    let profiles = load_subagent_profiles(runtime.fs.as_ref(), cwd)?;
     let effective_parent = parent_profile.cloned().or_else(|| {
-        let parent_id = runtime.agents().agent_id_for_session(&ctx.session_id)?;
+        let sid = session_id?;
+        let parent_id = runtime.agents().agent_id_for_session(sid)?;
         let rec = runtime.agents().get(&parent_id)?;
         lookup_profile(&profiles, &rec.profile).cloned()
     });
@@ -636,7 +597,7 @@ pub(crate) fn prepare_call(
     for (i, item) in raw_items.iter().enumerate() {
         out.push(prepare_item(
             runtime,
-            ctx,
+            permission_mode,
             item,
             i,
             &profiles,
@@ -644,7 +605,7 @@ pub(crate) fn prepare_call(
             &mut seen,
         )?);
     }
-    Ok(PreparedBatch {
+    Ok(PreparedSubagentBatch {
         context,
         items: out,
     })
@@ -698,13 +659,13 @@ fn extract_shape(args: &Value) -> Result<(Option<String>, Vec<&Value>)> {
 
 fn prepare_item(
     runtime: &AgentRuntime,
-    ctx: &ToolContext,
+    permission_mode: PermissionMode,
     item: &Value,
     idx: usize,
     profiles: &BTreeMap<String, SubagentProfile>,
     parent_profile: Option<&SubagentProfile>,
     seen_names: &mut BTreeSet<String>,
-) -> Result<Prepared> {
+) -> Result<PreparedSubagentItem> {
     let cfg = runtime.task_config();
     let name = parse_unique_name(item, seen_names)?;
     let profile = resolve_item_profile(item, profiles, cfg, parent_profile)?;
@@ -714,11 +675,10 @@ fn prepare_item(
     let solution_space = parse_solution_space(item, &task, label, &mut warnings)?;
     let effort = parse_effort(item, cfg)?;
     let (output_schema, schema_mode) = parse_structured(item, cfg, &profile)?;
-    let isolated = parse_isolated(item, ctx, runtime, cfg)?;
-    let tools = parse_dynamic_tools(item, ctx, runtime)?;
+    let isolated = parse_isolated(item, permission_mode, runtime, cfg)?;
     let (model, model_from_profile, model_level) = parse_model(item, runtime, cfg, &profile)?;
 
-    Ok(Prepared {
+    Ok(PreparedSubagentItem {
         name,
         task,
         steps,
@@ -727,7 +687,6 @@ fn prepare_item(
         output_schema,
         schema_mode,
         isolated,
-        tools,
         profile,
         model,
         model_from_profile,
@@ -976,7 +935,7 @@ fn parse_structured(
 
 fn parse_isolated(
     item: &Value,
-    ctx: &ToolContext,
+    permission_mode: PermissionMode,
     runtime: &AgentRuntime,
     cfg: &TaskConfig,
 ) -> Result<bool> {
@@ -986,7 +945,7 @@ fn parse_isolated(
         Some(_) => return Err(HrnError::Tool("task: `isolated` must be a boolean".into())),
     };
     if isolated {
-        if ctx.permission_mode == PermissionMode::Plan {
+        if permission_mode == PermissionMode::Plan {
             return Err(HrnError::Tool(
                 "task: `isolated: true` is rejected in Plan mode".into(),
             ));
@@ -1005,41 +964,62 @@ fn parse_isolated(
     Ok(isolated)
 }
 
-fn parse_dynamic_tools(
-    item: &Value,
-    ctx: &ToolContext,
+fn resolve_child_thinking(
     runtime: &AgentRuntime,
-) -> Result<Vec<String>> {
-    let Some(raw) = item.get("tools") else {
-        return Ok(Vec::new());
-    };
-    let arr = raw
-        .as_array()
-        .ok_or_else(|| HrnError::Tool("task: `tools` must be an array of tool names".into()))?;
-    let mut names = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let name = entry
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                HrnError::Tool("task: `tools` entries must be non-empty strings".into())
-            })?;
-        names.push(name.to_owned());
+    model: Option<&str>,
+    effort: Option<ThinkingLevel>,
+    model_level: Option<ThinkingLevel>,
+    profile_thinking: Option<ThinkingLevel>,
+) -> Option<ThinkingLevel> {
+    if let Some(eff) = effort {
+        let caps = runtime.llm.capabilities(model);
+        return Some(if caps.thinking {
+            eff
+        } else {
+            ThinkingLevel::Off
+        });
     }
-    if !names.is_empty() {
-        if ctx.permission_mode == PermissionMode::Plan {
-            return Err(HrnError::Tool(
-                "task: custom `tools` are rejected in Plan mode".into(),
-            ));
-        }
-        if runtime.dynamic_tools().is_none() {
-            return Err(HrnError::Tool(
-                "eval kernel tools are not enabled in this runtime".into(),
-            ));
-        }
+    model_level.or(profile_thinking)
+}
+
+fn build_job_prompts(
+    instructions: &str,
+    context: Option<&str>,
+    task: &str,
+    steps: Vec<String>,
+    solution_space: &str,
+    output_schema: Option<&Value>,
+) -> (String, Vec<String>) {
+    let shared = context
+        .map(|c| format!("Context:\n{}\n\n", c.trim()))
+        .unwrap_or_default();
+    let schema_block = output_schema
+        .and_then(|s| serde_json::to_string_pretty(s).ok())
+        .map(|pretty| {
+            format!(
+                "\n\nStructured Output:\nReturn your final answer by calling the `yield` tool \
+                 with `result` conforming to this JSON Schema:\n```json\n{pretty}\n```"
+            )
+        })
+        .unwrap_or_default();
+    let trailer = format!(
+        "{}{solution_space}]",
+        crate::thinking::SOLUTION_SPACE_PREFIX
+    );
+
+    if steps.len() > 1 {
+        let total = steps.len();
+        let mut iter = steps.into_iter();
+        let first = iter.next().unwrap_or_default();
+        let prompt = format!(
+            "{instructions}\n\n{shared}Task (step 1/{total}):\n{first}{schema_block}{trailer}"
+        );
+        (prompt, iter.collect())
+    } else {
+        let body = steps.into_iter().next().unwrap_or_else(|| task.to_owned());
+        let prompt = format!("{instructions}\n\n{shared}Task:\n{body}{schema_block}{trailer}");
+        (prompt, Vec::new())
     }
-    Ok(names)
 }
 
 fn parse_model(
@@ -1163,7 +1143,7 @@ pub(crate) const MAX_STEP_BUCKETS: usize = 4;
 
 /// How structured `outputSchema` mismatches are handled after yield reminders are exhausted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SchemaMode {
+pub enum SchemaMode {
     /// Accept non-conforming output with a warning note (default).
     #[default]
     Permissive,
@@ -1175,9 +1155,9 @@ pub(crate) enum SchemaMode {
 /// Disabled fields (`effort`, `steps`, `outputSchema`/`schemaMode`, `isolated`, `model`) are
 /// omitted from the schema so the model only sees active capabilities.
 #[must_use]
-pub(crate) fn build_spec_parameters(cfg: &TaskConfig, has_dynamic_tools: bool) -> Value {
+pub(crate) fn build_spec_parameters(cfg: &TaskConfig) -> Value {
     let mut item_props = Map::new();
-    insert_core_schema(&mut item_props, cfg, has_dynamic_tools);
+    insert_core_schema(&mut item_props, cfg);
     insert_scope_schema(&mut item_props);
 
     let item_required = if cfg.steps {
@@ -1223,11 +1203,7 @@ pub(crate) fn build_spec_parameters(cfg: &TaskConfig, has_dynamic_tools: bool) -
     }
 }
 
-fn insert_core_schema(
-    item_props: &mut Map<String, Value>,
-    cfg: &TaskConfig,
-    has_dynamic_tools: bool,
-) {
+fn insert_core_schema(item_props: &mut Map<String, Value>, cfg: &TaskConfig) {
     item_props.insert(
         "name".to_owned(),
         json!({"type": "string", "description": "Short unique name (<=32 chars)."}),
@@ -1276,12 +1252,6 @@ fn insert_core_schema(
         item_props.insert(
             "model".to_owned(),
             json!({"type": "string", "description": "Exact `provider/id[:level]` model override."}),
-        );
-    }
-    if has_dynamic_tools {
-        item_props.insert(
-            "tools".to_owned(),
-            json!({"type": "array", "items": {"type": "string"}, "description": "Eval-defined tool names exposed to this child."}),
         );
     }
 }

@@ -1,5 +1,5 @@
 //! Confined read-only I/O, credential fences, bounded JSONL reading, and timestamp parsing
-//! shared by the Claude Code, Codex CLI, and OMP transcript importers.
+//! shared by the Claude Code and Codex CLI transcript importers.
 
 use hrn_kernel::{HrnError, Result};
 use serde_json::Value;
@@ -55,65 +55,9 @@ pub(crate) fn is_forbidden_path(path: &Path) -> bool {
     false
 }
 
-/// Returns `true` when `path` targets a forbidden credential, database, or foreign CLI path for OMP import.
-pub(crate) fn is_forbidden_omp_path(path: &Path) -> bool {
-    for comp in path.components() {
-        if let Component::Normal(part) = comp
-            && let Some(name) = part.to_str()
-        {
-            let low = name.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                ".gemini" | ".claude" | ".codex" | "auth-gateway-tokens"
-            ) {
-                return true;
-            }
-        }
-    }
-    if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
-        let low = file_name.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            ".credentials.json"
-                | "credentials.json"
-                | "auth.json"
-                | "token.json"
-                | "tokens.json"
-                | ".env"
-                | "agent.db"
-                | "agent.db-wal"
-                | "agent.db-shm"
-                | "models.db"
-                | "history.db"
-                | "transcripts.db"
-                | "skill-descriptions.db"
-        ) || path.extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("key")
-                || ext.eq_ignore_ascii_case("pem")
-                || ext.eq_ignore_ascii_case("db")
-                || ext.eq_ignore_ascii_case("db-wal")
-                || ext.eq_ignore_ascii_case("db-shm")
-                || ext.eq_ignore_ascii_case("sqlite")
-                || ext.eq_ignore_ascii_case("sqlite3")
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Canonicalize a root source directory while refusing forbidden directories and symlinks.
 pub(crate) fn canonicalize_source_root(root: &Path) -> Result<PathBuf> {
-    canonicalize_root_with(root, is_forbidden_path)
-}
-
-/// Canonicalize an OMP root directory while refusing foreign CLI roots, credential dirs, and symlinks.
-pub(crate) fn canonicalize_omp_root(root: &Path) -> Result<PathBuf> {
-    canonicalize_root_with(root, is_forbidden_omp_path)
-}
-
-fn canonicalize_root_with(root: &Path, is_forbidden: fn(&Path) -> bool) -> Result<PathBuf> {
-    if is_forbidden(root) {
+    if is_forbidden_path(root) {
         return Err(HrnError::Store(format!(
             "refused forbidden source root `{}`",
             root.display()
@@ -129,7 +73,7 @@ fn canonicalize_root_with(root: &Path, is_forbidden: fn(&Path) -> bool) -> Resul
     }
     let canon = fs::canonicalize(root)
         .map_err(|e| HrnError::Io(format!("canonicalize `{}`: {e}", root.display())))?;
-    if is_forbidden(&canon) {
+    if is_forbidden_path(&canon) {
         return Err(HrnError::Store(format!(
             "refused forbidden source root `{}`",
             root.display()
@@ -141,29 +85,7 @@ fn canonicalize_root_with(root: &Path, is_forbidden: fn(&Path) -> bool) -> Resul
 /// Verify `candidate` is not a symlink, is not a forbidden credential file, and canonicalizes
 /// strictly inside `root_canon`.
 pub(crate) fn ensure_confined_file(root_canon: &Path, candidate: &Path) -> Result<PathBuf> {
-    ensure_confined_file_with(root_canon, candidate, is_forbidden_path)
-}
-
-/// Verify an OMP `.jsonl` transcript file is confined inside `root_canon` and not forbidden.
-pub(crate) fn ensure_confined_omp_file(root_canon: &Path, candidate: &Path) -> Result<PathBuf> {
-    if !candidate
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-    {
-        return Err(HrnError::Store(format!(
-            "refused non-jsonl OMP transcript `{}`",
-            candidate.display()
-        )));
-    }
-    ensure_confined_file_with(root_canon, candidate, is_forbidden_omp_path)
-}
-
-fn ensure_confined_file_with(
-    root_canon: &Path,
-    candidate: &Path,
-    is_forbidden: fn(&Path) -> bool,
-) -> Result<PathBuf> {
-    if is_forbidden(candidate) {
+    if is_forbidden_path(candidate) {
         return Err(HrnError::Store(format!(
             "refused to read forbidden credential path `{}`",
             candidate.display()
@@ -179,7 +101,7 @@ fn ensure_confined_file_with(
     }
     let canon = fs::canonicalize(candidate)
         .map_err(|e| HrnError::Io(format!("canonicalize `{}`: {e}", candidate.display())))?;
-    if !canon.starts_with(root_canon) || is_forbidden(&canon) {
+    if !canon.starts_with(root_canon) || is_forbidden_path(&canon) {
         return Err(HrnError::Store(format!(
             "refused source path outside root `{}`",
             candidate.display()
@@ -190,20 +112,7 @@ fn ensure_confined_file_with(
 
 /// Verify `candidate` directory is not a symlink and canonicalizes inside `root_canon`.
 pub(crate) fn ensure_confined_dir(root_canon: &Path, candidate: &Path) -> Result<PathBuf> {
-    ensure_confined_dir_with(root_canon, candidate, is_forbidden_path)
-}
-
-/// Verify an OMP subdirectory is not a symlink, not forbidden, and canonicalizes inside `root_canon`.
-pub(crate) fn ensure_confined_omp_dir(root_canon: &Path, candidate: &Path) -> Result<PathBuf> {
-    ensure_confined_dir_with(root_canon, candidate, is_forbidden_omp_path)
-}
-
-fn ensure_confined_dir_with(
-    root_canon: &Path,
-    candidate: &Path,
-    is_forbidden: fn(&Path) -> bool,
-) -> Result<PathBuf> {
-    if is_forbidden(candidate) {
+    if is_forbidden_path(candidate) {
         return Err(HrnError::Store(format!(
             "refused to inspect forbidden directory `{}`",
             candidate.display()
@@ -219,7 +128,7 @@ fn ensure_confined_dir_with(
     }
     let canon = fs::canonicalize(candidate)
         .map_err(|e| HrnError::Io(format!("canonicalize `{}`: {e}", candidate.display())))?;
-    if !canon.starts_with(root_canon) || is_forbidden(&canon) {
+    if !canon.starts_with(root_canon) || is_forbidden_path(&canon) {
         return Err(HrnError::Store(format!(
             "refused directory outside root `{}`",
             candidate.display()
@@ -230,20 +139,7 @@ fn ensure_confined_dir_with(
 
 /// Read at most `max_bytes` from a regular non-symlink file as lossy UTF-8 (strictly read-only).
 pub(crate) fn read_bounded_prefix(path: &Path, max_bytes: u64) -> Result<String> {
-    read_bounded_prefix_with(path, max_bytes, is_forbidden_path)
-}
-
-/// Read at most `max_bytes` from a regular non-symlink OMP transcript file (strictly read-only).
-pub(crate) fn read_bounded_prefix_omp(path: &Path, max_bytes: u64) -> Result<String> {
-    read_bounded_prefix_with(path, max_bytes, is_forbidden_omp_path)
-}
-
-fn read_bounded_prefix_with(
-    path: &Path,
-    max_bytes: u64,
-    is_forbidden: fn(&Path) -> bool,
-) -> Result<String> {
-    if is_forbidden(path) {
+    if is_forbidden_path(path) {
         return Err(HrnError::Store(format!(
             "refused forbidden file `{}`",
             path.display()
@@ -268,16 +164,7 @@ fn read_bounded_prefix_with(
 
 /// Parse a JSONL file with strict file-size, line-length, and line-count caps.
 pub(crate) fn read_jsonl_values(path: &Path) -> Result<Vec<Value>> {
-    read_jsonl_values_with(path, is_forbidden_path)
-}
-
-/// Parse an OMP JSONL file with strict file-size, line-length, and line-count caps.
-pub(crate) fn read_jsonl_values_omp(path: &Path) -> Result<Vec<Value>> {
-    read_jsonl_values_with(path, is_forbidden_omp_path)
-}
-
-fn read_jsonl_values_with(path: &Path, is_forbidden: fn(&Path) -> bool) -> Result<Vec<Value>> {
-    if is_forbidden(path) {
+    if is_forbidden_path(path) {
         return Err(HrnError::Store(format!(
             "refused forbidden file `{}`",
             path.display()

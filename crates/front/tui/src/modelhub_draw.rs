@@ -436,14 +436,7 @@ pub(crate) fn paint_row(
     buf: &mut Buffer,
 ) {
     if selected {
-        let total: usize = spans.iter().map(Span::width).sum();
-        let w = usize::from(width);
-        if w > total {
-            spans.push(Span::raw(" ".repeat(w - total)));
-        }
-        for span in &mut spans {
-            span.style = span.style.bg(theme::SELECTED_BG);
-        }
+        crate::list_util::pad_selected_row(&mut spans, usize::from(width));
     }
     buf.set_line(x, y, &Line::from(spans), width);
 }

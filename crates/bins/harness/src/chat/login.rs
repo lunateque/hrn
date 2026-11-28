@@ -110,7 +110,7 @@ impl ChatBackend {
         let cache_dir = crate::app_data_dir().ok().map(|d| d.join("catalog-cache"));
         let handle = self.handle.clone();
         let allow_plaintext_http = self.cfg.allow_plaintext_http;
-        let (new_cfg, outcome) = run_async_safe(&handle, async move {
+        let (new_cfg, outcome) = hrn_edge_rt::block_on_safe(Some(&handle), async move {
             let (cfg, out) = setup::probe_and_apply_login(
                 &http,
                 &config_path,
@@ -553,23 +553,5 @@ async fn refresh_provider_catalog(
     .await
     {
         cfg.llm.absorb(cat);
-    }
-}
-
-/// Execute an async future on `handle` safely whether the caller is on a blocking thread or
-/// inside a tokio worker thread (never panics with "Cannot start a runtime from within a runtime").
-fn run_async_safe<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>> + Send,
-    T: Send,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|s| {
-            s.spawn(|| handle.block_on(fut))
-                .join()
-                .map_err(|_| HrnError::Internal("login probe helper thread panicked".into()))?
-        })
-    } else {
-        handle.block_on(fut)
     }
 }

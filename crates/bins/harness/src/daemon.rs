@@ -1,6 +1,7 @@
 //! `hrn daemon` and `hrn attach`: multi-agent loopback HTTP+SSE daemon backed by `AgentRuntime`.
 
 use crate::config::Config;
+use crate::session_hub::{SessionHub, TurnIoOptions, session_summary_dto};
 use crate::term::{err_line, out};
 use crate::wiring::{Background, build_runtime_with_mcp, open_store};
 use hrn_edge_ipc::auth::now_unix_ms;
@@ -10,118 +11,21 @@ use hrn_edge_ipc::{
     ensure_host_identity, generate_token, parse_remote_target, remove_run_file_if_owned,
     write_run_file,
 };
-use hrn_harness::{AgentRuntime, SessionControl, TurnIo};
+use hrn_harness::AgentRuntime;
 use hrn_kernel::{
-    AgentEvent, AgentStatus, ApprovalDecision, ApprovalGate, ApprovalGrantScope, ApprovalRequest,
-    BoxFuture, CancelFlag, EventSink, HrnError, PermissionMode, Result, SessionStore,
+    AgentEvent, AgentStatus, BoxFuture, HrnError, PermissionMode, Result, SessionStore,
     ThinkingLevel,
 };
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, oneshot};
-
-struct SessionChannel {
-    control: SessionControl,
-    tx: broadcast::Sender<DaemonEvent>,
-    seq: AtomicU64,
-    pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-}
-
-impl SessionChannel {
-    fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
-        Self {
-            control: SessionControl::default(),
-            tx,
-            seq: AtomicU64::new(1),
-            pending_approvals: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn publish(&self, session_id: &str, event: AgentEvent) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(DaemonEvent {
-            seq,
-            session_id: session_id.to_owned(),
-            event,
-        });
-    }
-}
-
-struct BroadcastEventSink {
-    session_id: String,
-    chan: Arc<SessionChannel>,
-}
-
-impl EventSink for BroadcastEventSink {
-    fn emit(&self, event: AgentEvent) -> BoxFuture<bool> {
-        self.chan.publish(&self.session_id, event);
-        Box::pin(async { true })
-    }
-}
-
-struct DaemonApprovalGate {
-    session_id: String,
-    auto_approve: bool,
-    chan: Arc<SessionChannel>,
-}
-
-impl ApprovalGate for DaemonApprovalGate {
-    fn await_decision(
-        &self,
-        request: ApprovalRequest,
-        cancel: CancelFlag,
-    ) -> BoxFuture<Result<ApprovalDecision>> {
-        let must_ask =
-            request.choices.as_slice() == [ApprovalGrantScope::Once] || request.reason.is_some();
-        if self.auto_approve && !must_ask {
-            return Box::pin(async { Ok(ApprovalDecision::once()) });
-        }
-        // Fail closed if nobody is subscribed to receive and answer a mandatory approval prompt.
-        if must_ask && self.chan.tx.receiver_count() == 0 {
-            return Box::pin(async { Ok(ApprovalDecision::Deny) });
-        }
-        let approval_id = request.id.clone();
-        let (tx, rx) = oneshot::channel();
-        self.chan
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(approval_id.clone(), tx);
-        self.chan
-            .publish(&self.session_id, AgentEvent::ApprovalRequested { request });
-        let chan = Arc::clone(&self.chan);
-        Box::pin(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-            tokio::pin!(rx);
-            loop {
-                tokio::select! {
-                    res = &mut rx => {
-                        return Ok(ApprovalDecision::from_bool(res.unwrap_or(false)));
-                    }
-                    _ = ticker.tick() => {
-                        if cancel.is_cancelled() {
-                            chan.pending_approvals
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&approval_id);
-                            return Err(HrnError::Cancelled);
-                        }
-                    }
-                }
-            }
-        })
-    }
-}
+use tokio::sync::broadcast;
 
 struct RuntimeDaemonBackend {
     runtime: AgentRuntime,
     store: Arc<dyn SessionStore>,
-    channels: Mutex<HashMap<String, Arc<SessionChannel>>>,
+    hub: SessionHub,
 }
 
 impl RuntimeDaemonBackend {
@@ -129,58 +33,14 @@ impl RuntimeDaemonBackend {
         Self {
             runtime,
             store,
-            channels: Mutex::new(HashMap::new()),
+            hub: SessionHub::new(),
         }
-    }
-
-    fn channel(&self, session_id: &str) -> Arc<SessionChannel> {
-        let mut map = self
-            .channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            map.entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(SessionChannel::new())),
-        )
-    }
-    fn is_active(&self, session_id: &str) -> bool {
-        self.channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .is_some_and(|c| c.control.is_running())
     }
 }
 
 impl DaemonBackend for RuntimeDaemonBackend {
     fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
-        let store = Arc::clone(&self.store);
-        let active: std::collections::HashSet<String> = self
-            .channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(_, c)| c.control.is_running())
-            .map(|(id, _)| id.clone())
-            .collect();
-        Box::pin(async move {
-            let metas = store.list_sessions(200)?;
-            Ok(metas
-                .into_iter()
-                .map(|m| {
-                    let active_turn = active.contains(&m.id);
-                    SessionSummaryDto {
-                        id: m.id,
-                        title: m.title,
-                        cwd: m.cwd,
-                        model: m.model,
-                        status: m.status,
-                        active_turn,
-                        updated_at_ms: u64::try_from(m.updated_at_ms).unwrap_or(0),
-                    }
-                })
-                .collect())
-        })
+        self.hub.list_sessions(&self.store)
     }
 
     fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
@@ -200,39 +60,26 @@ impl DaemonBackend for RuntimeDaemonBackend {
                 req.thinking,
                 req.permission_mode,
             )?;
-            Ok(SessionSummaryDto {
-                id: meta.id,
-                title: meta.title,
-                cwd: meta.cwd,
-                model: meta.model,
-                status: meta.status,
-                active_turn: false,
-                updated_at_ms: u64::try_from(meta.updated_at_ms).unwrap_or(0),
-            })
+            Ok(session_summary_dto(meta, false))
         })
     }
 
     fn start_turn(&self, session_id: String, req: StartTurnRequest) -> BoxFuture<Result<()>> {
         let runtime = self.runtime.clone();
         let store = Arc::clone(&self.store);
-        let chan = self.channel(&session_id);
+        let chan = self.hub.channel(&session_id);
         Box::pin(async move {
             if store.get_session(&session_id)?.is_none() {
                 return Err(HrnError::Store(format!("unknown session `{session_id}`")));
             }
-            let io = TurnIo {
-                cancel: CancelFlag::new(),
-                events: Arc::new(BroadcastEventSink {
-                    session_id: session_id.clone(),
-                    chan: Arc::clone(&chan),
-                }),
-                approval: Some(Arc::new(DaemonApprovalGate {
-                    session_id: session_id.clone(),
+            let io = chan.build_turn_io(
+                &session_id,
+                TurnIoOptions {
                     auto_approve: req.auto_approve,
-                    chan: Arc::clone(&chan),
-                })),
-                ask: None,
-            };
+                    fail_closed_without_subscribers: true,
+                    enable_ask: false,
+                },
+            );
             tokio::spawn(async move {
                 let _ = runtime
                     .run_turn(&session_id, &req.prompt, &chan.control, io)
@@ -243,36 +90,20 @@ impl DaemonBackend for RuntimeDaemonBackend {
     }
 
     fn steer(&self, session_id: String, text: String) -> BoxFuture<Result<()>> {
-        let chan = self.channel(&session_id);
-        chan.control.push_steer(text);
+        self.hub.steer(&session_id, text);
         Box::pin(async { Ok(()) })
     }
 
     fn interrupt(&self, session_id: String) -> BoxFuture<Result<()>> {
-        let chan = self.channel(&session_id);
-        chan.control.interrupt();
+        self.hub.interrupt(&session_id);
         Box::pin(async { Ok(()) })
     }
 
     fn approve(&self, session_id: String, req: ApproveRequest) -> BoxFuture<Result<()>> {
-        let chan = self.channel(&session_id);
-        let sender = chan
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&req.call_id);
-        match sender {
-            Some(tx) => {
-                let _ = tx.send(req.approved);
-                Box::pin(async { Ok(()) })
-            }
-            None => Box::pin(async move {
-                Err(HrnError::Tool(format!(
-                    "no pending approval `{}` for session `{session_id}`",
-                    req.call_id
-                )))
-            }),
-        }
+        let res = self
+            .hub
+            .approve_bool(&session_id, &req.call_id, req.approved);
+        Box::pin(async move { res })
     }
 
     fn restore_session(
@@ -281,8 +112,8 @@ impl DaemonBackend for RuntimeDaemonBackend {
         req: RestoreSessionRequest,
     ) -> BoxFuture<Result<bool>> {
         let runtime = self.runtime.clone();
-        let chan = self.channel(&session_id);
-        let already_running = self.is_active(&session_id);
+        let chan = self.hub.channel(&session_id);
+        let already_running = self.hub.is_active(&session_id);
         Box::pin(async move {
             if already_running {
                 return Ok(false);
@@ -290,19 +121,14 @@ impl DaemonBackend for RuntimeDaemonBackend {
             if !runtime.diagnose_session(&session_id)?.is_interrupted() {
                 return Ok(false);
             }
-            let io = TurnIo {
-                cancel: CancelFlag::new(),
-                events: Arc::new(BroadcastEventSink {
-                    session_id: session_id.clone(),
-                    chan: Arc::clone(&chan),
-                }),
-                approval: Some(Arc::new(DaemonApprovalGate {
-                    session_id: session_id.clone(),
+            let io = chan.build_turn_io(
+                &session_id,
+                TurnIoOptions {
                     auto_approve: req.auto_approve,
-                    chan: Arc::clone(&chan),
-                })),
-                ask: None,
-            };
+                    fail_closed_without_subscribers: true,
+                    enable_ask: false,
+                },
+            );
             tokio::spawn(async move {
                 let _ = runtime.restore_turn(&session_id, &chan.control, io).await;
             });
@@ -311,14 +137,7 @@ impl DaemonBackend for RuntimeDaemonBackend {
     }
 
     fn subscribe(&self, session_id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>> {
-        let store = Arc::clone(&self.store);
-        let chan = self.channel(&session_id);
-        Box::pin(async move {
-            if store.get_session(&session_id)?.is_none() {
-                return Err(HrnError::Store(format!("unknown session `{session_id}`")));
-            }
-            Ok(chan.tx.subscribe())
-        })
+        self.hub.subscribe(&self.store, session_id)
     }
 }
 

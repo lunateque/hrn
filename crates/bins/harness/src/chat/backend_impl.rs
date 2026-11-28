@@ -68,6 +68,7 @@ impl Backend for ChatBackend {
         self.submit_with_images(prompt, Vec::new())
     }
     fn submit_with_images(&mut self, prompt: &str, images: Vec<ImageAttachment>) -> Result {
+        #[cfg(feature = "collab")]
         if self.submit_collab_guest(prompt)? {
             return Ok(());
         }
@@ -96,6 +97,7 @@ impl Backend for ChatBackend {
         }
     }
     fn interrupt(&mut self) {
+        #[cfg(feature = "collab")]
         if self.interrupt_collab_guest() {
             return;
         }
@@ -425,25 +427,68 @@ impl Backend for ChatBackend {
         self.local_artifacts_dir_live()
     }
     fn share_session(&mut self, no_redact: bool) -> Result<String> {
-        self.share_session_live(no_redact)
+        #[cfg(feature = "collab")]
+        {
+            self.share_session_live(no_redact)
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = no_redact;
+            Err(HrnError::Config(
+                "the `collab` feature is disabled in this build".to_owned(),
+            ))
+        }
     }
     fn collab_command(&mut self, arg: Option<&str>) -> Result<String> {
-        self.collab_command_live(arg)
+        #[cfg(feature = "collab")]
+        {
+            self.collab_command_live(arg)
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = arg;
+            Err(HrnError::Config(
+                "the `collab` feature is disabled in this build".to_owned(),
+            ))
+        }
     }
     fn join_collab(&mut self, link: &str) -> Result<String> {
-        self.join_collab_live(link)
+        #[cfg(feature = "collab")]
+        {
+            self.join_collab_live(link)
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            let _ = link;
+            Err(HrnError::Config(
+                "the `collab` feature is disabled in this build".to_owned(),
+            ))
+        }
     }
     fn leave_collab(&mut self) -> Result<String> {
-        Ok(self.leave_collab_live())
+        #[cfg(feature = "collab")]
+        {
+            Ok(self.leave_collab_live())
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            Err(HrnError::Config(
+                "the `collab` feature is disabled in this build".to_owned(),
+            ))
+        }
     }
     fn collab_guest_read_only(&self) -> bool {
-        self.collab_guest_read_only_live()
+        #[cfg(feature = "collab")]
+        {
+            self.collab_guest_read_only_live()
+        }
+        #[cfg(not(feature = "collab"))]
+        {
+            false
+        }
     }
     fn relocate_worktree(&mut self, branch: Option<&str>) -> Result<WorktreeOutcome> {
         self.relocate_worktree_live(branch)
-    }
-    fn memory_command(&mut self, arg: Option<&str>) -> Result<String> {
-        self.memory_command_live(arg)
     }
     fn init_prompt(&self) -> String {
         Self::init_prompt_live()
@@ -480,8 +525,5 @@ impl Backend for ChatBackend {
     }
     fn remote_stop(&mut self) -> Result<String> {
         Ok(self.remote_stop_live())
-    }
-    fn agy_command(&mut self, arg: Option<&str>) -> Result<String> {
-        self.agy_command_live(arg)
     }
 }

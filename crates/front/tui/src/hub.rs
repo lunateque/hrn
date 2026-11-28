@@ -8,6 +8,7 @@ pub(crate) use crate::hub_model::{
     compute_aggregates, filter_activity, format_cost_usd, format_duration_ms,
     format_inspector_lines,
 };
+use crate::list_util::keep_visible;
 use crate::port::{AgentActivityItem, AgentHubEntry, AgentHubSnapshot};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -275,13 +276,5 @@ impl AgentHub {
             _ => {}
         }
         AgentHubAction::Stay
-    }
-}
-
-fn keep_visible(selected: usize, top: &mut usize, visible: usize) {
-    if selected < *top {
-        *top = selected;
-    } else if visible > 0 && selected >= *top + visible {
-        *top = selected + 1 - visible;
     }
 }

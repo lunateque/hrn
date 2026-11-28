@@ -1,4 +1,4 @@
-//! The `KEY=value` dotenv syntax omp keeps its provider keys in (`~/.omp/agent/.env`).
+//! Simple `KEY=value` dotenv parser used for `~/.harness/.env` provider keys.
 
 /// The value of `name` in dotenv `text`: the last assignment wins; one pair of matching quotes
 /// around the value is removed.

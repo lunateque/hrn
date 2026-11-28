@@ -1693,7 +1693,6 @@ fn is_protected_path_or_url(raw: &str) -> bool {
     low.starts_with("skill://")
         || low.starts_with("plan://")
         || low.contains("/.harness/plans/")
-        || low.contains("/.omp/plans/")
         || low.contains("/plans/")
         || low.ends_with("/skill.md")
         || low == "skill.md"

@@ -30,11 +30,10 @@ fn build_msg_generator(cfg: Option<&Config>) -> Option<MsgGenFn> {
     let http = HttpClient::new().ok()?;
     let router = LlmRouter::try_new(llm_cfg.clone(), http, OAuthManager::default()).ok()?;
     Some(Box::new(move |staged_diff: &str| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to start async runtime: {e}"))?;
-        rt.block_on(generate_commit_message(&router, &llm_cfg, staged_diff))
-            .map_err(|e| e.to_string())
+        hrn_edge_rt::block_on_safe(
+            None,
+            generate_commit_message(&router, &llm_cfg, staged_diff),
+        )
+        .map_err(|e| e.to_string())
     }))
 }

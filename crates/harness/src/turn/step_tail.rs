@@ -40,7 +40,9 @@ impl AgentRuntime {
     ) -> Result<TurnContext> {
         let cwd = Path::new(&meta.cwd).to_path_buf();
         let book = self.discover_rules(&cwd, meta, io).await;
-        let base_system = self.build_system_prompt(&cwd, book.as_ref(), meta.model.as_deref());
+        let has_ask = io.ask.is_some() && self.tools.get("ask").is_some();
+        let base_system =
+            self.build_system_prompt_for(&cwd, book.as_ref(), meta.model.as_deref(), has_ask);
         let root = self.agents.root_of(&meta.id);
         let initial_todos =
             crate::summary::latest_todo_board(&self.load_head_branch(meta)?).unwrap_or_default();

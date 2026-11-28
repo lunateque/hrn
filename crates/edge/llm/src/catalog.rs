@@ -1,6 +1,6 @@
 //! Model catalogs merged under the user's own `config.toml`: the files [`standard_catalogs`]
-//! reads, all in omp's `models.yml` shape. Models are keyed `<provider>/<id>`, which is also
-//! how every surface displays them.
+//! reads (`~/.harness/models.yml` and the built-in defaults). Models are keyed `<provider>/<id>`,
+//! which is also how every surface displays them.
 
 use crate::config::{LlmConfig, ModelPreset, ProviderEntry, validate_preset, validate_provider};
 use crate::models_yml;
@@ -25,16 +25,16 @@ pub struct Catalog {
     /// Model keys `ctrl+p` cycles through.
     #[serde(default)]
     pub cycle: Vec<String>,
-    /// Per-model, per-role, or `<provider>/*` ordered fallback chains (omp `retry.fallbackChains`).
+    /// Per-model, per-role, or `<provider>/*` ordered fallback chains (`retry.fallbackChains`).
     #[serde(default)]
     pub fallback_chains: BTreeMap<String, Vec<String>>,
-    /// Display badges keyed by role or model key (omp `modelTags`).
+    /// Display badges keyed by role or model key (`modelTags`).
     #[serde(default)]
     pub model_tags: BTreeMap<String, crate::config::ModelTag>,
-    /// Named role bundles (omp `modelPresets`).
+    /// Named role bundles (`modelPresets`).
     #[serde(default)]
     pub role_presets: BTreeMap<String, crate::config::RolePreset>,
-    /// Per-agent model selector overrides (omp `task.agentModelOverrides`).
+    /// Per-agent model selector overrides (`task.agentModelOverrides`).
     #[serde(default)]
     pub agent_models: BTreeMap<String, String>,
 }
@@ -57,7 +57,7 @@ impl LlmConfig {
 
     /// Merge multiple `catalogs` (highest priority first) in two passes: all providers & presets
     /// first, then roles, fallback chains, role presets, and cycle order so references from an
-    /// upper catalog (e.g. `~/.omp/agent/config.yml`) to models in a lower catalog (e.g. built-in
+    /// upper catalog (e.g. `~/.harness/models.yml`) to models in a lower catalog (e.g. built-in
     /// `models.yml`) resolve cleanly.
     pub fn absorb_all(&mut self, catalogs: Vec<Catalog>) {
         let mut deferred = Vec::with_capacity(catalogs.len());
@@ -133,15 +133,14 @@ impl LlmConfig {
     }
 }
 
-/// The built-in models and role names, in omp's `models.yml` shape: omp's own subscription
-/// catalog (`anthropic/claude-*`, `openai-codex/*`) with the windows and flags omp ships.
+/// Built-in model catalog: subscription OAuth logins (`anthropic`, `openai-codex`, `kimi-code`)
+/// and official API-key providers (`openai`, `gemini`, `groq`, `xai`, `moonshot`, `openrouter`),
+/// activated automatically when credentials are present.
 const DEFAULTS: &str = include_str!("../models.yml");
 
-/// Every model source below `config.toml`, the highest priority first: the user's own
-/// `~/.harness/models.yml`, omp's `~/.omp/agent/models.yml` (with the roles and cycle order of
-/// its `config.yml`), then the built-in defaults (subscription providers when logged in, and
-/// hosted API-key providers whose env var in `data/provider-env.txt` is set). Files that are
-/// absent are skipped.
+/// Every model source below `config.toml`, highest priority first: the user's own
+/// `~/.harness/models.yml`, then the built-in defaults (subscription providers when logged in, and
+/// official API-key providers whose env var is set). Files that are absent are skipped.
 pub fn standard_catalogs(home: &Path, auth_dir: &Path) -> Vec<Catalog> {
     standard_catalogs_with_env(home, auth_dir, None)
 }
@@ -156,7 +155,6 @@ pub fn standard_catalogs_with_env(
     env_lookup: Option<EnvLookup<'_>>,
 ) -> Vec<Catalog> {
     let own_dir = home.join(".harness");
-    let omp_dir = home.join(".omp").join("agent");
     let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let load = |dir: &Path, text: &str, require_env: bool| {
         models_yml::load(
@@ -172,17 +170,6 @@ pub fn standard_catalogs_with_env(
     let mut catalogs = Vec::new();
     if let Some(text) = read(&own_dir, "models.yml") {
         catalogs.push(load(&own_dir, &text, false));
-    }
-    if let Some(text) = read(&omp_dir, "models.yml") {
-        let mut catalog = load(&omp_dir, &text, false);
-        if let Some(config) = read(&omp_dir, "config.yml") {
-            models_yml::add_roles(&mut catalog, &config);
-        }
-        catalogs.push(catalog);
-    } else if let Some(config) = read(&omp_dir, "config.yml") {
-        let mut catalog = Catalog::default();
-        models_yml::add_roles(&mut catalog, &config);
-        catalogs.push(catalog);
     }
     catalogs.push(load(&own_dir, DEFAULTS, true));
     catalogs
@@ -213,24 +200,24 @@ mod tests {
             .insert("own".into(), ProviderEntry::default());
         catalog
             .providers
-            .insert("omp".into(), ProviderEntry::default());
+            .insert("alt".into(), ProviderEntry::default());
         let mut theirs = preset("own");
         theirs.context_window = Some(1);
         catalog.presets.insert("own/m".into(), theirs);
-        catalog.presets.insert("omp/m".into(), preset("omp"));
+        catalog.presets.insert("alt/m".into(), preset("alt"));
         catalog.presets.insert("ghost/m".into(), preset("ghost"));
-        catalog.roles.insert("default".into(), "omp/m".into());
-        catalog.roles.insert("fast".into(), "omp/m".into());
+        catalog.roles.insert("default".into(), "alt/m".into());
+        catalog.roles.insert("fast".into(), "alt/m".into());
         catalog.roles.insert("lost".into(), "ghost/m".into());
-        catalog.cycle = vec!["omp/m".into(), "ghost/m".into()];
+        catalog.cycle = vec!["alt/m".into(), "ghost/m".into()];
         cfg.absorb(catalog);
 
-        assert_eq!(cfg.presets.keys().collect::<Vec<_>>(), ["omp/m", "own/m"]);
+        assert_eq!(cfg.presets.keys().collect::<Vec<_>>(), ["alt/m", "own/m"]);
         assert_eq!(cfg.presets["own/m"].context_window, None);
         assert_eq!(cfg.roles["default"], "own/m");
-        assert_eq!(cfg.roles["fast"], "omp/m");
+        assert_eq!(cfg.roles["fast"], "alt/m");
         assert!(!cfg.roles.contains_key("lost"));
-        assert_eq!(cfg.cycle_order, ["omp/m"]);
+        assert_eq!(cfg.cycle_order, ["alt/m"]);
     }
 
     #[test]
@@ -279,7 +266,12 @@ mod tests {
         let all_keys = |k: &str| {
             matches!(
                 k,
-                "GROQ_API_KEY" | "XAI_API_KEY" | "MOONSHOT_API_KEY" | "OPENROUTER_API_KEY"
+                "OPENAI_API_KEY"
+                    | "GEMINI_API_KEY"
+                    | "GROQ_API_KEY"
+                    | "XAI_API_KEY"
+                    | "MOONSHOT_API_KEY"
+                    | "OPENROUTER_API_KEY"
             )
             .then(|| "test-key".to_owned())
         };
@@ -289,7 +281,11 @@ mod tests {
             llm.absorb(cat);
         }
         crate::validate_config(&llm).expect("shipped models.yml must validate");
+        assert!(llm.presets.contains_key("anthropic/claude-opus-4-6"));
+        assert!(llm.presets.contains_key("openai-codex/gpt-6.2-sol"));
         assert!(llm.presets.contains_key("kimi-code/kimi-for-coding"));
+        assert!(llm.presets.contains_key("openai/gpt-5.3-codex"));
+        assert!(llm.presets.contains_key("gemini/gemini-2.5-pro"));
         assert!(llm.presets.contains_key("groq/openai/gpt-oss-120b"));
         assert!(llm.presets.contains_key("xai/grok-4.6"));
         assert!(llm.presets.contains_key("moonshot/kimi-k2.7-code"));
@@ -309,15 +305,15 @@ mod tests {
     }
 
     #[test]
-    fn omp_agent_layout_loads_gemini_timeout_fallbacks_presets_and_agent_overrides() {
-        let root = std::env::temp_dir().join(format!("hrn-omp-compat-{}", std::process::id()));
-        let omp = root.join(".omp").join("agent");
+    fn user_models_yml_loads_gemini_timeout_fallbacks_presets_and_agent_overrides() {
+        let root = std::env::temp_dir().join(format!("hrn-user-models-{}", std::process::id()));
+        let own = root.join(".harness");
         let auth = root.join("auth");
-        std::fs::create_dir_all(&omp).expect("omp dir");
+        std::fs::create_dir_all(&own).expect("harness dir");
         std::fs::create_dir_all(&auth).expect("auth dir");
         std::fs::write(auth.join(Subscription::Claude.file_name()), "{}").expect("claude");
         std::fs::write(
-            omp.join("models.yml"),
+            own.join("models.yml"),
             "\
 providers:
   local-gw:
@@ -342,12 +338,6 @@ providers:
     models:
       - id: gemini-2.5-flash
         contextWindow: 1000000
-",
-        )
-        .expect("models.yml");
-        std::fs::write(
-            omp.join("config.yml"),
-            "\
 modelRoles:
   default: local-gw/example-flash
   mini: local-gw/example-mini:medium
@@ -369,23 +359,23 @@ task:
     reviewer: local-gw/example-flash:low
 ",
         )
-        .expect("config.yml");
+        .expect("models.yml");
 
         let no_env = |_: &str| None;
         let catalogs = standard_catalogs_with_env(&root, &auth, Some(&no_env));
-        let omp_cat = catalogs.first().expect("omp catalog");
+        let user_cat = catalogs.first().expect("user catalog");
         assert_eq!(
-            omp_cat.agent_models.get("scout").map(String::as_str),
+            user_cat.agent_models.get("scout").map(String::as_str),
             Some("@mini")
         );
         assert_eq!(
-            omp_cat.agent_models.get("reviewer").map(String::as_str),
+            user_cat.agent_models.get("reviewer").map(String::as_str),
             Some("local-gw/example-flash:low")
         );
 
         let mut llm = LlmConfig::default();
         llm.absorb_all(catalogs);
-        crate::validate_config(&llm).expect("omp compat config validates");
+        crate::validate_config(&llm).expect("user models.yml config validates");
         assert_eq!(
             llm.providers["google-direct"].kind,
             crate::config::ProviderKind::Gemini

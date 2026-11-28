@@ -12,7 +12,7 @@ use hrn_kernel::{
 };
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// A gated tool call waiting for the user, with its one-shot answer.
@@ -231,14 +231,10 @@ pub(crate) enum Message {
     Git(PathBuf, Option<git::Status>),
 }
 
-type WakeHook = Arc<dyn Fn() + Send + Sync>;
-type WakeSlot = Arc<Mutex<Option<WakeHook>>>;
-
 /// The backend's end of the UI channel.
 #[derive(Clone)]
 pub struct UiSender {
     tx: mpsc::Sender<Inbound>,
-    wake: WakeSlot,
 }
 
 impl fmt::Debug for UiSender {
@@ -248,40 +244,17 @@ impl fmt::Debug for UiSender {
 }
 
 impl UiSender {
-    fn notify_waker(&self) {
-        let hook = self
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(wake) = hook {
-            wake();
-        }
-    }
-
     /// Deliver an event; `false` once the TUI is gone.
     pub fn send(&self, event: UiEvent) -> bool {
-        let ok = self.tx.send(Inbound(Message::Backend(event))).is_ok();
-        if ok {
-            self.notify_waker();
-        }
-        ok
+        self.tx.send(Inbound(Message::Backend(event))).is_ok()
     }
 
     pub(crate) fn send_terminal(&self, events: Vec<Event>) -> bool {
-        let ok = self.tx.send(Inbound(Message::Terminal(events))).is_ok();
-        if ok {
-            self.notify_waker();
-        }
-        ok
+        self.tx.send(Inbound(Message::Terminal(events))).is_ok()
     }
 
     pub(crate) fn send_git(&self, cwd: PathBuf, status: Option<git::Status>) -> bool {
-        let ok = self.tx.send(Inbound(Message::Git(cwd, status))).is_ok();
-        if ok {
-            self.notify_waker();
-        }
-        ok
+        self.tx.send(Inbound(Message::Git(cwd, status))).is_ok()
     }
 }
 
@@ -289,7 +262,6 @@ impl UiSender {
 pub struct UiReceiver {
     rx: mpsc::Receiver<Inbound>,
     tx: mpsc::Sender<Inbound>,
-    wake: WakeSlot,
 }
 
 impl fmt::Debug for UiReceiver {
@@ -302,7 +274,6 @@ impl UiReceiver {
     pub(crate) fn sender(&self) -> UiSender {
         UiSender {
             tx: self.tx.clone(),
-            wake: Arc::clone(&self.wake),
         }
     }
 
@@ -323,12 +294,5 @@ impl UiReceiver {
 /// A connected UI channel.
 pub fn channel() -> (UiSender, UiReceiver) {
     let (tx, rx) = mpsc::channel();
-    let wake: WakeSlot = Arc::default();
-    (
-        UiSender {
-            tx: tx.clone(),
-            wake: Arc::clone(&wake),
-        },
-        UiReceiver { rx, tx, wake },
-    )
+    (UiSender { tx: tx.clone() }, UiReceiver { rx, tx })
 }

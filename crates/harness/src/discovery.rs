@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub enum DiscoverySource {
     /// Embedded default shipped with `hrn`.
     BuiltIn,
-    /// User-global directory (e.g. `~/.harness`, `~/.omp/agent`, `~/.claude`).
+    /// User-global directory (e.g. `~/.harness`, `~/.claude`).
     Global(String),
     /// Workspace-local directory (e.g. `.harness`, `.agent`, `.claude`).
     Project(String),
@@ -263,11 +263,9 @@ Body line here.
                 "~/.agent",
                 "~/.codex",
                 "~/.claude",
-                "~/.omp/agent",
                 "~/.harness",
                 ".claude",
                 ".agent",
-                ".omp",
                 ".harness",
             ]
         );

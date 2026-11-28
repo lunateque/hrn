@@ -15,14 +15,12 @@ mod batch;
 pub mod branch_ops;
 pub mod btw;
 mod caller;
-pub mod cfg_scheme;
 pub mod compaction;
 pub mod context;
 pub mod control;
 mod deferred;
 pub mod discovery;
 mod effects;
-mod eval_support;
 pub mod goal;
 pub mod hooks;
 pub mod isolation;
@@ -40,7 +38,6 @@ pub mod runtime;
 pub mod scope;
 mod settle;
 pub mod skills;
-pub mod ssh_urls;
 pub mod subagent;
 pub mod summary;
 pub mod task_config;
@@ -93,7 +90,6 @@ pub use branch_ops::{
     LeafSelection, compute_abandoned_nodes, resolve_labels, resolve_leaf_selection,
 };
 pub use btw::{BtwExchange, BtwStatus, BtwTopic, extract_inject_block};
-pub use cfg_scheme::{CfgScheme, SettingView, SettingsPort};
 pub use compaction::{
     CompactionConfig, IdleCompactionConfig, MIN_IDLE_TIMEOUT_SECS, SPECULATIVE_LEAD_MAX,
     SPECULATIVE_LEAD_MIN, ThresholdSpec, in_speculative_band, normalize_method_name,
@@ -106,11 +102,8 @@ pub use context::{
 };
 pub use control::SessionControl;
 pub use discovery::DiscoverySource;
-pub use eval_support::EvalRuntimeParts;
 pub use hooks::{LoopGuardHook, SecretRedactionHook, ToolOutputCapHook, builtin_hooks};
-pub use isolation::{
-    DynamicToolResolver, IsolatedWorktree, IsolationFinalize, IsolationOutcome, WorktreeIsolator,
-};
+pub use isolation::{IsolatedWorktree, IsolationFinalize, IsolationOutcome, WorktreeIsolator};
 pub use join::join_all;
 pub use json_schema::validate_json;
 pub use nested_context::NestedContextHook;
@@ -133,13 +126,10 @@ pub use skills::{
     SkillEntry, discover_skills, filter_skills, format_autoloaded_skills, format_skills_catalog,
     parse_skill_patterns,
 };
-pub use ssh_urls::{
-    MAX_SSH_READ_BYTES, SshFileContent, SshScheme, SshTransport, SshUrl, parse_ssh_url,
-    posix_single_quote, split_remote_home,
-};
 pub use subagent::{
-    SubagentProfile, SubagentTool, default_subagent_profiles, format_agents_catalog,
-    load_subagent_profiles,
+    PreparedSubagentBatch, PreparedSubagentItem, SchemaMode, SubagentProfile, SubagentTool,
+    default_subagent_profiles, format_agents_catalog, load_subagent_profiles,
+    prepare_subagent_batch, prepare_subagent_batch_for_cwd,
 };
 pub use summary::{
     COMPACTION_METHODS, HANDOFF_TEMPLATE, SummaryPlan, build_handoff_prompt,
@@ -148,4 +138,4 @@ pub use summary::{
 };
 pub use task_config::{TaskConfig, TaskIsolationConfig};
 pub use think_yield::{ThinkTool, YieldTool};
-pub use wait::WaitTool;
+pub use wait::{WaitRecordOutcome, WaitTool, wait_for_records};

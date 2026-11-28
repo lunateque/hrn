@@ -3,7 +3,7 @@
 //! approval/question panel, the completion popup and the full-window views. Nothing here draws
 //! a box around the whole screen: the layout is full-width rows.
 
-use super::{App, Task};
+use super::{App, Overlay, Task};
 use crate::landing;
 use crate::pinned;
 use crate::port::AgentCounts;
@@ -346,24 +346,7 @@ impl App {
     }
 
     pub(super) fn has_full_view(&self) -> bool {
-        self.login.is_some()
-            || self.logout.is_some()
-            || self.setup.is_some()
-            || self.picker.is_some()
-            || self.tree.is_some()
-            || self.btw.is_some()
-            || self.image_modal.is_some()
-            || self.history.is_some()
-            || self.model_hub.is_some()
-            || self.settings_ui.is_some()
-            || self.agent_hub.is_some()
-            || self.agents_hub.is_some()
-            || self.local_picker.is_some()
-            || self.link_hints.is_some()
-            || self.commit_modal.is_some()
-            || self.git_ui.is_some()
-            || self.remote_qr.is_some()
-            || self.view.is_some()
+        self.overlay.is_some()
     }
 
     fn current_now_ms(&self) -> i64 {
@@ -382,51 +365,65 @@ impl App {
     }
 
     fn draw_full_view(&self, main_area: Rect, buf: &mut Buffer) -> Option<Position> {
-        if let Some(login) = &self.login {
-            return login.draw(main_area, buf);
+        match self.overlay.as_ref()? {
+            Overlay::Login { view, .. } => view.draw(main_area, buf),
+            Overlay::Logout(logout) => {
+                logout.draw(main_area, buf);
+                None
+            }
+            Overlay::Setup(setup) => {
+                setup.draw(main_area, buf);
+                None
+            }
+            Overlay::CommitModal(modal) => modal.draw(main_area, buf),
+            Overlay::GitUi(wb) => wb.draw(main_area, buf),
+            Overlay::AgentHub(hub) => {
+                hub.draw(main_area, buf, self.current_now_ms());
+                None
+            }
+            Overlay::AgentsHub(hub) => {
+                hub.draw(main_area, buf);
+                None
+            }
+            Overlay::Picker(picker) => {
+                picker.draw(main_area, buf, self.current_now_ms());
+                None
+            }
+            Overlay::Tree(tree) => {
+                tree.draw(main_area, buf);
+                None
+            }
+            Overlay::Btw(btw) => {
+                btw.draw(main_area, buf);
+                None
+            }
+            Overlay::ImageModal(modal) => {
+                modal.draw(main_area, buf);
+                None
+            }
+            Overlay::History(search) => {
+                search.draw(main_area, buf);
+                None
+            }
+            Overlay::ModelHub(hub) => hub.draw(main_area, buf),
+            Overlay::SettingsUi(ui) => ui.draw(main_area, buf),
+            Overlay::LocalPicker(local) => {
+                local.draw(main_area, buf);
+                None
+            }
+            Overlay::LinkHints(links) => {
+                links.draw(main_area, buf);
+                None
+            }
+            Overlay::RemoteQr(qr) => {
+                qr.draw(main_area, buf);
+                None
+            }
+            Overlay::View(view) => {
+                view.draw(main_area, buf);
+                None
+            }
         }
-        if let Some(logout) = &self.logout {
-            logout.draw(main_area, buf);
-            return None;
-        }
-        if let Some(setup) = &self.setup {
-            setup.draw(main_area, buf);
-            return None;
-        }
-        if let Some(modal) = &self.commit_modal {
-            return modal.draw(main_area, buf);
-        }
-        if let Some(wb) = &self.git_ui {
-            return wb.draw(main_area, buf);
-        }
-        if let Some(hub) = &self.agent_hub {
-            hub.draw(main_area, buf, self.current_now_ms());
-        } else if let Some(hub) = &self.agents_hub {
-            hub.draw(main_area, buf);
-        } else if let Some(picker) = &self.picker {
-            picker.draw(main_area, buf, self.current_now_ms());
-        } else if let Some(tree) = &self.tree {
-            tree.draw(main_area, buf);
-        } else if let Some(btw) = &self.btw {
-            btw.draw(main_area, buf);
-        } else if let Some(modal) = &self.image_modal {
-            modal.draw(main_area, buf);
-        } else if let Some(search) = &self.history {
-            search.draw(main_area, buf);
-        } else if let Some(hub) = &self.model_hub {
-            return hub.draw(main_area, buf);
-        } else if let Some(ui) = &self.settings_ui {
-            return ui.draw(main_area, buf);
-        } else if let Some(local) = &self.local_picker {
-            local.draw(main_area, buf);
-        } else if let Some(links) = &self.link_hints {
-            links.draw(main_area, buf);
-        } else if let Some(qr) = &self.remote_qr {
-            qr.draw(main_area, buf);
-        } else if let Some(view) = &self.view {
-            view.draw(main_area, buf);
-        }
-        None
     }
 
     /// The todo HUD above the prompt: phase counters and the active task, or an empty-list hint.

@@ -1,21 +1,30 @@
-//! `/share`, `/collab`, `/join`, and `/leave` live handlers on [`ChatBackend`].
+//! Live relay host bridge lifecycle and (under `feature = "collab"`) `/share`, `/collab`,
+//! `/join`, and `/leave` handlers on [`ChatBackend`].
 
 use super::ChatBackend;
 use super::remote::RemoteLiveHub;
-use crate::collab::{CollabHostBridge, default_guest_name};
+use crate::collab::CollabHostBridge;
+#[cfg(feature = "collab")]
+use crate::collab::default_guest_name;
+#[cfg(feature = "collab")]
 use hrn_edge_http::seal::CollabLink;
-use hrn_edge_ipc::collab::{
-    CollabGuest, CollabHost, GuestEvent, HostInbound, HostSnapshot, ReplicaConfig,
-};
+#[cfg(feature = "collab")]
+use hrn_edge_ipc::collab::{CollabGuest, GuestEvent, ReplicaConfig};
+use hrn_edge_ipc::collab::{CollabHost, HostInbound, HostSnapshot};
 use hrn_edge_ipc::relay::AutoRelay;
-use hrn_kernel::{AgentEvent, HrnError, Result};
-use hrn_tui::{TaskEnd, TurnOutcome, UiEvent};
+use hrn_kernel::Result;
+#[cfg(feature = "collab")]
+use hrn_kernel::{AgentEvent, HrnError};
+use hrn_tui::UiEvent;
+#[cfg(feature = "collab")]
+use hrn_tui::{TaskEnd, TurnOutcome};
 use std::sync::Arc;
 
 impl Drop for ChatBackend {
     fn drop(&mut self) {
         self.shutdown_remote();
         self.close_collab_host("host closed session");
+        #[cfg(feature = "collab")]
         if let Some(guest) = self.collab_guest.take() {
             guest.leave();
         }
@@ -24,6 +33,7 @@ impl Drop for ChatBackend {
 
 impl ChatBackend {
     /// `/share [--no-redact]`: build sealed share link asynchronously and report via `UiEvent::Report`.
+    #[cfg(feature = "collab")]
     pub(super) fn share_session_live(&self, no_redact: bool) -> Result<String> {
         let Some(session_id) = self.active_session_id() else {
             return Err(HrnError::Store("no active session to share yet".to_owned()));
@@ -67,6 +77,7 @@ impl ChatBackend {
     }
 
     /// `/collab [view|status|stop]`: start, inspect, or close a host-authoritative collab room.
+    #[cfg(feature = "collab")]
     pub(super) fn collab_command_live(&mut self, arg: Option<&str>) -> Result<String> {
         let sub = arg.map(str::trim).unwrap_or_default();
         match sub {
@@ -87,6 +98,7 @@ impl ChatBackend {
         }
     }
 
+    #[cfg(feature = "collab")]
     pub(super) fn start_or_show_collab_host(&mut self, view_only: bool) -> Result<String> {
         if let Some(bridge) = &self.collab_host {
             if !bridge.host.is_closed() {
@@ -201,6 +213,7 @@ impl ChatBackend {
 
     /// `/join <link>`: connect as a guest and sync back-transcript + live events into a local
     /// `collab-of=<room>` replica session.
+    #[cfg(feature = "collab")]
     pub(super) fn join_collab_live(&mut self, link_raw: &str) -> Result<String> {
         let link = CollabLink::parse(link_raw)?;
         self.close_collab_host("host joined another room");
@@ -295,6 +308,7 @@ impl ChatBackend {
     }
 
     /// `/leave`: disconnect from the active guest collaboration room.
+    #[cfg(feature = "collab")]
     pub(super) fn leave_collab_live(&mut self) -> String {
         if let Some(guest) = self.collab_guest.take() {
             let room = guest.room().to_owned();
@@ -326,6 +340,7 @@ impl ChatBackend {
     }
 
     /// Forward a guest TUI prompt to the collab host when joined as a guest.
+    #[cfg(feature = "collab")]
     pub(super) fn submit_collab_guest(&mut self, prompt: &str) -> Result<bool> {
         let Some(guest) = &self.collab_guest else {
             return Ok(false);
@@ -339,6 +354,7 @@ impl ChatBackend {
     }
 
     /// Forward an interrupt (`Esc`) to the collab host when joined as an interactive guest.
+    #[cfg(feature = "collab")]
     pub(super) fn interrupt_collab_guest(&mut self) -> bool {
         let Some(guest) = &self.collab_guest else {
             return false;
@@ -352,12 +368,14 @@ impl ChatBackend {
     }
 
     /// Whether the backend is currently joined to a view-only collaboration room.
+    #[cfg(feature = "collab")]
     pub(super) fn collab_guest_read_only_live(&self) -> bool {
         self.collab_guest
             .as_ref()
             .is_some_and(|g| !g.is_closed() && !g.can_write())
     }
 
+    #[cfg(feature = "collab")]
     fn collab_status_report(&self) -> String {
         if let Some(bridge) = &self.collab_host
             && !bridge.host.is_closed()

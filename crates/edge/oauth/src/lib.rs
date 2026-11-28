@@ -1,6 +1,7 @@
 //! Self-contained RFC 6749 `refresh_token` manager, RFC 7636 `OAuth2` PKCE (`S256`) login,
-//! and RFC 8628 device authorization flow with per-file single-flight locking and atomic `0600`
-//! persistence, plus the built-in Claude Pro/Max, `ChatGPT` Plus/Pro, and Kimi Code subscriptions.
+//! and RFC 8628 device authorization flow with per-file single-flight + cross-process locking and
+//! atomic `0600` persistence, plus the built-in Claude Pro/Max, `ChatGPT` Plus/Pro, and Kimi Code
+//! subscriptions.
 
 mod callback;
 mod device_code;
@@ -28,8 +29,8 @@ pub use manager::{
     OAuthConfig, OAuthManager, StoredToken, TokenFileStatus, inspect_token_file, write_bytes_atomic,
 };
 pub use pkce::{
-    PkceChallenge, PkceLoginConfig, build_authorize_url, generate_pkce, parse_manual_callback,
-    run_pkce_login, run_pkce_login_interactive, run_pkce_manual_login,
+    PkceChallenge, PkceLoginConfig, build_authorize_url, generate_pkce, run_pkce_login,
+    run_pkce_login_interactive, run_pkce_manual_login,
 };
 pub use pool::{
     AccountPolicy, AccountUsageSnapshot, CredentialPool, DEFAULT_RESERVE_PCT, USAGE_CACHE_TTL_MS,

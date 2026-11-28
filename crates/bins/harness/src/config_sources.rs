@@ -44,19 +44,6 @@ pub(crate) fn apply_no_lsp(
     }
 }
 
-/// Apply the rpc-mode prompt flags (`--system-prompt` / `--append-system-prompt` / `--no-title`) to `cfg`.
-pub(crate) fn apply_prompt_flags(cfg: &mut Config, args: &crate::cli::ServeArgs) {
-    cfg.system_prompt_override = args.system_prompt.as_deref().map(resolve_prompt_text);
-    cfg.append_system_override = args
-        .append_system_prompt
-        .as_deref()
-        .map(resolve_prompt_text);
-    if args.no_title {
-        cfg.auto_title = false;
-        cfg.title_refresh_on_replan = false;
-    }
-}
-
 /// Apply the chat/exec instruction-source flags to `cfg`: the source switches themselves, the
 /// `--system-prompt` / `--append-system-prompt` overrides (text, or the contents of the named
 /// file) and the `--hook` paths, injected into the `[hooks]` module table so the module sees
@@ -99,6 +86,6 @@ pub(crate) fn apply_source_flags(cfg: &mut Config, flags: &crate::cli::SourceArg
         flags
             .hook
             .iter()
-            .map(|path| serde_json::Value::String(path.display().to_string())),
+            .map(|entry| serde_json::Value::String(entry.clone())),
     );
 }

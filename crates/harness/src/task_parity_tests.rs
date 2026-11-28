@@ -118,7 +118,9 @@ pub(super) struct StubIsolator {
     wt_root: PathBuf,
     patch_body: String,
     pub(super) fail_apply: AtomicBool,
+    pub(super) fail_cleanup: AtomicBool,
     pub(super) applied_patches: Mutex<Vec<(PathBuf, String)>>,
+    pub(super) cleaned_up: Mutex<Vec<PathBuf>>,
 }
 
 impl StubIsolator {
@@ -127,7 +129,9 @@ impl StubIsolator {
             wt_root,
             patch_body: patch_body.to_owned(),
             fail_apply: AtomicBool::new(false),
+            fail_cleanup: AtomicBool::new(false),
             applied_patches: Mutex::new(Vec::new()),
+            cleaned_up: Mutex::new(Vec::new()),
         }
     }
 }
@@ -181,7 +185,14 @@ impl WorktreeIsolator for StubIsolator {
         Box::pin(async move { Ok(outcome) })
     }
 
-    fn cleanup(&self, _worktree: &IsolatedWorktree) -> BoxFuture<Result<()>> {
+    fn cleanup(&self, worktree: &IsolatedWorktree) -> BoxFuture<Result<()>> {
+        self.cleaned_up.lock().unwrap().push(worktree.path.clone());
+        if self.fail_cleanup.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(hrn_kernel::HrnError::Io("simulated cleanup error".into()))
+            });
+        }
+        let _ = std::fs::remove_dir_all(&worktree.path);
         Box::pin(async { Ok(()) })
     }
 }
@@ -517,6 +528,12 @@ fn task_isolation_captures_patch() {
     };
     assert!(detail.contains("patch:"), "{detail}");
     assert!(iso.applied_patches.lock().unwrap().is_empty());
+    let wt_dir = env.tmp.0.join(".harness").join("wt").join("task-iso1");
+    assert!(
+        !wt_dir.exists(),
+        "worktree dir must be removed after completion"
+    );
+    assert_eq!(iso.cleaned_up.lock().unwrap().as_slice(), &[wt_dir]);
 }
 
 #[test]
@@ -564,4 +581,90 @@ fn task_isolation_apply() {
         "{}",
         csnap.output
     );
+    assert!(
+        !env.tmp.0.join(".harness/wt/task-applier").exists()
+            && !env.tmp.0.join(".harness/wt/task-conflict").exists(),
+        "completed isolated worktrees must be cleaned up"
+    );
+}
+
+#[test]
+fn task_isolation_cleanup_failure_preserves_patch_and_adds_warning() {
+    let mut env = Env::build(
+        "iso-cleanup-warn",
+        vec![reply("edited file")],
+        TaskConfig {
+            isolation: TaskIsolationConfig {
+                enabled: true,
+                merge: "branch".into(),
+                apply: false,
+            },
+            ..TaskConfig::default()
+        },
+        MemFs::default(),
+        vec![],
+    );
+    let iso = Arc::new(StubIsolator::new(
+        env.tmp.0.clone(),
+        "diff --git a/w.txt b/w.txt\n+warn\n",
+    ));
+    iso.fail_cleanup.store(true, Ordering::SeqCst);
+    env.rt = env.rt.with_isolator(iso.clone());
+    env.call(&json!({
+        "context": "edit",
+        "tasks": [{"name": "iso-warn", "agent": "task", "task": "edit w", "solutionSpace": "s", "isolated": true}]
+    }))
+    .unwrap();
+    env.run_all();
+    let snap = env.rt.agents().get("iso-warn").unwrap().snapshot();
+    assert_eq!(snap.status, JobStatus::Idle);
+    assert!(snap.patch_path.as_ref().is_some_and(|p| p.is_file()));
+    assert_eq!(snap.isolated_branch.as_deref(), Some("hrn/task/iso-warn"));
+    assert!(
+        snap.output.contains("worktree cleanup warning:")
+            && snap.output.contains("simulated cleanup error"),
+        "{}",
+        snap.output
+    );
+    assert_eq!(iso.cleaned_up.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn sweep_idle_cleans_up_leaked_worktree() {
+    let mut env = Env::build(
+        "iso-sweep-leak",
+        vec![reply("done")],
+        TaskConfig::default(),
+        MemFs::default(),
+        vec![],
+    );
+    let iso = Arc::new(StubIsolator::new(env.tmp.0.clone(), ""));
+    env.rt = env.rt.with_isolator(iso.clone());
+    env.rt.agents().set_idle_ttl_ms(1_000);
+    // Spawn a regular subagent so `attach_host` captures the isolator and we have an Idle record.
+    env.call(&json!({
+        "context": "run",
+        "tasks": [{"name": "leaker", "agent": "task", "task": "noop", "solutionSpace": "s"}]
+    }))
+    .unwrap();
+    env.run_all();
+
+    let leaked_path = env.tmp.0.join(".harness/wt/task-leaker");
+    std::fs::create_dir_all(&leaked_path).unwrap();
+    let rec = env.rt.agents().get("leaker").unwrap();
+    rec.set_worktree(IsolatedWorktree {
+        path: leaked_path.clone(),
+        branch: "hrn/task/leaker".into(),
+        repo_cwd: env.tmp.0.clone(),
+    });
+
+    env.clock.advance(2_000);
+    let parked = env.rt.agents().sweep_idle();
+    assert_eq!(parked, vec!["leaker".to_owned()]);
+    env.run_all();
+    assert!(
+        !leaked_path.exists(),
+        "sweep_idle must clean leaked worktrees"
+    );
+    assert_eq!(iso.cleaned_up.lock().unwrap().as_slice(), &[leaked_path]);
 }

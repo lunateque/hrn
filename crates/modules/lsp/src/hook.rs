@@ -14,16 +14,46 @@ pub struct LspDiagnosticsHook {
 }
 
 impl LspDiagnosticsHook {
-    /// Construct a post-edit diagnostics hook bound to `manager` and `cwd`.
+    /// Construct a post-edit diagnostics hook bound to `manager` and fallback `cwd`.
     pub fn new(manager: Arc<LspManager>, cwd: PathBuf) -> Self {
         Self { manager, cwd }
+    }
+
+    /// Resolve the active workspace root for a tool call: prefer `ctx.cwd` (e.g. a subagent's
+    /// isolated worktree) and fall back to the hook's construction `self.cwd` only when empty.
+    pub(crate) fn effective_cwd(&self, ctx: &ToolContext) -> PathBuf {
+        if ctx.cwd.as_os_str().is_empty() {
+            self.cwd.clone()
+        } else {
+            ctx.cwd.clone()
+        }
+    }
+
+    /// Extract edited paths from tool arguments and resolve relative paths against the active
+    /// `ctx.cwd` (or fallback `self.cwd` when `ctx.cwd` is empty).
+    pub(crate) fn resolve_edited_paths(
+        &self,
+        ctx: &ToolContext,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> (PathBuf, Vec<PathBuf>) {
+        let cwd = self.effective_cwd(ctx);
+        let paths = extract_edited_paths(tool_name, arguments)
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+            .collect();
+        (cwd, paths)
     }
 }
 
 impl HarnessHook for LspDiagnosticsHook {
+    fn inherit_in_subagent(&self) -> bool {
+        true
+    }
+
     fn after_tool(
         &self,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
         tool_name: &str,
         arguments: &Value,
         mut output: ToolOutput,
@@ -31,12 +61,11 @@ impl HarnessHook for LspDiagnosticsHook {
         if !is_edit_tool(tool_name) || output.is_error {
             return Box::pin(async move { Ok(output) });
         }
-        let paths = extract_edited_paths(tool_name, arguments);
+        let (cwd, paths) = self.resolve_edited_paths(ctx, tool_name, arguments);
         if paths.is_empty() {
             return Box::pin(async move { Ok(output) });
         }
         let mgr = Arc::clone(&self.manager);
-        let cwd = self.cwd.clone();
         let is_write = tool_name == "write";
         let policy = mgr.hook_policy();
         let want_format = is_write && policy.format_on_write;
@@ -203,5 +232,31 @@ mod tests {
             .expect("after");
         assert_eq!(out.content, "noop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_edited_paths_against_ctx_cwd_when_different_from_hook_root() {
+        let mgr = Arc::new(LspManager::new(crate::config::LspConfig::default()));
+        let root_cwd = PathBuf::from("/workspace/main");
+        let wt_cwd = PathBuf::from("/workspace/main/.harness/wt/task-worker-1");
+        let hook = LspDiagnosticsHook::new(mgr, root_cwd.clone());
+
+        assert!(
+            hook.inherit_in_subagent(),
+            "LSP diagnostics hook must run inside subagent worktrees"
+        );
+
+        let wt_ctx = hrn_kernel::testing::tool_context(wt_cwd.clone());
+        let (cwd, paths) =
+            hook.resolve_edited_paths(&wt_ctx, "edit", &json!({"path": "src/lib.rs"}));
+        assert_eq!(cwd, wt_cwd);
+        assert_eq!(paths, vec![wt_cwd.join("src/lib.rs")]);
+
+        // Empty `ctx.cwd` falls back to the hook's root `self.cwd`.
+        let empty_ctx = hrn_kernel::testing::tool_context(PathBuf::new());
+        let (fallback_cwd, fallback_paths) =
+            hook.resolve_edited_paths(&empty_ctx, "write", &json!({"path": "src/main.rs"}));
+        assert_eq!(fallback_cwd, root_cwd);
+        assert_eq!(fallback_paths, vec![root_cwd.join("src/main.rs")]);
     }
 }

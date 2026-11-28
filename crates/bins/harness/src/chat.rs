@@ -56,7 +56,7 @@ pub(crate) struct ChatBackend {
     sqlite: Arc<SqliteStore>,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(super) cfg: Config,
-    /// Model names as omp spells them, for `/stats`.
+    /// Model names for `/stats`.
     model_names: crate::stats::ModelNames,
     pub(super) config_path: PathBuf,
     mcp_tools: McpToolSet,
@@ -105,6 +105,7 @@ pub(crate) struct ChatBackend {
     /// Zero-config embedded relay + optional HTTPS tunnel backing `/collab` and `/remote relay`.
     pub(super) auto_relay: Option<hrn_edge_ipc::relay::AutoRelay>,
     /// Active live collaboration guest connection, if joined.
+    #[cfg(feature = "collab")]
     pub(super) collab_guest: Option<hrn_edge_ipc::collab::CollabGuest>,
     /// Live `/remote` mobile supervision hub and optional LAN PWA server.
     pub(super) remote: remote::ChatRemoteState,

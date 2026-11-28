@@ -1,11 +1,7 @@
 //! Optional post-edit AST syntax check (`hrn-edge-ast` / `hrn-ast` sidecar), `@smol` auto-repair,
 //! and `blackbox` full-source regression reporting.
 
-use hrn_edge_ast::protocol::{Data, Request, Response, SyntaxData};
-use hrn_edge_rt::tokio;
-use hrn_edge_rt::tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use hrn_edge_rt::tokio::process::Command;
-use hrn_edge_rt::tokio::time::timeout;
+use hrn_edge_ast::protocol::SyntaxData;
 use hrn_edge_tools::paths::display_rel;
 use hrn_edge_tools::{
     FileReadTracker, TextFile, normalize_eol, unified_diff, verify_diff_lines_seen, write_atomic,
@@ -17,9 +13,6 @@ use hrn_kernel::{
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-
-const SIDECAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Checks an in-memory buffer for syntax errors using `hrn-edge-ast` / tree-sitter.
 pub(crate) trait SyntaxChecker: Send + Sync {
@@ -31,7 +24,7 @@ pub(crate) trait SyntaxChecker: Send + Sync {
     ) -> BoxFuture<Result<SyntaxData>>;
 }
 
-/// Production syntax checker speaking [`Request::CheckSyntax`] to the `hrn-ast` sidecar binary.
+/// Production syntax checker speaking `Request::CheckSyntax` to the `hrn-ast` sidecar binary.
 /// Degrades gracefully (`supported: false`) when the sidecar binary is not installed beside `hrn`.
 pub(crate) struct SidecarSyntaxChecker;
 
@@ -42,98 +35,10 @@ impl SyntaxChecker for SidecarSyntaxChecker {
         content: &str,
         cancel: &CancelFlag,
     ) -> BoxFuture<Result<SyntaxData>> {
-        let Some(lang) = hrn_edge_ast::table::key_for_path(path) else {
-            return Box::pin(async {
-                Ok(SyntaxData {
-                    supported: false,
-                    error_count: 0,
-                    errors: Vec::new(),
-                })
-            });
-        };
-        let req = Request::CheckSyntax {
-            path: path.to_string_lossy().into_owned(),
-            lang: Some(lang.to_owned()),
-            content: content.to_owned(),
-        };
+        let path = path.to_path_buf();
+        let content = content.to_owned();
         let cancel = cancel.clone();
-        Box::pin(async move {
-            let Some(exe) = find_sidecar() else {
-                return Ok(SyntaxData {
-                    supported: false,
-                    error_count: 0,
-                    errors: Vec::new(),
-                });
-            };
-            run_sidecar_check(&exe, &req, &cancel).await
-        })
-    }
-}
-
-fn find_sidecar() -> Option<PathBuf> {
-    if let Ok(overridden) = std::env::var("HRN_AST_SIDECAR") {
-        let path = PathBuf::from(overridden);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let path = dir.join(format!("hrn-ast{}", std::env::consts::EXE_SUFFIX));
-    path.is_file().then_some(path)
-}
-
-async fn run_sidecar_check(exe: &Path, req: &Request, cancel: &CancelFlag) -> Result<SyntaxData> {
-    let run = async {
-        let mut child = Command::new(exe)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| HrnError::Tool(format!("ast check spawn failed: {e}")))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| HrnError::Tool("ast sidecar stdin unavailable".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| HrnError::Tool("ast sidecar stdout unavailable".to_owned()))?;
-        let line = hrn_kernel::serde_json::to_string(req)
-            .map_err(|e| HrnError::Internal(format!("ast check encode: {e}")))?;
-        stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| HrnError::Tool(format!("ast sidecar write: {e}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| HrnError::Tool(format!("ast sidecar flush: {e}")))?;
-        drop(stdin);
-        let mut lines = BufReader::new(stdout).lines();
-        let resp_line = lines
-            .next_line()
-            .await
-            .map_err(|e| HrnError::Tool(format!("ast sidecar read: {e}")))?
-            .ok_or_else(|| HrnError::Tool("ast sidecar returned empty response".to_owned()))?;
-        let parsed: Response = hrn_kernel::serde_json::from_str(resp_line.trim())
-            .map_err(|e| HrnError::Tool(format!("ast sidecar response parse: {e}")))?;
-        let _ = child.wait().await;
-        match parsed.into_data().map_err(HrnError::Tool)? {
-            Data::Syntax(data) => Ok(data),
-            Data::Search(_) | Data::Rewrite(_) => Err(HrnError::Internal(
-                "ast sidecar answered CheckSyntax with unexpected payload".to_owned(),
-            )),
-        }
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(HrnError::Cancelled),
-        res = timeout(SIDECAR_TIMEOUT, run) => res.unwrap_or_else(|_| Ok(SyntaxData {
-            supported: false,
-            error_count: 0,
-            errors: Vec::new(),
-        })),
+        Box::pin(async move { hrn_edge_ast::client::check_syntax(&path, &content, &cancel).await })
     }
 }
 

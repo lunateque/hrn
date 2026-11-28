@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hrn-edge-http.workspace = true
 hrn-edge-proc.workspace = true
 hrn-edge-rt.workspace = true
 hrn-kernel.workspace = true

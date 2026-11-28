@@ -9,6 +9,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+client = ["dep:hrn-kernel", "dep:tokio"]
+
 [dependencies]
+hrn-kernel = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, optional = true }

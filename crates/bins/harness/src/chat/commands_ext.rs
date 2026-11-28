@@ -1,4 +1,4 @@
-//! Wave 11c `ChatBackend` handlers: `/wt`, `/memory` (feature-gated), `/init`, `/trace`,
+//! `ChatBackend` slash command handlers: `/wt`, `/init`, `/trace`,
 //! `/dump`, and `/loop --while|--until` condition checks via `hrn-edge-proc`.
 
 use super::ChatBackend;
@@ -28,7 +28,7 @@ impl ChatBackend {
         let old_cwd = self.cwd.clone();
         let req_branch = branch.map(str::to_owned);
         let sid = self.session.clone();
-        let outcome = run_async_safe(&self.handle, async move {
+        let outcome = hrn_edge_rt::block_on_safe(Some(&self.handle), async move {
             relocate_to_worktree(&old_cwd, req_branch.as_deref(), sid.as_deref()).await
         })?;
         if let Some(session_id) = self.session.as_deref() {
@@ -51,39 +51,6 @@ impl ChatBackend {
         self.custom_commands =
             discover_custom_commands(&StdWorkspaceFs, &self.cwd).unwrap_or_default();
         Ok(outcome)
-    }
-
-    /// `/memory [view|stats|search|enqueue|clear]`, routed through the optional `memory` module.
-    pub(super) fn memory_command_live(&mut self, arg: Option<&str>) -> Result<String> {
-        let db_path = crate::app_data_dir()?.join("memory.db");
-        let fallback = self.latest_session_summary_note();
-        crate::modules::run_memory_command(
-            &db_path,
-            &self.cwd,
-            self.active_session_id().as_deref(),
-            arg,
-            fallback.as_deref(),
-        )
-    }
-
-    /// `/agy [status|[flags] <prompt>]`, routed through the optional `agy` module.
-    pub(super) fn agy_command_live(&mut self, arg: Option<&str>) -> Result<String> {
-        crate::modules::run_agy_command(&self.handle, self.tx.clone(), self.cwd.clone(), arg)
-    }
-
-    fn latest_session_summary_note(&self) -> Option<String> {
-        let nodes = self.session_branch().ok().flatten()?;
-        nodes.iter().rev().find_map(|n| match &n.payload {
-            hrn_kernel::DagPayload::Message { msg, .. }
-                if matches!(
-                    msg.role,
-                    hrn_kernel::Role::User | hrn_kernel::Role::Assistant
-                ) && !msg.content.trim().is_empty() =>
-            {
-                Some(msg.content.trim().to_owned())
-            }
-            _ => None,
-        })
     }
 
     /// Bundled `/init` prompt text (`crates/harness/prompts/init.md`).
@@ -183,23 +150,6 @@ fn validate_loop_condition_policy(
         }
     }
     Ok(())
-}
-
-/// Run an async future on `handle` safely from either a blocking thread or a tokio worker.
-fn run_async_safe<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>> + Send,
-    T: Send,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|s| {
-            s.spawn(|| handle.block_on(fut))
-                .join()
-                .map_err(|_| HrnError::Internal("worktree helper thread panicked".into()))?
-        })
-    } else {
-        handle.block_on(fut)
-    }
 }
 
 #[cfg(test)]

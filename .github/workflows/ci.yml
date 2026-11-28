@@ -44,6 +44,9 @@ jobs:
       - name: Architectural gate (xtask check)
         run: cargo xtask check
 
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Clippy (all targets & features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
@@ -54,6 +57,29 @@ jobs:
 
       - name: Bare core build (--no-default-features)
         run: cargo check -p hrn --no-default-features --locked
+
+  removability:
+    name: Module Removability
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: removability
+
+      - name: Prove every module can be removed
+        run: cargo xtask removability
 
   test:
     name: Test (${{ matrix.os }})

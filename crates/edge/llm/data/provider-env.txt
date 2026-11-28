@@ -1,4 +1,4 @@
-# Built-in provider -> environment variable auto-mapping (omp://providers.md).
+# Built-in provider -> environment variable auto-mapping.
 # Format: <provider> <api_key_envs (colon-separated, or '-' for keyless)> [base_url_envs (colon-separated)]
 groq        GROQ_API_KEY
 xai         XAI_API_KEY

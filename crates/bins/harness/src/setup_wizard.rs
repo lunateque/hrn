@@ -145,7 +145,6 @@ pub(crate) async fn run_cli(config_path: &Path, auth_dir: &Path) -> Result {
             provider: None,
             manual: false,
             no_browser: false,
-            method: None,
         };
         auth::login(config_path, auth_dir, &login_args).await?;
     }

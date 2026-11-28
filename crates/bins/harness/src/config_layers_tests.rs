@@ -413,9 +413,9 @@ theme = "titanium"
 }
 
 #[test]
-fn omp_layer_sits_between_default_and_global_with_provenance() {
+fn omp_config_file_is_ignored_on_startup() {
     let dir = std::env::temp_dir().join(format!(
-        "hrn-omp-layer-test-{}-{}",
+        "hrn-no-omp-layer-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -425,23 +425,11 @@ fn omp_layer_sits_between_default_and_global_with_provenance() {
     std::fs::create_dir_all(&omp_dir).expect("mkdir omp");
     std::fs::write(
         omp_dir.join("config.yml"),
-        "\
-defaultThinkingLevel: high
-hideThinkingBlock: true
-colorBlindMode: true
-doubleEscapeAction: branch
-",
+        "defaultThinkingLevel: high\nhideThinkingBlock: true\ncolorBlindMode: true\n",
     )
     .expect("write omp config");
 
-    let global_path = dir.join("global.toml");
-    std::fs::write(&global_path, "thinking = \"low\"\n").expect("write global");
-    let project_path = dir.join("project.toml");
-    std::fs::write(&project_path, "[tui]\ncolor_blind_mode = false\n").expect("write project");
-
     let input = LayerInput {
-        global_path: Some(global_path),
-        project_path: Some(project_path),
         cwd: dir.clone(),
         home: Some(dir.clone()),
         env: BTreeMap::new(),
@@ -449,39 +437,13 @@ doubleEscapeAction: branch
     };
     let merged = load_layers(&input).expect("load layers");
 
-    // Global overrides OMP.
-    assert_eq!(
-        merged.get("thinking").and_then(toml::Value::as_str),
-        Some("low")
-    );
-    assert_eq!(merged.source_of("thinking"), LayerSource::Global);
-
-    // OMP overrides Default.
     assert_eq!(
         merged
             .get("tui.hide_thinking")
             .and_then(toml::Value::as_bool),
-        Some(true)
+        Some(false)
     );
-    assert_eq!(merged.source_of("tui.hide_thinking"), LayerSource::Omp);
-    assert_eq!(
-        LayerSource::Omp.label(),
-        "omp config (~/.omp/agent/config.yml)"
-    );
-    assert_eq!(LayerSource::Omp.kind_tag(), "omp");
-    assert_eq!(LayerSource::Omp.rank(), 1);
-    assert_eq!(
-        merged
-            .get("interaction.double_escape_action")
-            .and_then(toml::Value::as_str),
-        Some("tree")
-    );
-    assert_eq!(
-        merged.source_of("interaction.double_escape_action"),
-        LayerSource::Omp
-    );
-
-    // Project overrides OMP.
+    assert_eq!(merged.source_of("tui.hide_thinking"), LayerSource::Default);
     assert_eq!(
         merged
             .get("tui.color_blind_mode")
@@ -490,11 +452,8 @@ doubleEscapeAction: branch
     );
     assert_eq!(
         merged.source_of("tui.color_blind_mode"),
-        LayerSource::Project
+        LayerSource::Default
     );
-
-    // Default remains untouched where unset in OMP/Global/Project.
-    assert_eq!(merged.source_of("tui.notify"), LayerSource::Default);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

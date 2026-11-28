@@ -291,6 +291,17 @@ pub enum HookEvent {
 
 /// Deterministic lifecycle hook installed in the harness pipeline.
 pub trait HarnessHook: Send + Sync {
+    /// Whether child/leaf subagents spawned via `task` should inherit this hook from their parent
+    /// runtime.
+    ///
+    /// Defaults to `false` so main-session lifecycle hooks (such as `--hook` scripts, automatic
+    /// checkpoints, or mux status reporters) do not run unexpectedly inside parallel leaf workers.
+    /// Hooks designed to operate inside subagent worktrees (such as LSP diagnostics and scope
+    /// guards) opt in by returning `true`.
+    fn inherit_in_subagent(&self) -> bool {
+        false
+    }
+
     /// Inspect or transform messages immediately before an LLM call.
     fn before_llm(&self, _messages: &mut Vec<Msg>) -> BoxFuture<Result> {
         Box::pin(async { Ok(()) })
