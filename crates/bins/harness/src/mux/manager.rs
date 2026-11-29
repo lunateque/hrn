@@ -10,8 +10,9 @@ use crate::mux::drivers::{
 use crate::mux::hooks::{parse_hook_event, read_last_assistant_from_transcript};
 use crate::mux::notify::{
     DEFAULT_TAB_WAIT_TIMEOUT_SECS, InboxReadiness, OrchestratorInbox, PendingOrchestratorNotice,
-    TabWatch, classify_transition_notice, format_rate_limit_warning, format_wakeup_prompt,
-    register_tab_watch, tab_matches_wait_mode,
+    TabWatch, classify_transition_notice, disarm_watchers_on_human_takeover,
+    format_rate_limit_warning, format_wakeup_prompt, register_tab_watch,
+    should_disarm_watchers_on_human_input, tab_matches_wait_mode,
 };
 use crate::mux::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
@@ -1550,6 +1551,7 @@ impl MuxManager {
         });
         self.emit(MuxEvent::TabUpdated { tab: updated.1 });
         self.sub_notify.notify_waiters();
+        self.tab_notify.notify_waiters();
     }
 
     async fn sub_wait_inner(
@@ -1598,12 +1600,25 @@ impl MuxManager {
         }
     }
 
-    fn mark_pane_human_input(&self, pane_id: &str) {
+    fn mark_pane_human_input(&self, pane_id: &str, submits_line: bool) {
         let now = Instant::now();
         let mut guard = lock_unpoisoned(&self.state);
         for tab in guard.tabs.values_mut() {
             if tab.dto.pane_id == pane_id {
                 tab.inbox.mark_human_input(now);
+                let has_running_subagents = tab
+                    .subagents
+                    .values()
+                    .any(|entry| !entry.dto.status.is_terminal());
+                if should_disarm_watchers_on_human_input(
+                    tab.dto.effective_role(),
+                    tab.dto.status,
+                    tab.initial_prompt_pending,
+                    has_running_subagents,
+                    submits_line,
+                ) {
+                    disarm_watchers_on_human_takeover(&mut tab.watchers);
+                }
                 break;
             }
         }
@@ -2025,7 +2040,8 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
-        self.0.mark_pane_human_input(&pane_id);
+        let submits_line = data.contains(&b'\r') || data.contains(&b'\n');
+        self.0.mark_pane_human_input(&pane_id, submits_line);
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
@@ -2037,7 +2053,16 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>> {
-        self.0.mark_pane_human_input(&pane_id);
+        let submits_line = req.submit_enter
+            || req
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains('\r') || t.contains('\n'))
+            || req.data_base64.as_deref().is_some_and(|b64| {
+                B64.decode(b64.as_bytes())
+                    .is_ok_and(|bytes| bytes.contains(&b'\r') || bytes.contains(&b'\n'))
+            });
+        self.0.mark_pane_human_input(&pane_id, submits_line);
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
@@ -2466,11 +2491,20 @@ fn on_tab_status_transition_locked(
         return false;
     }
 
+    let has_running_subagents = tab
+        .subagents
+        .values()
+        .any(|entry| !entry.dto.status.is_terminal());
+
     let mut fired = Vec::new();
     for (observer_id, watch) in &mut tab.watchers {
-        if let Some(kind) =
-            classify_transition_notice(prev_status, next_status, turn_finished_hook, watch)
-        {
+        if let Some(kind) = classify_transition_notice(
+            prev_status,
+            next_status,
+            turn_finished_hook,
+            has_running_subagents,
+            watch,
+        ) {
             fired.push((observer_id.clone(), kind));
         }
     }
