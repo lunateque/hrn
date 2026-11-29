@@ -354,7 +354,12 @@ pub(crate) async fn run_mux_command(
             None => {
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                     let cwd = std::env::current_dir()?;
-                    crate::mux::tui_client::run_mux_tui_client(client, cwd).await
+                    crate::mux::tui_client::run_mux_tui_client(
+                        client,
+                        cwd,
+                        Some(run_file_path.to_path_buf()),
+                    )
+                    .await
                 } else {
                     let tabs = client.list_tabs().await?;
                     print_tabs(&tabs, false)?;
@@ -433,6 +438,7 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             workspace,
             title,
             model,
+            resume,
             prompt,
             notify,
             no_notify,
@@ -446,6 +452,7 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
                 workspace,
                 title,
                 model,
+                resume,
                 prompt,
                 observer,
                 json,
@@ -550,6 +557,7 @@ async fn run_new_session_subcommand(
     workspace: Option<String>,
     title: Option<String>,
     model: Option<String>,
+    resume_session_id: Option<String>,
     prompt: Option<String>,
     notify_tab_id: Option<String>,
     json: bool,
@@ -569,6 +577,7 @@ async fn run_new_session_subcommand(
             workspace,
             title,
             model,
+            resume_session_id,
             initial_prompt: prompt,
             notify_tab_id,
             role: TabRole::Session,
@@ -625,6 +634,7 @@ async fn run_ws_new_session_subcommand(
     workspace: Option<String>,
     title: Option<String>,
     model: Option<String>,
+    resume_session_id: Option<String>,
     prompt: Option<String>,
     notify: bool,
     no_notify: bool,
@@ -656,6 +666,7 @@ async fn run_ws_new_session_subcommand(
                 cols: None,
                 rows: None,
                 notify_tab_id,
+                resume_session_id,
             },
         )
         .await?;
@@ -679,6 +690,7 @@ async fn run_workspace_scoped_subcommand(
             workspace,
             title,
             model,
+            resume,
             prompt,
             notify,
             no_notify,
@@ -692,6 +704,7 @@ async fn run_workspace_scoped_subcommand(
                 workspace,
                 title,
                 model,
+                resume,
                 prompt,
                 notify,
                 no_notify,
@@ -801,6 +814,10 @@ async fn run_config_subcommand(client: &IpcClient, args: MuxConfigArgs) -> Resul
     }
     if let Some(flag) = args.persist_workspaces {
         cfg.persist_workspaces = flag;
+        mutated = true;
+    }
+    if let Some(flag) = args.persist_sessions {
+        cfg.persist_sessions = flag;
         mutated = true;
     }
     if let Some(cap) = args.max_tabs_per_workspace {
@@ -980,7 +997,7 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         }
     };
     out(&format!(
-        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  orchestrator_notify:  {}\n  notify_max_per_hour:  {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
+        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  persist_sessions:     {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  orchestrator_notify:  {}\n  notify_max_per_hour:  {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
         cfg.configured,
         cfg.startup.as_str(),
         cfg.director.driver.as_str(),
@@ -991,6 +1008,7 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         cfg.subdirector.auto_start,
         cfg.default_session_driver.as_str(),
         cfg.persist_workspaces,
+        cfg.persist_sessions,
         fmt_cap(cfg.max_tabs_per_workspace),
         fmt_cap(cfg.max_total_tabs),
         cfg.orchestrator_notify,
@@ -1113,6 +1131,7 @@ struct SpawnTabArgs<'a> {
     workspace: Option<String>,
     title: Option<String>,
     model: Option<String>,
+    resume_session_id: Option<String>,
     initial_prompt: Option<String>,
     notify_tab_id: Option<String>,
     role: TabRole,
@@ -1148,6 +1167,7 @@ async fn spawn_orchestrator_tab(
             workspace,
             title: Some(title.to_owned()),
             model: resolved_model,
+            resume_session_id: None,
             initial_prompt: prompt,
             notify_tab_id: None,
             role,
@@ -1183,6 +1203,7 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             cols: None,
             rows: None,
             notify_tab_id: args.notify_tab_id,
+            resume_session_id: args.resume_session_id,
         })
         .await
 }

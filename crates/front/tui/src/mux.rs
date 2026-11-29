@@ -110,6 +110,12 @@ pub enum MuxUiUpdate {
         /// Pane identifier whose stream closed.
         pane_id: String,
     },
+    /// Daemon SSE bridge reconnected to a restarted daemon; reset any stale PTY attachment so the
+    /// following workspace/tab snapshots cleanly re-attach the selected pane.
+    DaemonReconnected {
+        /// Human-readable status notice displayed in the footer.
+        notice: String,
+    },
     /// Non-fatal error banner displayed in the status footer.
     Error(String),
 }

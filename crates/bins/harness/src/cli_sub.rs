@@ -287,6 +287,9 @@ pub(crate) enum MuxCommand {
         /// Optional model alias or override passed to the agent CLI.
         #[arg(long)]
         model: Option<String>,
+        /// Optional native CLI session/conversation ID to resume (`--resume` / `codex resume`).
+        #[arg(long, value_name = "SESSION_ID")]
+        resume: Option<String>,
         /// Optional initial prompt submitted once the tab is ready.
         #[arg(long)]
         prompt: Option<String>,
@@ -439,6 +442,9 @@ pub(crate) struct MuxConfigArgs {
     /// Persist workspace definitions across daemon restarts (`true`/`false`).
     #[arg(long)]
     pub(crate) persist_workspaces: Option<bool>,
+    /// Persist open tabs and resume CLI sessions across daemon restarts (`true`/`false`).
+    #[arg(long)]
+    pub(crate) persist_sessions: Option<bool>,
     /// Maximum concurrent L1 sessions per workspace (`0` = unlimited, default `8`).
     #[arg(long, value_name = "N")]
     pub(crate) max_tabs_per_workspace: Option<usize>,

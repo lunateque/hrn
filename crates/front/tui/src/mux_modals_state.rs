@@ -158,7 +158,7 @@ impl NewWorkspaceForm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "wizard mode flag plus four independent daemon config toggles"
+    reason = "wizard mode flag plus five independent daemon config toggles"
 )]
 pub(crate) struct DaemonConfigForm {
     pub(crate) is_wizard: bool,
@@ -172,6 +172,7 @@ pub(crate) struct DaemonConfigForm {
     pub(crate) default_session_driver_idx: usize,
     pub(crate) startup_idx: usize,
     pub(crate) persist_workspaces: bool,
+    pub(crate) persist_sessions: bool,
     pub(crate) max_tabs_per_workspace: usize,
     pub(crate) max_total_tabs: usize,
     pub(crate) orchestrator_notify: bool,
@@ -181,7 +182,7 @@ pub(crate) struct DaemonConfigForm {
 }
 
 impl DaemonConfigForm {
-    pub(crate) const FIELD_COUNT: usize = 13;
+    pub(crate) const FIELD_COUNT: usize = 14;
     pub(crate) const ORCHESTRATOR_DRIVERS: [AgentDriverKind; 4] = [
         AgentDriverKind::Hrn,
         AgentDriverKind::Claude,
@@ -221,6 +222,7 @@ impl DaemonConfigForm {
             default_session_driver_idx,
             startup_idx,
             persist_workspaces: cfg.persist_workspaces,
+            persist_sessions: cfg.persist_sessions,
             max_tabs_per_workspace: cfg.max_tabs_per_workspace,
             max_total_tabs: cfg.max_total_tabs,
             orchestrator_notify: cfg.orchestrator_notify,
@@ -295,19 +297,20 @@ impl DaemonConfigForm {
                 self.startup_idx = step_ring(self.startup_idx, MuxStartupView::all().len(), delta);
             }
             8 => self.persist_workspaces = !self.persist_workspaces,
-            9 => {
+            9 => self.persist_sessions = !self.persist_sessions,
+            10 => {
                 self.max_tabs_per_workspace = step_limit(
                     self.max_tabs_per_workspace,
                     &Self::WORKSPACE_TAB_CAP_PRESETS,
                     delta,
                 );
             }
-            10 => {
+            11 => {
                 self.max_total_tabs =
                     step_limit(self.max_total_tabs, &Self::TOTAL_TAB_CAP_PRESETS, delta);
             }
-            11 => self.orchestrator_notify = !self.orchestrator_notify,
-            12 => {
+            12 => self.orchestrator_notify = !self.orchestrator_notify,
+            13 => {
                 self.notify_max_per_hour = step_limit(
                     self.notify_max_per_hour,
                     &Self::NOTIFY_RATE_CAP_PRESETS,
@@ -334,6 +337,7 @@ impl DaemonConfigForm {
             },
             default_session_driver: self.default_session_driver(),
             persist_workspaces: self.persist_workspaces,
+            persist_sessions: self.persist_sessions,
             max_tabs_per_workspace: self.max_tabs_per_workspace,
             max_total_tabs: self.max_total_tabs,
             orchestrator_notify: self.orchestrator_notify,
@@ -404,28 +408,35 @@ mod tests {
         assert_eq!(saved.max_tabs_per_workspace, 5);
         assert_eq!(saved.max_total_tabs, 24);
 
-        // Stepping forward from custom 5 snaps to next preset (6), then 8.
+        // Toggle persist_sessions (field 9).
+        assert!(form.persist_sessions);
         form.field = 9;
+        form.step_active_field(1);
+        assert!(!form.persist_sessions);
+
+        // Stepping forward from custom 5 snaps to next preset (6), then 8.
+        form.field = 10;
         form.step_active_field(1);
         assert_eq!(form.max_tabs_per_workspace, 6);
         form.step_active_field(1);
         assert_eq!(form.max_tabs_per_workspace, 8);
 
         // Stepping backward from 24 on total tabs moves to 16.
-        form.field = 10;
+        form.field = 11;
         form.step_active_field(-1);
         assert_eq!(form.max_total_tabs, 16);
 
-        // Toggle orchestrator_notify (field 11) and step notify_max_per_hour (field 12).
+        // Toggle orchestrator_notify (field 12) and step notify_max_per_hour (field 13).
         assert!(form.orchestrator_notify);
-        form.field = 11;
+        form.field = 12;
         form.step_active_field(1);
         assert!(!form.orchestrator_notify);
         assert_eq!(form.notify_max_per_hour, 30);
-        form.field = 12;
+        form.field = 13;
         form.step_active_field(1);
         assert_eq!(form.notify_max_per_hour, 60);
         let saved2 = form.to_config();
+        assert!(!saved2.persist_sessions);
         assert!(!saved2.orchestrator_notify);
         assert_eq!(saved2.notify_max_per_hour, 60);
     }

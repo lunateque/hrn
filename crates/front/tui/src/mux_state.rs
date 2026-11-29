@@ -334,6 +334,16 @@ impl MuxAppState {
                     false
                 }
             }
+            MuxUiUpdate::DaemonReconnected { notice } => {
+                backend.detach_pane();
+                self.active_pane_id = None;
+                self.parser =
+                    vt100::Parser::new(self.pane_rows, self.pane_cols, DEFAULT_SCROLLBACK);
+                self.mode = MuxMode::Nav;
+                self.prefix_active = false;
+                self.status_notice = Some(notice);
+                true
+            }
             MuxUiUpdate::Error(msg) => {
                 self.status_notice = Some(msg);
                 true
@@ -1389,6 +1399,7 @@ impl MuxAppState {
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
             notify_tab_id: None,
+            resume_session_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1632,6 +1643,7 @@ impl MuxAppState {
                     cols: Some(self.pane_cols),
                     rows: Some(self.pane_rows),
                     notify_tab_id: None,
+                    resume_session_id: None,
                 };
                 match backend.create_tab(req) {
                     Ok(tab) => {
@@ -1720,6 +1732,7 @@ impl MuxAppState {
                                 cols: Some(self.pane_cols),
                                 rows: Some(self.pane_rows),
                                 notify_tab_id: None,
+                                resume_session_id: None,
                             };
                             match backend.create_tab(tab_req) {
                                 Ok(tab) => {
@@ -1910,6 +1923,7 @@ impl MuxAppState {
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
             notify_tab_id: None,
+            resume_session_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1993,6 +2007,7 @@ impl MuxAppState {
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
             notify_tab_id: None,
+            resume_session_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -2102,6 +2117,7 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         attached: Mutex<Vec<String>>,
+        detached: Mutex<usize>,
         sent_bytes: Mutex<Vec<(String, Vec<u8>)>>,
         created_tabs: Mutex<Vec<CreateTabRequest>>,
         created_workspaces: Mutex<Vec<CreateWorkspaceRequest>>,
@@ -2219,7 +2235,9 @@ mod tests {
             Ok(())
         }
 
-        fn detach_pane(&self) {}
+        fn detach_pane(&self) {
+            *self.detached.lock().expect("lock") += 1;
+        }
 
         fn send_pty_bytes(&self, pane_id: &str, data: Vec<u8>) -> Result<(), String> {
             self.sent_bytes
@@ -3002,5 +3020,78 @@ mod tests {
             );
         }
         assert_eq!(state.monitor_scroll, max_scroll);
+    }
+
+    #[test]
+    fn daemon_reconnected_resets_active_pane_and_reattaches_reused_pane_id() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 100, 30);
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![sample_tab(
+                "tab_0",
+                0,
+                None,
+                AgentDriverKind::Hrn,
+                true,
+            )]),
+            &backend,
+        );
+        state.select_director(&backend);
+        state.mode = MuxMode::Attached;
+        state.apply_update(
+            MuxUiUpdate::PtyBytes {
+                pane_id: "pane_tab_0".to_owned(),
+                bytes: b"OLD_DAEMON_OUTPUT\r\n".to_vec(),
+            },
+            &backend,
+        );
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_0"));
+        assert!(
+            state
+                .parser
+                .screen()
+                .contents()
+                .contains("OLD_DAEMON_OUTPUT")
+        );
+        backend.attached.lock().expect("lock").clear();
+
+        let detaches_before = *backend.detached.lock().expect("lock");
+        state.apply_update(
+            MuxUiUpdate::DaemonReconnected {
+                notice: "Reconnected to hrn daemon (127.0.0.1:55555)".to_owned(),
+            },
+            &backend,
+        );
+        assert_eq!(state.active_pane_id, None);
+        assert_eq!(state.mode, MuxMode::Nav);
+        assert!(*backend.detached.lock().expect("lock") > detaches_before);
+        assert!(
+            !state
+                .parser
+                .screen()
+                .contents()
+                .contains("OLD_DAEMON_OUTPUT")
+        );
+        assert_eq!(
+            state.status_notice.as_deref(),
+            Some("Reconnected to hrn daemon (127.0.0.1:55555)")
+        );
+
+        // Restarted daemon reuses the exact same `pane_tab_0` identifier — TUI must re-attach.
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![sample_tab(
+                "tab_0",
+                0,
+                None,
+                AgentDriverKind::Hrn,
+                true,
+            )]),
+            &backend,
+        );
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_0"));
+        assert_eq!(
+            backend.attached.lock().expect("lock").as_slice(),
+            &["pane_tab_0".to_owned()]
+        );
     }
 }

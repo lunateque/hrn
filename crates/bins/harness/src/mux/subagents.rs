@@ -292,6 +292,7 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
         driver: input.driver,
         cwd: work_cwd.clone(),
         model: input.model_override.clone(),
+        resume_session_id: None,
         cols: 120,
         rows: 36,
         hook_url: input.hook_url.clone(),

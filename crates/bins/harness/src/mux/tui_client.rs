@@ -14,16 +14,75 @@ use hrn_kernel::{HrnError, Result};
 use hrn_tui::{
     MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiSender, MuxUiUpdate, mux_channel, run_mux_tui,
 };
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle;
 
 const SSE_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
-const SSE_BACKOFF_MAX: Duration = Duration::from_secs(3);
+const SSE_BACKOFF_MAX: Duration = Duration::from_secs(2);
 const PTY_WRITE_COALESCE_MAX_BYTES: usize = 16 * 1024;
+
+/// Hot-swappable handle to the active daemon [`IpcClient`], updated automatically when a
+/// restarted local daemon publishes a new `run.json`.
+#[derive(Clone)]
+struct SharedIpcClient(Arc<RwLock<Arc<IpcClient>>>);
+
+impl SharedIpcClient {
+    fn new(client: IpcClient) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(client))))
+    }
+
+    fn current(&self) -> Arc<IpcClient> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn replace(&self, next: Arc<IpcClient>) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonReloadOutcome {
+    /// Reconnected to a newly started daemon discovered via `run.json`.
+    Swapped(SocketAddr),
+    /// Existing daemon endpoint answered `GET /v1/health` again.
+    SameHealthy,
+    /// Neither the previous daemon nor any `run.json` replacement is reachable yet.
+    Offline,
+}
+
+async fn try_reload_daemon_client(
+    shared: &SharedIpcClient,
+    run_file_path: Option<&Path>,
+) -> DaemonReloadOutcome {
+    let current = shared.current();
+    if let Some(path) = run_file_path
+        && let Ok(candidate) = IpcClient::from_run_file(path)
+        && !current.same_endpoint(&candidate)
+        && candidate.health().await.is_ok()
+    {
+        let addr = candidate.addr();
+        shared.replace(Arc::new(candidate));
+        return DaemonReloadOutcome::Swapped(addr);
+    }
+    if current.health().await.is_ok() {
+        return DaemonReloadOutcome::SameHealthy;
+    }
+    DaemonReloadOutcome::Offline
+}
 
 enum PtyWsCmd {
     Bytes(Vec<u8>),
@@ -46,14 +105,14 @@ impl ActivePtyHandle {
 }
 
 struct IpcMuxUiBackend {
-    client: Arc<IpcClient>,
+    client: SharedIpcClient,
     rt: Handle,
     ui_tx: MuxUiSender,
     active_pty: Mutex<Option<ActivePtyHandle>>,
 }
 
 impl IpcMuxUiBackend {
-    fn new(client: Arc<IpcClient>, rt: Handle, ui_tx: MuxUiSender) -> Self {
+    fn new(client: SharedIpcClient, rt: Handle, ui_tx: MuxUiSender) -> Self {
         Self {
             client,
             rt,
@@ -81,20 +140,23 @@ impl Drop for IpcMuxUiBackend {
 
 impl MuxUiBackend for IpcMuxUiBackend {
     fn get_config(&self) -> std::result::Result<MuxConfigDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.get_mux_config())
+            .block_on(client.get_mux_config())
             .map_err(|e| e.to_string())
     }
 
     fn update_config(&self, cfg: MuxConfigDto) -> std::result::Result<MuxConfigDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.update_mux_config(&cfg))
+            .block_on(client.update_mux_config(&cfg))
             .map_err(|e| e.to_string())
     }
 
     fn list_workspaces(&self) -> std::result::Result<Vec<WorkspaceDto>, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.list_workspaces())
+            .block_on(client.list_workspaces())
             .map_err(|e| e.to_string())
     }
 
@@ -102,8 +164,9 @@ impl MuxUiBackend for IpcMuxUiBackend {
         &self,
         req: CreateWorkspaceRequest,
     ) -> std::result::Result<WorkspaceDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.create_workspace(&req))
+            .block_on(client.create_workspace(&req))
             .map_err(|e| e.to_string())
     }
 
@@ -112,51 +175,58 @@ impl MuxUiBackend for IpcMuxUiBackend {
         workspace_id: &str,
         name: String,
     ) -> std::result::Result<WorkspaceDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.rename_workspace(workspace_id, name))
+            .block_on(client.rename_workspace(workspace_id, name))
             .map_err(|e| e.to_string())
     }
 
     fn close_workspace(&self, workspace_id: &str) -> std::result::Result<(), String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.close_workspace(workspace_id))
+            .block_on(client.close_workspace(workspace_id))
             .map_err(|e| e.to_string())
     }
 
     fn list_tabs(&self) -> std::result::Result<Vec<TabDto>, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.list_tabs())
+            .block_on(client.list_tabs())
             .map_err(|e| e.to_string())
     }
 
     fn create_tab(&self, req: CreateTabRequest) -> std::result::Result<TabDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.create_tab(&req))
+            .block_on(client.create_tab(&req))
             .map_err(|e| e.to_string())
     }
 
     fn rename_tab(&self, tab_id: &str, title: String) -> std::result::Result<TabDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.rename_tab(tab_id, title))
+            .block_on(client.rename_tab(tab_id, title))
             .map_err(|e| e.to_string())
     }
 
     fn send_prompt(&self, tab_id: &str, prompt: String) -> std::result::Result<(), String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.send_tab_prompt(tab_id, prompt))
+            .block_on(client.send_tab_prompt(tab_id, prompt))
             .map_err(|e| e.to_string())
     }
 
     fn close_tab(&self, tab_id: &str) -> std::result::Result<(), String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.close_tab(tab_id))
+            .block_on(client.close_tab(tab_id))
             .map_err(|e| e.to_string())
     }
 
     fn attach_pane(&self, pane_id: &str, cols: u16, rows: u16) -> std::result::Result<(), String> {
         self.detach_locked();
 
-        let client = Arc::clone(&self.client);
+        let client = self.client.current();
         let pane = pane_id.to_owned();
         let stream = self
             .rt
@@ -251,14 +321,16 @@ impl MuxUiBackend for IpcMuxUiBackend {
     }
 
     fn sub_result(&self, tab_id: &str, sub_id: &str) -> std::result::Result<SubResultDto, String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.sub_result(tab_id, sub_id))
+            .block_on(client.sub_result(tab_id, sub_id))
             .map_err(|e| e.to_string())
     }
 
     fn shutdown_daemon(&self) -> std::result::Result<(), String> {
+        let client = self.client.current();
         self.rt
-            .block_on(self.client.shutdown())
+            .block_on(client.shutdown())
             .map_err(|e| e.to_string())
     }
 }
@@ -305,30 +377,96 @@ async fn run_pty_ws_writer<W: tokio::io::AsyncWrite + Unpin>(
     let _ = writer.send_close().await;
 }
 
-/// Launch the fullscreen interactive `hrn-mux` TUI connected to `client`.
-pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) -> Result<()> {
-    let client = Arc::new(client);
-    let rt = Handle::current();
-    let (ui_tx, ui_rx) = mux_channel();
+async fn push_daemon_snapshots(client: &IpcClient, sse_tx: &MuxUiSender) -> bool {
+    if let Ok(cfg) = client.get_mux_config().await
+        && sse_tx
+            .send(MuxUiUpdate::ConfigSnapshot(Box::new(cfg)))
+            .is_err()
+    {
+        return false;
+    }
+    if let Ok(workspaces) = client.list_workspaces().await
+        && sse_tx
+            .send(MuxUiUpdate::WorkspacesSnapshot(workspaces))
+            .is_err()
+    {
+        return false;
+    }
+    if let Ok(tabs) = client.list_tabs().await
+        && sse_tx.send(MuxUiUpdate::TabsSnapshot(tabs)).is_err()
+    {
+        return false;
+    }
+    true
+}
 
-    let sse_client = Arc::clone(&client);
-    let sse_tx = ui_tx.clone();
-    let sse_task = tokio::spawn(async move {
-        let mut backoff = SSE_BACKOFF_INITIAL;
-        loop {
-            match sse_client.subscribe_mux_events().await {
-                Ok(mut stream) => {
-                    backoff = SSE_BACKOFF_INITIAL;
-                    while let Ok(Some(env)) = stream.next_event().await {
-                        if sse_tx.send(MuxUiUpdate::MuxEvent(Box::new(env))).is_err() {
-                            return;
-                        }
+async fn wait_for_daemon_recovery(
+    shared: &SharedIpcClient,
+    run_file_path: Option<&Path>,
+    sse_tx: &MuxUiSender,
+    reported_offline: &mut bool,
+) -> bool {
+    let mut backoff = SSE_BACKOFF_INITIAL;
+    loop {
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+        match try_reload_daemon_client(shared, run_file_path).await {
+            DaemonReloadOutcome::Swapped(addr) => {
+                *reported_offline = false;
+                return sse_tx
+                    .send(MuxUiUpdate::DaemonReconnected {
+                        notice: format!("Reconnected to hrn daemon ({addr})"),
+                    })
+                    .is_ok();
+            }
+            DaemonReloadOutcome::SameHealthy => {
+                *reported_offline = false;
+                return true;
+            }
+            DaemonReloadOutcome::Offline => {
+                if !*reported_offline {
+                    *reported_offline = true;
+                    if sse_tx
+                        .send(MuxUiUpdate::Error(
+                            "daemon disconnected — waiting for restart".to_owned(),
+                        ))
+                        .is_err()
+                    {
+                        return false;
                     }
                 }
-                Err(err) => {
+            }
+        }
+    }
+}
+
+async fn run_sse_reconnect_loop(
+    shared: SharedIpcClient,
+    run_file_path: Option<PathBuf>,
+    sse_tx: MuxUiSender,
+) {
+    let mut needs_snapshot = false;
+    let mut reported_offline = false;
+    loop {
+        let client = shared.current();
+        match client.subscribe_mux_events().await {
+            Ok(mut stream) => {
+                reported_offline = false;
+                if needs_snapshot && !push_daemon_snapshots(&client, &sse_tx).await {
+                    return;
+                }
+                while let Ok(Some(env)) = stream.next_event().await {
+                    if sse_tx.send(MuxUiUpdate::MuxEvent(Box::new(env))).is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                if !reported_offline {
+                    reported_offline = true;
                     if sse_tx
                         .send(MuxUiUpdate::Error(format!(
-                            "daemon event stream reconnecting: {err}"
+                            "daemon disconnected, waiting for reconnect: {err}"
                         )))
                         .is_err()
                     {
@@ -336,31 +474,42 @@ pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) 
                     }
                 }
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
-            if let Ok(cfg) = sse_client.get_mux_config().await
-                && sse_tx
-                    .send(MuxUiUpdate::ConfigSnapshot(Box::new(cfg)))
-                    .is_err()
-            {
-                return;
-            }
-            if let Ok(workspaces) = sse_client.list_workspaces().await
-                && sse_tx
-                    .send(MuxUiUpdate::WorkspacesSnapshot(workspaces))
-                    .is_err()
-            {
-                return;
-            }
-            if let Ok(tabs) = sse_client.list_tabs().await
-                && sse_tx.send(MuxUiUpdate::TabsSnapshot(tabs)).is_err()
-            {
-                return;
-            }
         }
-    });
+        needs_snapshot = true;
+        if !wait_for_daemon_recovery(
+            &shared,
+            run_file_path.as_deref(),
+            &sse_tx,
+            &mut reported_offline,
+        )
+        .await
+        {
+            return;
+        }
+    }
+}
 
-    let backend = IpcMuxUiBackend::new(client, rt, ui_tx);
+/// Launch the fullscreen interactive `hrn-mux` TUI connected to `client`.
+///
+/// When `run_file_path` is provided (local daemon mode), dropping the daemon event stream triggers
+/// automatic `run.json` reload so the TUI seamlessly attaches to a restarted daemon without
+/// exiting.
+pub(crate) async fn run_mux_tui_client(
+    client: IpcClient,
+    default_cwd: PathBuf,
+    run_file_path: Option<PathBuf>,
+) -> Result<()> {
+    let shared = SharedIpcClient::new(client);
+    let rt = Handle::current();
+    let (ui_tx, ui_rx) = mux_channel();
+
+    let sse_task = tokio::spawn(run_sse_reconnect_loop(
+        shared.clone(),
+        run_file_path,
+        ui_tx.clone(),
+    ));
+
+    let backend = IpcMuxUiBackend::new(shared, rt, ui_tx);
     let action = tokio::task::spawn_blocking(move || {
         run_mux_tui(&backend, &ui_rx, MuxTuiOptions { default_cwd })
     })
@@ -374,4 +523,95 @@ pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) 
         out("hrn daemon stopped\n");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hrn_edge_ipc::{HealthResponse, RunFile, write_run_file};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn try_reload_daemon_client_swaps_on_updated_run_file() {
+        // Reserve and immediately release an ephemeral port so the initial client is unreachable.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let old_client = IpcClient::new(
+            dead_addr,
+            "old-token".to_owned(),
+            Some("SHA256:old".to_owned()),
+        )
+        .expect("old client");
+        let shared = SharedIpcClient::new(old_client);
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("hrn-tui-reconnect-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+        let run_file = temp_dir.join("run.json");
+
+        assert_eq!(
+            try_reload_daemon_client(&shared, Some(&run_file)).await,
+            DaemonReloadOutcome::Offline
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind live");
+        let live_addr = listener.local_addr().expect("live addr");
+        let server = tokio::spawn(async move {
+            let body = serde_json::to_string(&HealthResponse {
+                status: "ok".to_owned(),
+                pid: 4242,
+                version: "0.1.0".to_owned(),
+                host_key: "SHA256:restarted".to_owned(),
+                sessions: 0,
+            })
+            .expect("json");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.expect("read req");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains("authorization: Bearer new-token")
+                        || req.contains("Authorization: Bearer new-token"),
+                    "expected new bearer token in health request: {req}"
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write resp");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        write_run_file(
+            &run_file,
+            &RunFile {
+                pid: 4242,
+                addr: live_addr.to_string(),
+                token: "new-token".to_owned(),
+                host_key: "SHA256:restarted".to_owned(),
+                started_at_ms: 1,
+            },
+        )
+        .expect("write run.json");
+
+        assert_eq!(
+            try_reload_daemon_client(&shared, Some(&run_file)).await,
+            DaemonReloadOutcome::Swapped(live_addr)
+        );
+        assert_eq!(shared.current().addr(), live_addr);
+
+        assert_eq!(
+            try_reload_daemon_client(&shared, Some(&run_file)).await,
+            DaemonReloadOutcome::SameHealthy
+        );
+
+        server.await.expect("mock health server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

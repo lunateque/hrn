@@ -104,6 +104,7 @@ fn build_mux_toml_table(cfg: &MuxConfigDto) -> Table {
         value(cfg.default_session_driver.as_str()),
     );
     mux.insert("persist_workspaces", value(cfg.persist_workspaces));
+    mux.insert("persist_sessions", value(cfg.persist_sessions));
     mux.insert(
         "max_tabs_per_workspace",
         value(i64::try_from(cfg.max_tabs_per_workspace).unwrap_or(i64::MAX)),
@@ -235,6 +236,7 @@ theme = \"titanium\"
             },
             default_session_driver: AgentDriverKind::Hrn,
             persist_workspaces: true,
+            persist_sessions: false,
             max_tabs_per_workspace: 6,
             max_total_tabs: 18,
             orchestrator_notify: false,
@@ -271,6 +273,8 @@ theme = \"titanium\"
         assert_eq!(parsed.mux.subdirector.driver, AgentDriverKind::Codex);
         assert!(!parsed.mux.subdirector.auto_start);
         assert_eq!(parsed.mux.default_session_driver, AgentDriverKind::Hrn);
+        assert!(parsed.mux.persist_workspaces);
+        assert!(!parsed.mux.persist_sessions);
         assert_eq!(parsed.mux.max_tabs_per_workspace, 6);
         assert_eq!(parsed.mux.max_total_tabs, 18);
         assert!(!parsed.mux.orchestrator_notify);
