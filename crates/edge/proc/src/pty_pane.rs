@@ -264,6 +264,9 @@ impl PtyPane {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        if self.size() == (cols, rows) {
+            return Ok(());
+        }
         if let Some(master) = lock(&self.master).as_ref() {
             master
                 .resize(PtySize {
@@ -478,7 +481,10 @@ fn contain_child(
     Ok((assigned.then_some(job), None))
 }
 
-fn read_loop(
+/// Read buffer size for the PTY reader thread (32 KiB cuts syscall overhead on burst output).
+const PTY_READ_BUF_BYTES: usize = 32 * 1024;
+
+pub(crate) fn read_loop(
     mut reader: Box<dyn Read + Send>,
     parser: &Mutex<vt100::Parser>,
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
@@ -486,7 +492,7 @@ fn read_loop(
     reply_queries: &AtomicBool,
 ) {
     let mut scanner = TerminalQueryScanner::new();
-    let mut raw = [0u8; 4096];
+    let mut raw = vec![0u8; PTY_READ_BUF_BYTES];
     loop {
         match reader.read(&mut raw) {
             Ok(0) => break,
@@ -496,14 +502,15 @@ fn read_loop(
                 let replies = {
                     let mut guard = lock(parser);
                     if should_reply && (scanner.in_escape() || chunk.contains(&0x1B)) {
-                        for &byte in chunk {
-                            guard.process(&[byte]);
-                            scanner.feed_byte_with_cursor(byte, || {
-                                let (row, col) = guard.screen().cursor_position();
+                        scanner.scan_chunk_with_processor(
+                            chunk,
+                            &mut *guard,
+                            vt100::Parser::process,
+                            |parser| {
+                                let (row, col) = parser.screen().cursor_position();
                                 (row.saturating_add(1), col.saturating_add(1))
-                            });
-                        }
-                        scanner.take_replies()
+                            },
+                        )
                     } else {
                         guard.process(chunk);
                         Vec::new()
@@ -514,7 +521,9 @@ fn read_loop(
                 {
                     let _ = input.write_all(&replies).and_then(|()| input.flush());
                 }
-                let _ = broadcast_tx.send(chunk.to_vec());
+                if broadcast_tx.receiver_count() > 0 {
+                    let _ = broadcast_tx.send(chunk.to_vec());
+                }
             }
             // The PTY closing mid-read surfaces as BrokenPipe on Windows and EIO (5) on Linux.
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,

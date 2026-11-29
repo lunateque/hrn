@@ -2,7 +2,7 @@
 //!
 //! Spawns a background SSE subscriber (`GET /v1/mux/events`) and manages one swappable RFC 6455
 //! binary PTY WebSocket (`/v1/mux/panes/{pane_id}/ws`) for the currently focused pane, feeding
-//! updates into [`hrn_tui::run_mux_tui`] over a standard [`std::sync::mpsc`] channel.
+//! updates into [`hrn_tui::run_mux_tui`] over [`hrn_tui::mux_channel`].
 
 use crate::term::out;
 use hrn_edge_http::WsEvent;
@@ -11,9 +11,11 @@ use hrn_edge_ipc::{
     WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
-use hrn_tui::{MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiUpdate, run_mux_tui};
+use hrn_tui::{
+    MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiSender, MuxUiUpdate, mux_channel, run_mux_tui,
+};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -21,6 +23,7 @@ use tokio::task::JoinHandle;
 
 const SSE_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 const SSE_BACKOFF_MAX: Duration = Duration::from_secs(3);
+const PTY_WRITE_COALESCE_MAX_BYTES: usize = 16 * 1024;
 
 enum PtyWsCmd {
     Bytes(Vec<u8>),
@@ -45,12 +48,12 @@ impl ActivePtyHandle {
 struct IpcMuxUiBackend {
     client: Arc<IpcClient>,
     rt: Handle,
-    ui_tx: mpsc::Sender<MuxUiUpdate>,
+    ui_tx: MuxUiSender,
     active_pty: Mutex<Option<ActivePtyHandle>>,
 }
 
 impl IpcMuxUiBackend {
-    fn new(client: Arc<IpcClient>, rt: Handle, ui_tx: mpsc::Sender<MuxUiUpdate>) -> Self {
+    fn new(client: Arc<IpcClient>, rt: Handle, ui_tx: MuxUiSender) -> Self {
         Self {
             client,
             rt,
@@ -146,42 +149,17 @@ impl MuxUiBackend for IpcMuxUiBackend {
         let stream = self
             .rt
             .block_on(async move {
-                // Resize the remote ConPTY before upgrading so the server's initial screen
-                // snapshot already matches the TUI viewport.
-                let _ = client.pane_resize(&pane, cols, rows).await;
-                client.connect_pane_ws(&pane).await
+                // Pass viewport dimensions on the WS upgrade URI so the daemon resizes ConPTY
+                // before capturing the initial snapshot in a single loopback round-trip.
+                client
+                    .connect_pane_ws_sized(&pane, Some((cols, rows)))
+                    .await
             })
             .map_err(|e| e.to_string())?;
 
-        // Reset the local parser immediately so stale output from the previous pane clears even
-        // when the newly attached pane has not produced bytes yet.
-        let _ = self.ui_tx.send(MuxUiUpdate::PtyReset {
-            pane_id: pane_id.to_owned(),
-            cols,
-            rows,
-            initial_state: Vec::new(),
-        });
-
-        let (mut reader, mut writer) = stream.into_split();
-        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<PtyWsCmd>();
-        let writer_task = self.rt.spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                let res = match cmd {
-                    PtyWsCmd::Bytes(bytes) => writer.send_binary(&bytes).await,
-                    PtyWsCmd::Resize(c, r) => {
-                        match serde_json::to_string(&PtyWsControl::Resize { cols: c, rows: r }) {
-                            Ok(json) => writer.send_text(&json).await,
-                            Err(_) => Ok(()),
-                        }
-                    }
-                    PtyWsCmd::Pong(payload) => writer.send_pong(&payload).await,
-                };
-                if res.is_err() {
-                    break;
-                }
-            }
-            let _ = writer.send_close().await;
-        });
+        let (mut reader, writer) = stream.into_split();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<PtyWsCmd>();
+        let writer_task = self.rt.spawn(run_pty_ws_writer(writer, cmd_rx));
 
         let reader_tx = self.ui_tx.clone();
         let pong_tx = cmd_tx.clone();
@@ -273,11 +251,53 @@ impl MuxUiBackend for IpcMuxUiBackend {
     }
 }
 
+async fn run_pty_ws_writer<W: tokio::io::AsyncWrite + Unpin>(
+    mut writer: hrn_edge_http::WsCodecWriter<W>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<PtyWsCmd>,
+) {
+    let mut pending: Option<PtyWsCmd> = None;
+    loop {
+        let cmd = match pending.take() {
+            Some(cmd) => cmd,
+            None => match cmd_rx.recv().await {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+        let res = match cmd {
+            PtyWsCmd::Bytes(mut bytes) => {
+                while bytes.len() < PTY_WRITE_COALESCE_MAX_BYTES {
+                    match cmd_rx.try_recv() {
+                        Ok(PtyWsCmd::Bytes(more)) => bytes.extend_from_slice(&more),
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                writer.send_binary(&bytes).await
+            }
+            PtyWsCmd::Resize(c, r) => {
+                match serde_json::to_string(&PtyWsControl::Resize { cols: c, rows: r }) {
+                    Ok(json) => writer.send_text(&json).await,
+                    Err(_) => Ok(()),
+                }
+            }
+            PtyWsCmd::Pong(payload) => writer.send_pong(&payload).await,
+        };
+        if res.is_err() {
+            break;
+        }
+    }
+    let _ = writer.send_close().await;
+}
+
 /// Launch the fullscreen interactive `hrn-mux` TUI connected to `client`.
 pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) -> Result<()> {
     let client = Arc::new(client);
     let rt = Handle::current();
-    let (ui_tx, ui_rx) = mpsc::channel::<MuxUiUpdate>();
+    let (ui_tx, ui_rx) = mux_channel();
 
     let sse_client = Arc::clone(&client);
     let sse_tx = ui_tx.clone();

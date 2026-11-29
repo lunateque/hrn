@@ -355,6 +355,9 @@ pub(crate) fn extract_bearer_or_query(req: &Request<Incoming>) -> Option<String>
     extract_query_param(req.uri().query(), "token")
 }
 
+/// Upper bound on coalesced PTY output bytes sent per binary WebSocket frame.
+const WS_COALESCE_MAX_BYTES: usize = 64 * 1024;
+
 /// Upgrade an HTTP/1.1 WebSocket request and bridge it bidirectionally to a live `MuxBackend`
 /// PTY pane (used by both `/v1/mux/panes/{pane_id}/ws` and Mobile PWA `/ws/pty/{pane_id}`).
 pub(crate) async fn upgrade_and_bridge_pty_ws(
@@ -365,6 +368,16 @@ pub(crate) async fn upgrade_and_bridge_pty_ws(
     allow_write: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Response<RespBody> {
+    if allow_write
+        && let Some(cols) =
+            extract_query_param(req.uri().query(), "cols").and_then(|v| v.parse::<u16>().ok())
+        && let Some(rows) =
+            extract_query_param(req.uri().query(), "rows").and_then(|v| v.parse::<u16>().ok())
+        && cols > 0
+        && rows > 0
+    {
+        let _ = mux.pane_resize(pane_id.clone(), cols, rows).await;
+    }
     let attachment = match mux.attach_pane_pty(pane_id.clone()).await {
         Ok(att) => att,
         Err(err) => return err_to_response(profile, &err),
@@ -382,6 +395,61 @@ pub(crate) async fn upgrade_and_bridge_pty_ws(
         shutdown_rx,
     );
     resp
+}
+
+async fn send_snapshot_resync(
+    mux: &dyn MuxBackend,
+    pane_id: &str,
+    writer: &mut hrn_edge_http::UpgradedWsWriter,
+) -> hrn_kernel::Result<()> {
+    if let Ok(snap) = mux.pane_snapshot(pane_id.to_owned()).await
+        && let Ok(state) = B64.decode(&snap.state_ansi_base64)
+        && !state.is_empty()
+    {
+        writer.send_binary(&state).await?;
+    }
+    Ok(())
+}
+
+async fn drain_and_forward_pty_chunk(
+    mux: &dyn MuxBackend,
+    pane_id: &str,
+    first: Vec<u8>,
+    output_rx: &mut broadcast::Receiver<Vec<u8>>,
+    writer: &mut hrn_edge_http::UpgradedWsWriter,
+) -> bool {
+    let mut bytes = first;
+    let mut lagged = false;
+    let mut closed = false;
+    while bytes.len() < WS_COALESCE_MAX_BYTES {
+        match output_rx.try_recv() {
+            Ok(more) => bytes.extend_from_slice(&more),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                lagged = true;
+                break;
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    let send_ok = if lagged {
+        send_snapshot_resync(mux, pane_id, writer).await.is_ok()
+    } else if !bytes.is_empty() {
+        writer.send_binary(&bytes).await.is_ok()
+    } else {
+        true
+    };
+    if !send_ok {
+        return false;
+    }
+    if closed {
+        let _ = writer.send_close().await;
+        return false;
+    }
+    true
 }
 
 fn spawn_pty_ws_bridge(
@@ -414,16 +482,20 @@ fn spawn_pty_ws_bridge(
                 chunk = output_rx.recv() => {
                     match chunk {
                         Ok(bytes) => {
-                            if !bytes.is_empty() && writer.send_binary(&bytes).await.is_err() {
+                            if !drain_and_forward_pty_chunk(
+                                &*mux,
+                                &pane_id,
+                                bytes,
+                                &mut output_rx,
+                                &mut writer,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(snap) = mux.pane_snapshot(pane_id.clone()).await
-                                && let Ok(state) = B64.decode(&snap.state_ansi_base64)
-                                && !state.is_empty()
-                                && writer.send_binary(&state).await.is_err()
-                            {
+                            if send_snapshot_resync(&*mux, &pane_id, &mut writer).await.is_err() {
                                 break;
                             }
                         }
@@ -437,13 +509,7 @@ fn spawn_pty_ws_bridge(
                     match ev {
                         Ok(WsEvent::Binary(bytes)) => {
                             if allow_write && !bytes.is_empty() {
-                                let req = PtyInputRequest {
-                                    data_base64: Some(B64.encode(&bytes)),
-                                    text: None,
-                                    bracketed_paste: false,
-                                    submit_enter: false,
-                                };
-                                let _ = mux.pane_input(pane_id.clone(), req).await;
+                                let _ = mux.pane_write_raw(pane_id.clone(), bytes).await;
                             }
                         }
                         Ok(WsEvent::Text(text)) => {
@@ -455,13 +521,9 @@ fn spawn_pty_ws_bridge(
                                         let _ = mux.pane_resize(pane_id.clone(), cols, rows).await;
                                     }
                                     PtyWsControl::Input { data } => {
-                                        let req = PtyInputRequest {
-                                            data_base64: None,
-                                            text: Some(data),
-                                            bracketed_paste: false,
-                                            submit_enter: false,
-                                        };
-                                        let _ = mux.pane_input(pane_id.clone(), req).await;
+                                        let _ = mux
+                                            .pane_write_raw(pane_id.clone(), data.into_bytes())
+                                            .await;
                                     }
                                 }
                             }

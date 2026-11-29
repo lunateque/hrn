@@ -11,6 +11,22 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
+use std::borrow::Cow;
+
+const SPACES_BUF: &str = "                                                                                                                                ";
+const HLINE_BUF: &str = "────────────────────────────────────────────────────────────────";
+
+fn pad_spaces(count: usize) -> Cow<'static, str> {
+    SPACES_BUF
+        .get(..count)
+        .map_or_else(|| Cow::Owned(" ".repeat(count)), Cow::Borrowed)
+}
+
+fn hline_rule(count: usize) -> Cow<'static, str> {
+    HLINE_BUF
+        .get(..count.saturating_mul(3))
+        .map_or_else(|| Cow::Owned("─".repeat(count)), Cow::Borrowed)
+}
 
 /// Interactive hit-test rectangles recorded during [`draw`] for mouse click navigation.
 #[derive(Clone, Debug, Default)]
@@ -53,7 +69,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
     if area.width < 10 || area.height < 4 {
         return;
     }
-    let pal = MuxPalette::current();
+    let mut hit_map = std::mem::take(&mut state.hit_map);
+    let pal = &state.palette;
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -70,9 +87,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
             .split(body_area);
         let sidebar_area = horiz.first().copied().unwrap_or(body_area);
         if sidebar_w == SIDEBAR_COMPACT_WIDTH {
-            draw_compact_sidebar(frame, sidebar_area, state, &pal);
+            draw_compact_sidebar(frame, sidebar_area, state, &mut hit_map, pal);
         } else {
-            draw_full_sidebar(frame, sidebar_area, state, &pal);
+            draw_full_sidebar(frame, sidebar_area, state, &mut hit_map, pal);
         }
         horiz.get(1).copied().unwrap_or(body_area)
     } else {
@@ -85,15 +102,16 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
         .split(right_area);
     let tab_bar_area = right_split.first().copied().unwrap_or(right_area);
     let main_area = right_split.get(1).copied().unwrap_or(right_area);
-    state.hit_map.main_pane_rect = main_area;
+    hit_map.main_pane_rect = main_area;
 
-    draw_tab_bar(frame, tab_bar_area, state, &pal);
-    draw_main_pane(frame, main_area, state, &pal);
-    draw_footer(frame, footer_area, state, &pal);
+    draw_tab_bar(frame, tab_bar_area, state, &mut hit_map, pal);
+    draw_main_pane(frame, main_area, state, pal);
+    draw_footer(frame, footer_area, state, pal);
 
     if let Some(modal) = &state.modal {
-        draw_modal(frame, area, modal, &pal);
+        draw_modal(frame, area, modal, pal);
     }
+    state.hit_map = hit_map;
 }
 
 fn sidebar_border_color(state: &MuxAppState, pal: &MuxPalette) -> Color {
@@ -104,7 +122,13 @@ fn sidebar_border_color(state: &MuxAppState, pal: &MuxPalette) -> Color {
     }
 }
 
-fn draw_full_sidebar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal: &MuxPalette) {
+fn draw_full_sidebar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
+    pal: &MuxPalette,
+) {
     let block = Block::default()
         .borders(Borders::RIGHT)
         .border_style(
@@ -124,15 +148,16 @@ fn draw_full_sidebar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState,
     let top_area = Rect::new(inner.x, inner.y, inner.width, top_h);
     let bottom_area = Rect::new(inner.x, inner.y.saturating_add(top_h), inner.width, 2);
 
-    let y = draw_sidebar_brand_and_spaces(frame, top_area, state, pal);
-    draw_sidebar_sessions(frame, top_area, y, state, pal);
-    draw_conductor_pin(frame, bottom_area, state, pal);
+    let y = draw_sidebar_brand_and_spaces(frame, top_area, state, hit_map, pal);
+    draw_sidebar_sessions(frame, top_area, y, state, hit_map, pal);
+    draw_conductor_pin(frame, bottom_area, state, hit_map, pal);
 }
 
 fn draw_sidebar_brand_and_spaces(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &mut MuxAppState,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) -> u16 {
     let mut y = area.y;
@@ -144,10 +169,10 @@ fn draw_sidebar_brand_and_spaces(
         .iter()
         .filter(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error))
         .count();
-    let badge = if live_count == 0 {
-        "idle".to_owned()
+    let badge: Cow<'static, str> = if live_count == 0 {
+        Cow::Borrowed("idle")
     } else {
-        format!("{live_count} live")
+        Cow::Owned(format!("{live_count} live"))
     };
     let brand_pad = w.saturating_sub(7 + badge.len() + 1);
     render_row(
@@ -161,7 +186,7 @@ fn draw_sidebar_brand_and_spaces(
                     .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ".repeat(brand_pad), Style::default().bg(pal.panel_bg)),
+            Span::styled(pad_spaces(brand_pad), Style::default().bg(pal.panel_bg)),
             Span::styled(badge, Style::default().fg(pal.muted).bg(pal.panel_bg)),
             Span::styled(" ", Style::default().bg(pal.panel_bg)),
         ]),
@@ -184,7 +209,7 @@ fn draw_sidebar_brand_and_spaces(
                     .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ".repeat(spaces_pad), Style::default().bg(pal.panel_bg)),
+            Span::styled(pad_spaces(spaces_pad), Style::default().bg(pal.panel_bg)),
             Span::styled(
                 "[+]",
                 Style::default()
@@ -196,7 +221,7 @@ fn draw_sidebar_brand_and_spaces(
         ]),
         pal.panel_bg,
     );
-    state.hit_map.spaces_add_rect = Some(Rect::new(
+    hit_map.spaces_add_rect = Some(Rect::new(
         area.x.saturating_add(area.width.saturating_sub(4)),
         y,
         4,
@@ -204,8 +229,7 @@ fn draw_sidebar_brand_and_spaces(
     ));
     y = y.saturating_add(1);
 
-    let workspaces: Vec<WorkspaceDto> = state.workspaces.clone();
-    if workspaces.is_empty() && y < y_end {
+    if state.workspaces.is_empty() && y < y_end {
         render_row(
             frame,
             Rect::new(area.x, y, area.width, 1),
@@ -217,16 +241,13 @@ fn draw_sidebar_brand_and_spaces(
         );
         return y.saturating_add(1);
     }
-    for ws in &workspaces {
+    for ws in &state.workspaces {
         if y.saturating_add(1) >= y_end {
             break;
         }
         let row_rect = Rect::new(area.x, y, area.width, 2);
         draw_workspace_item(frame, row_rect, ws, state, pal);
-        state
-            .hit_map
-            .workspace_rects
-            .push((row_rect, ws.id.clone()));
+        hit_map.workspace_rects.push((row_rect, ws.id.clone()));
         y = y.saturating_add(2);
     }
     y
@@ -236,17 +257,23 @@ fn draw_sidebar_sessions(
     frame: &mut Frame<'_>,
     area: Rect,
     mut y: u16,
-    state: &mut MuxAppState,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) {
     let y_end = area.y.saturating_add(area.height);
     let w = usize::from(area.width);
     if y < y_end {
-        let rule = format!(" {}", "─".repeat(w.saturating_sub(2)));
         render_row(
             frame,
             Rect::new(area.x, y, area.width, 1),
-            Line::styled(rule, Style::default().fg(pal.border).bg(pal.panel_bg)),
+            Line::from(vec![
+                Span::styled(" ", Style::default().bg(pal.panel_bg)),
+                Span::styled(
+                    hline_rule(w.saturating_sub(2)),
+                    Style::default().fg(pal.border).bg(pal.panel_bg),
+                ),
+            ]),
             pal.panel_bg,
         );
         y = y.saturating_add(1);
@@ -268,7 +295,7 @@ fn draw_sidebar_sessions(
                         .bg(pal.panel_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ".repeat(pad), Style::default().bg(pal.panel_bg)),
+                Span::styled(pad_spaces(pad), Style::default().bg(pal.panel_bg)),
                 Span::styled(ws_hint, Style::default().fg(pal.muted).bg(pal.panel_bg)),
                 Span::styled(" ", Style::default().bg(pal.panel_bg)),
             ]),
@@ -277,7 +304,7 @@ fn draw_sidebar_sessions(
         y = y.saturating_add(1);
     }
 
-    let ws_tabs: Vec<TabDto> = state.active_workspace_tabs().into_iter().cloned().collect();
+    let ws_tabs = state.active_workspace_tabs();
     if ws_tabs.is_empty() {
         if y < y_end {
             render_row(
@@ -292,13 +319,13 @@ fn draw_sidebar_sessions(
         }
         return;
     }
-    for tab in &ws_tabs {
+    for tab in ws_tabs {
         if y >= y_end {
             break;
         }
         let row_rect = Rect::new(area.x, y, area.width, 1);
         draw_sidebar_tab_row(frame, row_rect, tab, state, pal);
-        state.hit_map.tab_sidebar_rects.push((
+        hit_map.tab_sidebar_rects.push((
             row_rect,
             NavEntry::Tab {
                 tab_id: tab.id.clone(),
@@ -313,7 +340,7 @@ fn draw_sidebar_sessions(
                 }
                 let sub_rect = Rect::new(area.x, y, area.width, 1);
                 draw_sidebar_sub_row(frame, sub_rect, &tab.id, sub, state, pal);
-                state.hit_map.tab_sidebar_rects.push((
+                hit_map.tab_sidebar_rects.push((
                     sub_rect,
                     NavEntry::Subagent {
                         tab_id: tab.id.clone(),
@@ -380,7 +407,7 @@ fn draw_workspace_item(
             bar.clone(),
             Span::styled(format!("{glyph} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(name, name_style),
-            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
             Span::styled(count_str, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(" ", Style::default().bg(bg)),
         ]),
@@ -388,18 +415,15 @@ fn draw_workspace_item(
     );
 
     let sub_line = match &ws.git_branch {
-        Some(branch) => format!("   ⎇ {}", clip_chars(branch, w.saturating_sub(6))),
-        None => format!("   {}", clip_chars(&ws.cwd, w.saturating_sub(4))),
+        Some(branch) => format!("  ⎇ {}", clip_chars(branch, w.saturating_sub(6))),
+        None => format!("  {}", clip_chars(&ws.cwd, w.saturating_sub(4))),
     };
     render_row(
         frame,
         Rect::new(rect.x, rect.y.saturating_add(1), rect.width, 1),
         Line::from(vec![
             bar,
-            Span::styled(
-                sub_line.chars().skip(1).collect::<String>(),
-                Style::default().fg(pal.muted).bg(bg),
-            ),
+            Span::styled(sub_line, Style::default().fg(pal.muted).bg(bg)),
         ]),
         bg,
     );
@@ -465,7 +489,7 @@ fn draw_sidebar_tab_row(
             Span::styled(tree_mark, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(format!("{glyph} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(title, title_style),
-            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
             Span::styled(tag, Style::default().fg(tag_color).bg(bg)),
             Span::styled(" ", Style::default().bg(bg)),
         ]),
@@ -521,23 +545,29 @@ fn draw_sidebar_sub_row(
 fn draw_conductor_pin(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &mut MuxAppState,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) {
     if area.height < 2 {
         return;
     }
     let w = usize::from(area.width);
-    let rule = format!(" {}", "─".repeat(w.saturating_sub(2)));
     render_row(
         frame,
         Rect::new(area.x, area.y, area.width, 1),
-        Line::styled(rule, Style::default().fg(pal.border).bg(pal.panel_bg)),
+        Line::from(vec![
+            Span::styled(" ", Style::default().bg(pal.panel_bg)),
+            Span::styled(
+                hline_rule(w.saturating_sub(2)),
+                Style::default().fg(pal.border).bg(pal.panel_bg),
+            ),
+        ]),
         pal.panel_bg,
     );
 
     let row_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-    state.hit_map.conductor_rect = Some(row_rect);
+    hit_map.conductor_rect = Some(row_rect);
 
     let conductor = state.conductor_tab();
     let is_displayed =
@@ -586,7 +616,7 @@ fn draw_conductor_pin(
                         Modifier::empty()
                     }),
             ),
-            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
             Span::styled(suffix, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(" ", Style::default().bg(bg)),
         ]),
@@ -597,7 +627,8 @@ fn draw_conductor_pin(
 fn draw_compact_sidebar(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &mut MuxAppState,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) {
     let block = Block::default()
@@ -629,8 +660,7 @@ fn draw_compact_sidebar(
 
     let mut y = inner.y.saturating_add(2);
     let y_limit = inner.y.saturating_add(inner.height.saturating_sub(1));
-    let workspaces: Vec<WorkspaceDto> = state.workspaces.clone();
-    for (idx, ws) in workspaces.iter().enumerate() {
+    for (idx, ws) in state.workspaces.iter().enumerate() {
         if y >= y_limit {
             break;
         }
@@ -655,15 +685,12 @@ fn draw_compact_sidebar(
             ]),
             bg,
         );
-        state
-            .hit_map
-            .workspace_rects
-            .push((row_rect, ws.id.clone()));
+        hit_map.workspace_rects.push((row_rect, ws.id.clone()));
         y = y.saturating_add(1);
     }
 
     let cond_rect = Rect::new(inner.x, y_limit, inner.width, 1);
-    state.hit_map.conductor_rect = Some(cond_rect);
+    hit_map.conductor_rect = Some(cond_rect);
     render_row(
         frame,
         cond_rect,
@@ -672,33 +699,39 @@ fn draw_compact_sidebar(
     );
 }
 
-fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal: &MuxPalette) {
+fn draw_tab_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
+    pal: &MuxPalette,
+) {
     render_row(frame, area, Line::raw(""), pal.panel_bg);
     if area.width < 12 {
         return;
     }
 
-    let right_x = draw_tab_bar_status_and_pill(frame, area, state, pal);
+    let right_x = draw_tab_bar_status_and_pill(frame, area, state, hit_map, pal);
     let mut x = area.x;
     let max_x = right_x.saturating_sub(1);
-    let displayed_id = state.displayed_tab().map(|t| t.id.clone());
+    let displayed_id = state.displayed_tab().map(|t| t.id.as_str());
 
-    let mut chips: Vec<TabDto> = state.active_workspace_tabs().into_iter().cloned().collect();
+    let mut chips: Vec<&TabDto> = state.active_workspace_tabs();
     if let Some(cond) = state.conductor_tab()
-        && displayed_id.as_deref() == Some(cond.id.as_str())
+        && displayed_id == Some(cond.id.as_str())
     {
-        chips.insert(0, cond.clone());
+        chips.insert(0, cond);
     }
 
     for (pos, tab) in chips.iter().enumerate() {
-        let is_active = displayed_id.as_deref() == Some(tab.id.as_str());
+        let is_active = displayed_id == Some(tab.id.as_str());
         let (dot, dot_color) = pal.tab_status_style(tab.status);
         let title = clip_chars(&tab.title, 16);
         let badge = tab.driver.badge();
-        let num = if tab.is_conductor {
-            "★#0".to_owned()
+        let num: Cow<'static, str> = if tab.is_conductor {
+            Cow::Borrowed("★#0")
         } else {
-            format!("{}", pos + 1)
+            Cow::Owned(format!("{}", pos + 1))
         };
         let bg = if is_active {
             pal.active_bg
@@ -706,8 +739,8 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal:
             pal.panel_bg
         };
         let fg = if is_active { pal.text } else { pal.muted };
-        let label_text = format!("{num} {title} [{badge}] ");
-        let chip_w = u16::try_from(3 + label_text.chars().count()).unwrap_or(20);
+        let chip_chars = 3 + num.chars().count() + 1 + title.chars().count() + 2 + badge.len() + 2;
+        let chip_w = u16::try_from(chip_chars).unwrap_or(20);
         if x.saturating_add(chip_w) > max_x {
             break;
         }
@@ -736,10 +769,7 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal:
             ]),
             bg,
         );
-        state
-            .hit_map
-            .tab_bar_rects
-            .push((chip_rect, tab.id.clone()));
+        hit_map.tab_bar_rects.push((chip_rect, tab.id.clone()));
         x = x.saturating_add(chip_w);
     }
 
@@ -757,14 +787,15 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal:
             ),
             pal.panel_bg,
         );
-        state.hit_map.tab_bar_add_rect = Some(add_rect);
+        hit_map.tab_bar_add_rect = Some(add_rect);
     }
 }
 
 fn draw_tab_bar_status_and_pill(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &mut MuxAppState,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) -> u16 {
     let status_chip = state.displayed_tab().map(|t| {
@@ -831,7 +862,7 @@ fn draw_tab_bar_status_and_pill(
         Rect::new(right_x, area.y, right_w, 1),
     );
     let pill_cols = u16::try_from(pill_w).unwrap_or(5);
-    state.hit_map.mode_pill_rect = Some(Rect::new(
+    hit_map.mode_pill_rect = Some(Rect::new(
         area.x.saturating_add(area.width.saturating_sub(pill_cols)),
         area.y,
         pill_cols,
@@ -865,41 +896,70 @@ pub(crate) fn render_vt100_screen(
     show_cursor: bool,
 ) {
     let (screen_rows, screen_cols) = screen.size();
-    let max_rows = area.height.min(screen_rows);
-    let max_cols = area.width.min(screen_cols);
     let buf = frame.buffer_mut();
+    let max_rows = area
+        .height
+        .min(screen_rows)
+        .min(buf.area.bottom().saturating_sub(area.y));
+    let max_cols = area
+        .width
+        .min(screen_cols)
+        .min(buf.area.right().saturating_sub(area.x));
+    let buf_w = usize::from(buf.area.width);
+    let base_x = usize::from(area.x.saturating_sub(buf.area.x));
 
     for row in 0..max_rows {
-        for col in 0..max_cols {
+        let y = area.y.saturating_add(row);
+        if y < buf.area.y || area.x < buf.area.x {
+            continue;
+        }
+        let row_start = usize::from(y - buf.area.y) * buf_w + base_x;
+        let Some(dst_row) = buf
+            .content
+            .get_mut(row_start..row_start + usize::from(max_cols))
+        else {
+            continue;
+        };
+        for (col_idx, dst) in dst_row.iter_mut().enumerate() {
+            let Ok(col) = u16::try_from(col_idx) else {
+                break;
+            };
             let Some(vcell) = screen.cell(row, col) else {
                 continue;
             };
             if vcell.is_wide_continuation() {
                 continue;
             }
-            let x = area.x.saturating_add(col);
-            let y = area.y.saturating_add(row);
-            let Some(dst) = buf.cell_mut((x, y)) else {
+            let is_default_attrs = vcell.fgcolor() == vt100::Color::Default
+                && vcell.bgcolor() == vt100::Color::Default
+                && !vcell.inverse()
+                && !vcell.bold()
+                && !vcell.italic()
+                && !vcell.underline();
+            if !vcell.has_contents() {
+                if is_default_attrs {
+                    if dst.symbol() != " "
+                        || dst.fg != Color::Reset
+                        || dst.bg != Color::Reset
+                        || !dst.modifier.is_empty()
+                    {
+                        dst.reset();
+                    }
+                } else {
+                    dst.set_symbol(" ");
+                    apply_vt_attrs(dst, vcell);
+                }
                 continue;
-            };
+            }
             let text = vcell.contents();
             dst.set_symbol(if text.is_empty() { " " } else { &text });
-            let fg = map_vt_color(vcell.fgcolor());
-            let bg = map_vt_color(vcell.bgcolor());
-            let mut style = Style::default().fg(fg).bg(bg);
-            if vcell.inverse() {
-                style = style.add_modifier(Modifier::REVERSED);
+            if is_default_attrs {
+                dst.fg = Color::Reset;
+                dst.bg = Color::Reset;
+                dst.modifier = Modifier::empty();
+            } else {
+                apply_vt_attrs(dst, vcell);
             }
-            if vcell.bold() {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            if vcell.italic() {
-                style = style.add_modifier(Modifier::ITALIC);
-            }
-            if vcell.underline() {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            dst.set_style(style);
         }
     }
 
@@ -909,6 +969,26 @@ pub(crate) fn render_vt100_screen(
             frame.set_cursor_position((area.x.saturating_add(ccol), area.y.saturating_add(crow)));
         }
     }
+}
+
+#[inline]
+fn apply_vt_attrs(dst: &mut ratatui::buffer::Cell, vcell: &vt100::Cell) {
+    dst.fg = map_vt_color(vcell.fgcolor());
+    dst.bg = map_vt_color(vcell.bgcolor());
+    let mut modifier = Modifier::empty();
+    if vcell.inverse() {
+        modifier |= Modifier::REVERSED;
+    }
+    if vcell.bold() {
+        modifier |= Modifier::BOLD;
+    }
+    if vcell.italic() {
+        modifier |= Modifier::ITALIC;
+    }
+    if vcell.underline() {
+        modifier |= Modifier::UNDERLINED;
+    }
+    dst.modifier = modifier;
 }
 
 fn draw_subagent_detail(

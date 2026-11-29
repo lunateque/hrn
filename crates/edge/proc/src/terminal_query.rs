@@ -92,6 +92,53 @@ impl TerminalQueryScanner {
         self.take_replies()
     }
 
+    /// Observe a raw PTY chunk, forwarding slices to `process_slice` in bulk and flushing only
+    /// immediately before `ESC [ 6 n` (DSR CPR) queries so `cursor(ctx)` sees the exact cursor
+    /// position at the query point. Returns all reply bytes generated for this chunk.
+    pub fn scan_chunk_with_processor<Ctx>(
+        &mut self,
+        chunk: &[u8],
+        ctx: &mut Ctx,
+        mut process_slice: impl FnMut(&mut Ctx, &[u8]),
+        mut cursor: impl FnMut(&Ctx) -> (u16, u16),
+    ) -> Vec<u8> {
+        let mut processed = 0usize;
+        let mut idx = 0usize;
+        while let Some(&byte) = chunk.get(idx) {
+            if self.state == State::Ground && byte != 0x1B {
+                // Fast-skip plain bytes until the next ESC without running the state machine.
+                match chunk
+                    .get(idx + 1..)
+                    .and_then(|tail| tail.iter().position(|&b| b == 0x1B))
+                {
+                    Some(offset) => {
+                        idx = idx + 1 + offset;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let needs_cursor = self.state == State::Csi
+                && byte == b'n'
+                && self.params_len == 1
+                && self.params.first() == Some(&b'6');
+            if needs_cursor {
+                if let Some(slice) = chunk.get(processed..=idx) {
+                    process_slice(ctx, slice);
+                }
+                processed = idx + 1;
+            }
+            self.feed_byte_with_cursor(byte, || cursor(ctx));
+            idx += 1;
+        }
+        if let Some(tail) = chunk.get(processed..)
+            && !tail.is_empty()
+        {
+            process_slice(ctx, tail);
+        }
+        self.take_replies()
+    }
+
     /// Observe a single raw byte, invoking `cursor` if this byte finishes `ESC [ 6 n`.
     pub fn feed_byte_with_cursor(&mut self, byte: u8, cursor: impl FnMut() -> (u16, u16)) {
         match self.state {
@@ -252,5 +299,55 @@ mod tests {
         scanner.feed(b"\x1b[16n\x1b[?6n\x1b[5n\x1b[>c\x1b[=c\x1b[?2025$p\x1b[?2026p");
         scanner.feed(b"\x1b[00000000000000000000c");
         assert!(scanner.take_replies().is_empty());
+    }
+
+    #[test]
+    fn bulk_scan_matches_byte_by_byte_cursor_across_split_chunks() {
+        let chunks: &[&[u8]] = &[
+            b"\x1b[32mhello\x1b[0m \x1b[6n world\x1b[0c\r\n",
+            b"line2 \x1b[6",
+            b"n tail\x1b[?2026$p\x1b]10;?\x07done",
+        ];
+
+        let mut bulk_parser = vt100::Parser::new(24, 80, 0);
+        let mut bulk_scanner = TerminalQueryScanner::new();
+        let mut bulk_replies = Vec::new();
+        let mut slice_calls = 0usize;
+        for chunk in chunks {
+            bulk_replies.extend_from_slice(&bulk_scanner.scan_chunk_with_processor(
+                chunk,
+                &mut bulk_parser,
+                |parser, slice| {
+                    slice_calls += 1;
+                    parser.process(slice);
+                },
+                |parser| {
+                    let (r, c) = parser.screen().cursor_position();
+                    (r.saturating_add(1), c.saturating_add(1))
+                },
+            ));
+        }
+
+        let mut byte_parser = vt100::Parser::new(24, 80, 0);
+        let mut byte_scanner = TerminalQueryScanner::new();
+        let mut byte_replies = Vec::new();
+        for chunk in chunks {
+            for &b in *chunk {
+                byte_parser.process(&[b]);
+                byte_scanner.feed_byte_with_cursor(b, || {
+                    let (r, c) = byte_parser.screen().cursor_position();
+                    (r.saturating_add(1), c.saturating_add(1))
+                });
+            }
+            byte_replies.extend_from_slice(&byte_scanner.take_replies());
+        }
+
+        assert_eq!(bulk_replies, byte_replies);
+        assert_eq!(
+            bulk_parser.screen().contents(),
+            byte_parser.screen().contents()
+        );
+        // Only splits on the two DSR CPR queries plus chunk boundaries (far fewer than total bytes).
+        assert!(slice_calls <= 6, "expected bulk slicing, got {slice_calls}");
     }
 }

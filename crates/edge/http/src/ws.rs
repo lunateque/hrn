@@ -174,6 +174,7 @@ pub async fn loopback_http_get(url: &str, timeout: Duration) -> Result<String> {
     .await
     .map_err(|_| HrnError::Tool(format!("loopback GET timed out connecting to {disp}")))?
     .map_err(|e| HrnError::Tool(format!("loopback GET connect failed for {disp}: {e}")))?;
+    let _ = stream.set_nodelay(true);
 
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -243,6 +244,7 @@ pub async fn connect_ws_timeout(url: &str, timeout: Duration) -> Result<WsStream
     .await
     .map_err(|_| HrnError::Tool(format!("ws connect timed out for {disp}")))?
     .map_err(|e| HrnError::Tool(format!("ws connect failed for {disp}: {e}")))?;
+    let _ = tcp.set_nodelay(true);
 
     let io = if target.is_tls {
         let tls_cfg = build_tls_config()?;
@@ -271,6 +273,7 @@ pub async fn connect_loopback_ws(url: &str, timeout: Duration) -> Result<WsStrea
     .await
     .map_err(|_| HrnError::Tool(format!("ws connect timed out for {disp}")))?
     .map_err(|e| HrnError::Tool(format!("ws connect failed for {disp}: {e}")))?;
+    let _ = stream.set_nodelay(true);
     perform_ws_handshake(WsIo::Plain(stream), &target, timeout, false).await
 }
 

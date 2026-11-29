@@ -149,6 +149,7 @@ impl DaemonServer {
                         let Ok((stream, _peer)) = accepted else {
                             break;
                         };
+                        let _ = stream.set_nodelay(true);
                         let state = Arc::clone(&state);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);

@@ -302,16 +302,43 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsCodec<IO> {
     }
 }
 
+/// Read-ahead buffer size for [`WsCodecReader`] to amortize syscalls across small headers/frames.
+const WS_READ_BUF_BYTES: usize = 32 * 1024;
+/// Payload reads at or above this threshold read directly into the destination payload buffer.
+const WS_DIRECT_READ_THRESHOLD: usize = 8 * 1024;
+/// Upper bound on retained [`WsCodecWriter`] scratch buffer capacity after a large frame.
+const WS_WRITE_BUF_MAX_RETAIN: usize = 256 * 1024;
+/// Target capacity when shrinking an oversized [`WsCodecWriter`] scratch buffer.
+const WS_WRITE_BUF_SHRINK_TO: usize = 64 * 1024;
+
+/// Apply RFC 6455 XOR masking/unmasking in 4-byte chunks without unsafe code.
+fn apply_ws_mask(data: &mut [u8], mask: [u8; 4]) {
+    let mask_u32 = u32::from_ne_bytes(mask);
+    let (chunks, remainder) = data.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let word = u32::from_ne_bytes(*chunk) ^ mask_u32;
+        *chunk = word.to_ne_bytes();
+    }
+    for (dst, &m) in remainder.iter_mut().zip(mask.iter()) {
+        *dst ^= m;
+    }
+}
+
 /// Write half of a generic RFC 6455 WebSocket codec.
 pub struct WsCodecWriter<W> {
     inner: W,
     role: WsRole,
+    write_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> WsCodecWriter<W> {
     /// Create a new writer wrapping `inner` with client or server masking semantics.
     pub const fn new(inner: W, role: WsRole) -> Self {
-        Self { inner, role }
+        Self {
+            inner,
+            role,
+            write_buf: Vec::new(),
+        }
     }
 
     /// Send a UTF-8 text frame (`0x1`).
@@ -365,19 +392,22 @@ impl<W: AsyncWrite + Unpin> WsCodecWriter<W> {
             WsRole::Server => 0x00,
         };
         let extra = if self.role == WsRole::Client { 14 } else { 10 };
-        let mut frame = Vec::with_capacity(extra + payload.len());
+        self.write_buf.clear();
+        self.write_buf.reserve(extra + payload.len());
         let fin_bit: u8 = if fin { 0x80 } else { 0x00 };
-        frame.push(fin_bit | ((opcode as u8) & 0x0F));
+        self.write_buf.push(fin_bit | ((opcode as u8) & 0x0F));
 
         let len = payload.len();
         if len < 126 {
-            frame.push(mask_bit | u8::try_from(len).unwrap_or(0));
+            self.write_buf
+                .push(mask_bit | u8::try_from(len).unwrap_or(0));
         } else if let Ok(len16) = u16::try_from(len) {
-            frame.push(mask_bit | 0x7E);
-            frame.extend_from_slice(&len16.to_be_bytes());
+            self.write_buf.push(mask_bit | 0x7E);
+            self.write_buf.extend_from_slice(&len16.to_be_bytes());
         } else {
-            frame.push(mask_bit | 0x7F);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
+            self.write_buf.push(mask_bit | 0x7F);
+            self.write_buf
+                .extend_from_slice(&(len as u64).to_be_bytes());
         }
 
         match self.role {
@@ -385,21 +415,28 @@ impl<W: AsyncWrite + Unpin> WsCodecWriter<W> {
                 let mut mask = [0u8; 4];
                 getrandom::getrandom(&mut mask)
                     .map_err(|e| HrnError::Tool(format!("ws mask rng failed: {e}")))?;
-                frame.extend_from_slice(&mask);
-                for (i, &b) in payload.iter().enumerate() {
-                    let m = mask.get(i & 3).copied().unwrap_or(0);
-                    frame.push(b ^ m);
+                self.write_buf.extend_from_slice(&mask);
+                let payload_start = self.write_buf.len();
+                self.write_buf.extend_from_slice(payload);
+                if let Some(masked) = self.write_buf.get_mut(payload_start..) {
+                    apply_ws_mask(masked, mask);
                 }
             }
             WsRole::Server => {
-                frame.extend_from_slice(payload);
+                self.write_buf.extend_from_slice(payload);
             }
         }
 
-        self.inner
-            .write_all(&frame)
+        let res = self
+            .inner
+            .write_all(&self.write_buf)
             .await
-            .map_err(|e| HrnError::Tool(format!("ws write failed: {e}")))?;
+            .map_err(|e| HrnError::Tool(format!("ws write failed: {e}")));
+        if self.write_buf.capacity() > WS_WRITE_BUF_MAX_RETAIN {
+            self.write_buf.clear();
+            self.write_buf.shrink_to(WS_WRITE_BUF_SHRINK_TO);
+        }
+        res?;
         self.inner
             .flush()
             .await
@@ -419,6 +456,7 @@ pub struct WsCodecReader<R> {
     inner: R,
     buffered: Vec<u8>,
     pos: usize,
+    valid_len: usize,
     config: WsConfig,
     assembled: Vec<u8>,
     frag_kind: Option<FragKind>,
@@ -427,10 +465,12 @@ pub struct WsCodecReader<R> {
 impl<R: AsyncRead + Unpin> WsCodecReader<R> {
     /// Create a new reader over `inner` with optional `leftover` handshake bytes and `config`.
     pub const fn new(inner: R, leftover: Vec<u8>, config: WsConfig) -> Self {
+        let valid_len = leftover.len();
         Self {
             inner,
             buffered: leftover,
             pos: 0,
+            valid_len,
             config,
             assembled: Vec::new(),
             frag_kind: None,
@@ -501,9 +541,7 @@ impl<R: AsyncRead + Unpin> WsCodecReader<R> {
             self.read_exact_required(&mut payload).await?;
         }
         if let Some(m) = mask_key {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m.get(i & 3).copied().unwrap_or(0);
-            }
+            apply_ws_mask(&mut payload, m);
         }
         Ok(Some(WsFrame {
             fin,
@@ -604,8 +642,8 @@ impl<R: AsyncRead + Unpin> WsCodecReader<R> {
     async fn read_exact_or_eof(&mut self, dst: &mut [u8]) -> Result<bool> {
         let mut filled = 0usize;
         while filled < dst.len() {
-            if self.pos < self.buffered.len() {
-                let avail = self.buffered.len() - self.pos;
+            if self.pos < self.valid_len {
+                let avail = self.valid_len - self.pos;
                 let take = avail.min(dst.len() - filled);
                 if let (Some(src), Some(out)) = (
                     self.buffered.get(self.pos..self.pos + take),
@@ -615,20 +653,42 @@ impl<R: AsyncRead + Unpin> WsCodecReader<R> {
                 }
                 self.pos += take;
                 filled += take;
-                if self.pos >= self.buffered.len() {
-                    self.buffered.clear();
+                if self.pos >= self.valid_len {
                     self.pos = 0;
+                    self.valid_len = 0;
                 }
                 continue;
             }
-            let Some(slice) = dst.get_mut(filled..) else {
-                break;
-            };
+            let remaining = dst.len() - filled;
+            if remaining >= WS_DIRECT_READ_THRESHOLD {
+                let Some(slice) = dst.get_mut(filled..) else {
+                    break;
+                };
+                let n = self
+                    .inner
+                    .read(slice)
+                    .await
+                    .map_err(|e| HrnError::Tool(format!("ws read failed: {e}")))?;
+                if n == 0 {
+                    return if filled == 0 {
+                        Ok(false)
+                    } else {
+                        Err(HrnError::Tool("ws unexpected EOF mid-frame".to_owned()))
+                    };
+                }
+                filled += n;
+                continue;
+            }
+            if self.buffered.len() < WS_READ_BUF_BYTES {
+                self.buffered.resize(WS_READ_BUF_BYTES, 0);
+            }
             let n = self
                 .inner
-                .read(slice)
+                .read(&mut self.buffered)
                 .await
                 .map_err(|e| HrnError::Tool(format!("ws read failed: {e}")))?;
+            self.pos = 0;
+            self.valid_len = n;
             if n == 0 {
                 return if filled == 0 {
                     Ok(false)
@@ -636,7 +696,6 @@ impl<R: AsyncRead + Unpin> WsCodecReader<R> {
                     Err(HrnError::Tool("ws unexpected EOF mid-frame".to_owned()))
                 };
             }
-            filled += n;
         }
         Ok(true)
     }
@@ -1040,5 +1099,35 @@ mod tests {
             .await
             .expect("frag ping");
         assert!(reader.next_event().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ws_codec_buffered_burst_and_odd_length_masking_roundtrip() {
+        let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+        let (_, mut cli_w) = WsCodec::client(cli_io, Vec::new()).into_split();
+        let (mut srv_r, _) = WsCodec::server(srv_io, 1024 * 1024).into_split();
+
+        let sizes = [0usize, 1, 2, 3, 4, 5, 125, 126, 127, 4097, 16_385];
+        let send_task = tokio::spawn(async move {
+            for &len in &sizes {
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                    .collect();
+                cli_w.send_binary(&payload).await.expect("send");
+            }
+            cli_w.send_close().await.expect("close");
+        });
+
+        for &len in &sizes {
+            let expected: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                .collect();
+            assert_eq!(
+                srv_r.next_event().await.expect("recv"),
+                WsEvent::Binary(expected)
+            );
+        }
+        assert_eq!(srv_r.next_event().await.expect("eof"), WsEvent::Closed);
+        let _ = send_task.await;
     }
 }

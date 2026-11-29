@@ -619,6 +619,17 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>>;
     /// Write raw input or bracketed-paste text into `pane_id`.
     fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>>;
+    /// Write raw bytes directly into `pane_id` without JSON/base64 encoding overhead.
+    fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
+        use base64::Engine as _;
+        let req = PtyInputRequest {
+            data_base64: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
+            text: None,
+            bracketed_paste: false,
+            submit_enter: false,
+        };
+        self.pane_input(pane_id, req)
+    }
     /// Resize `pane_id` to `(cols, rows)`.
     fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>>;
     /// Attach a bidirectional PTY WebSocket stream to `pane_id`.

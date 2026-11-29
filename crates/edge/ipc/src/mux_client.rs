@@ -263,18 +263,34 @@ impl IpcClient {
 
     /// Open an authenticated loopback RFC 6455 binary PTY WebSocket to `pane_id`.
     pub async fn connect_pane_ws(&self, pane_id: &str) -> Result<MuxPtyWsStream> {
+        self.connect_pane_ws_sized(pane_id, None).await
+    }
+
+    /// Open an authenticated loopback RFC 6455 binary PTY WebSocket to `pane_id`, optionally
+    /// resizing the pane atomically on the daemon before the initial snapshot frame is captured.
+    pub async fn connect_pane_ws_sized(
+        &self,
+        pane_id: &str,
+        size: Option<(u16, u16)>,
+    ) -> Result<MuxPtyWsStream> {
         let addr = self.addr();
         let mut stream = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| HrnError::Io(format!("PTY WS connect timed out for `{addr}`")))?
             .map_err(|e| HrnError::Io(format!("PTY WS connect failed for `{addr}`: {e}")))?;
+        let _ = stream.set_nodelay(true);
 
         let mut key_bytes = [0u8; 16];
         getrandom::getrandom(&mut key_bytes)
             .map_err(|e| HrnError::Internal(format!("ws key rng failed: {e}")))?;
         let key = B64.encode(key_bytes);
 
-        let path = format!("/v1/mux/panes/{pane_id}/ws");
+        let path = match size {
+            Some((cols, rows)) if cols > 0 && rows > 0 => {
+                format!("/v1/mux/panes/{pane_id}/ws?cols={cols}&rows={rows}")
+            }
+            _ => format!("/v1/mux/panes/{pane_id}/ws"),
+        };
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {addr}\r\n\

@@ -17,8 +17,18 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const DAEMON_POLL_FAST: Duration = Duration::from_millis(25);
+const DAEMON_POLL_SLOW: Duration = Duration::from_millis(100);
+const DAEMON_FAST_POLL_WINDOW: Duration = Duration::from_secs(1);
 const DAEMON_FAST_FAIL_GRACE: Duration = Duration::from_millis(1500);
+
+fn daemon_poll_delay(elapsed: Duration) -> Duration {
+    if elapsed < DAEMON_FAST_POLL_WINDOW {
+        DAEMON_POLL_FAST
+    } else {
+        DAEMON_POLL_SLOW
+    }
+}
 
 /// Connect to an already-running local `hrn daemon`, or spawn a detached one and wait for `/health`.
 pub(crate) async fn connect_or_start_daemon(run_file_path: &Path) -> Result<IpcClient> {
@@ -63,7 +73,7 @@ pub(crate) async fn connect_or_start_daemon(run_file_path: &Path) -> Result<IpcC
                 run_file_path.display()
             )));
         }
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        tokio::time::sleep(daemon_poll_delay(started.elapsed())).await;
     }
 }
 
@@ -126,14 +136,25 @@ fn spawn_detached_daemon_windows(
 ) -> Result<()> {
     use std::os::windows::process::CommandExt as _;
 
-    // On Windows, `std::process::Command::spawn` always passes `bInheritHandles = TRUE`, so any
-    // inheritable stdout/stderr pipe from a calling shell/script would be duplicated into the
-    // detached daemon and block callers waiting for EOF. PowerShell's `Start-Process` WITHOUT
-    // `-RedirectStandardError` uses `ShellExecuteExW` (`UseShellExecute = true`), which inherits
-    // zero handles while passing the child's environment block (including `HRN_DAEMON_STARTUP_LOG`
-    // so `hrn daemon` writes fatal startup errors directly without any pipe inheritance), and
-    // `CREATE_BREAKAWAY_FROM_JOB` detaches it from `guard_process_tree()`.
+    // `CREATE_BREAKAWAY_FROM_JOB` detaches from `guard_process_tree()`; `CREATE_NO_WINDOW`
+    // ensures the daemon never attaches to the parent's console / ConPTY.
     let flags_breakaway = hrn_edge_proc::CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
+    let all_tty = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+
+    // When all three standard streams are terminals (interactive `hrn` / ConPTY launch), there
+    // are no parent stdout/stderr pipes whose EOF could block on `bInheritHandles = TRUE`. Spawn
+    // directly to avoid PowerShell's ~850ms cold-start penalty.
+    if all_tty && try_spawn_direct_windows(exe, active_profile, log_path, flags_breakaway) {
+        return Ok(());
+    }
+
+    // When any stdio stream is piped/redirected (e.g. `hrn mux ls` captured by a caller),
+    // `std::process::Command::spawn` passes `bInheritHandles = TRUE` on Windows, which duplicates
+    // parent pipe handles into the detached daemon and blocks callers waiting for EOF. PowerShell
+    // `Start-Process` without `-RedirectStandardError` uses `ShellExecuteExW` (`UseShellExecute`),
+    // inheriting zero handles while forwarding the environment block (`HRN_DAEMON_STARTUP_LOG`).
     let ps_cmd =
         "Start-Process -FilePath $env:HRN_DAEMON_EXE -ArgumentList 'daemon' -WindowStyle Hidden";
     for flags in [flags_breakaway, CREATE_NO_WINDOW] {
@@ -163,6 +184,23 @@ fn spawn_detached_daemon_windows(
     }
 
     // Defensive fallback if `powershell.exe` is unavailable in the environment.
+    if !all_tty && try_spawn_direct_windows(exe, active_profile, log_path, flags_breakaway) {
+        return Ok(());
+    }
+    Err(HrnError::Io(
+        "spawn detached `hrn daemon` failed".to_owned(),
+    ))
+}
+
+#[cfg(windows)]
+fn try_spawn_direct_windows(
+    exe: &Path,
+    active_profile: Option<&str>,
+    log_path: &Path,
+    flags_breakaway: u32,
+) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
     for flags in [flags_breakaway, CREATE_NO_WINDOW] {
         let mut cmd = Command::new(exe);
         cmd.arg("daemon")
@@ -175,12 +213,10 @@ fn spawn_detached_daemon_windows(
             cmd.env("HRN_PROFILE", profile);
         }
         if cmd.spawn().is_ok() {
-            return Ok(());
+            return true;
         }
     }
-    Err(HrnError::Io(
-        "spawn detached `hrn daemon` failed".to_owned(),
-    ))
+    false
 }
 
 /// Enforce `hrn mux` admin boundaries:
@@ -278,13 +314,14 @@ async fn run_stop(run_file_path: &Path) -> Result<()> {
     client.shutdown().await?;
     // Wait until the daemon finishes `shutdown_all()` (restoring shared `.codex`/`.agents` hook
     // files and removing `run.json`) before returning to the caller.
-    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + DAEMON_STOP_TIMEOUT;
     while Instant::now() < deadline {
         if !run_file_path.exists() && client.health().await.is_err() {
             out("hrn daemon stopped\n");
             return Ok(());
         }
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        tokio::time::sleep(daemon_poll_delay(started.elapsed())).await;
     }
     out("hrn daemon shutdown requested\n");
     Ok(())

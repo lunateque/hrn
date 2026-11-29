@@ -38,7 +38,13 @@ const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(8);
 const STARTUP_READY_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
-const STARTUP_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STARTUP_READY_POLL_FALLBACK: Duration = Duration::from_millis(50);
+const GIT_BRANCH_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct WorkspaceEntry {
+    dto: WorkspaceDto,
+    git_checked_at: Instant,
+}
 
 struct SubagentEntry {
     dto: SubagentPaneDto,
@@ -82,7 +88,7 @@ impl TabEntry {
 struct MuxState {
     next_tab_index: usize,
     next_workspace_index: usize,
-    workspaces: HashMap<String, WorkspaceDto>,
+    workspaces: HashMap<String, WorkspaceEntry>,
     tabs: HashMap<String, TabEntry>,
     panes: HashMap<String, Arc<PtyPane>>,
 }
@@ -168,11 +174,37 @@ impl MuxManager {
     }
 
     fn list_workspaces_inner(&self) -> Vec<WorkspaceDto> {
+        let stale: Vec<(String, PathBuf)> = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .iter()
+                .filter(|(_, entry)| entry.git_checked_at.elapsed() >= GIT_BRANCH_CACHE_TTL)
+                .map(|(id, entry)| (id.clone(), PathBuf::from(&entry.dto.cwd)))
+                .collect()
+        };
+        let refreshed: Vec<(String, Option<String>)> = stale
+            .into_iter()
+            .map(|(id, cwd)| {
+                let branch = detect_git_branch(&cwd);
+                (id, branch)
+            })
+            .collect();
         let mut guard = lock_unpoisoned(&self.state);
-        for ws in guard.workspaces.values_mut() {
-            ws.git_branch = detect_git_branch(Path::new(&ws.cwd));
+        if !refreshed.is_empty() {
+            let now = Instant::now();
+            for (id, branch) in refreshed {
+                if let Some(entry) = guard.workspaces.get_mut(&id) {
+                    entry.dto.git_branch = branch;
+                    entry.git_checked_at = now;
+                }
+            }
         }
-        let mut list: Vec<WorkspaceDto> = guard.workspaces.values().cloned().collect();
+        let mut list: Vec<WorkspaceDto> = guard
+            .workspaces
+            .values()
+            .map(|entry| entry.dto.clone())
+            .collect();
         list.sort_by_key(|w| w.index);
         list
     }
@@ -185,9 +217,10 @@ impl MuxManager {
                 cwd.display()
             )));
         }
+        let git_branch = detect_git_branch(&cwd);
         let dto = {
             let mut guard = lock_unpoisoned(&self.state);
-            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref())
+            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), git_branch)
         };
         self.emit(MuxEvent::WorkspaceCreated {
             workspace: dto.clone(),
@@ -202,16 +235,26 @@ impl MuxManager {
                 "workspace name cannot be empty".to_owned(),
             ));
         }
+        let cwd = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .get(workspace_id)
+                .map(|entry| PathBuf::from(&entry.dto.cwd))
+                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+        };
+        let git_branch = detect_git_branch(&cwd);
         let updated = {
             let mut guard = lock_unpoisoned(&self.state);
-            let ws = guard
+            let entry = guard
                 .workspaces
                 .get_mut(workspace_id)
                 .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?;
-            ws.name = trimmed;
-            ws.git_branch = detect_git_branch(Path::new(&ws.cwd));
-            ws.updated_at_ms = now_unix_ms();
-            ws.clone()
+            entry.dto.name = trimmed;
+            entry.dto.git_branch = git_branch;
+            entry.dto.updated_at_ms = now_unix_ms();
+            entry.git_checked_at = Instant::now();
+            entry.dto.clone()
         };
         self.emit(MuxEvent::WorkspaceUpdated {
             workspace: updated.clone(),
@@ -305,18 +348,31 @@ impl MuxManager {
             return explicit_ws;
         }
         let target_key = normalize_cwd_key(cwd);
+        let existing = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .values()
+                .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
+                .min_by_key(|entry| entry.dto.index)
+                .map(|entry| entry.dto.id.clone())
+        };
+        if let Some(id) = existing {
+            return Some(id);
+        }
+        let git_branch = detect_git_branch(cwd);
         let (ws_id, created) = {
             let mut guard = lock_unpoisoned(&self.state);
             let existing = guard
                 .workspaces
                 .values()
-                .filter(|ws| normalize_cwd_key(Path::new(&ws.cwd)) == target_key)
-                .min_by_key(|ws| ws.index)
-                .map(|ws| ws.id.clone());
+                .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
+                .min_by_key(|entry| entry.dto.index)
+                .map(|entry| entry.dto.id.clone());
             if let Some(id) = existing {
                 (id, None)
             } else {
-                let dto = allocate_workspace_locked(&mut guard, cwd, None);
+                let dto = allocate_workspace_locked(&mut guard, cwd, None, git_branch);
                 (dto.id.clone(), Some(dto))
             }
         };
@@ -1059,9 +1115,12 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>> {
-        let res = {
+        let pane = {
             let guard = lock_unpoisoned(&self.0.state);
-            guard.panes.get(&pane_id).cloned().map(|pane| {
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .map(|pane| {
                 let (cols, rows) = pane.size();
                 let (cursor_row, cursor_col) = pane.cursor_position();
                 PaneSnapshotDto {
@@ -1075,8 +1134,18 @@ impl MuxBackend for MuxBackendHandle {
                     state_ansi_base64: B64.encode(pane.screen_state_formatted()),
                 }
             })
-        }
-        .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+        Box::pin(async move { res })
+    }
+
+    fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+            .and_then(|pane| pane.write_input(&data));
         Box::pin(async move { res })
     }
 
@@ -1109,34 +1178,32 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>> {
-        let res = {
+        let pane = {
             let guard = lock_unpoisoned(&self.0.state);
-            guard
-                .panes
-                .get(&pane_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
-                .and_then(|p| p.resize(cols, rows))
+            guard.panes.get(&pane_id).cloned()
         };
+        let res = pane
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+            .and_then(|p| p.resize(cols, rows));
         Box::pin(async move { res })
     }
 
     fn attach_pane_pty(&self, pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>> {
-        let res = {
+        let pane = {
             let guard = lock_unpoisoned(&self.0.state);
-            guard
-                .panes
-                .get(&pane_id)
-                .map(|pane| {
-                    let (cols, rows) = pane.size();
-                    MuxPtyAttachment {
-                        cols,
-                        rows,
-                        initial_state: pane.screen_state_formatted(),
-                        output_rx: pane.subscribe(),
-                    }
-                })
-                .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+            guard.panes.get(&pane_id).cloned()
         };
+        let res = pane
+            .map(|pane| {
+                let (cols, rows) = pane.size();
+                MuxPtyAttachment {
+                    cols,
+                    rows,
+                    initial_state: pane.screen_state_formatted(),
+                    output_rx: pane.subscribe(),
+                }
+            })
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
         Box::pin(async move { res })
     }
 
@@ -1418,6 +1485,7 @@ fn allocate_workspace_locked(
     state: &mut MuxState,
     cwd: &Path,
     explicit_name: Option<&str>,
+    git_branch: Option<String>,
 ) -> WorkspaceDto {
     let index = state.next_workspace_index;
     state.next_workspace_index = index.saturating_add(1);
@@ -1432,11 +1500,17 @@ fn allocate_workspace_locked(
         index,
         name,
         cwd: cwd.to_string_lossy().into_owned(),
-        git_branch: detect_git_branch(cwd),
+        git_branch,
         created_at_ms: now,
         updated_at_ms: now,
     };
-    state.workspaces.insert(id, dto.clone());
+    state.workspaces.insert(
+        id,
+        WorkspaceEntry {
+            dto: dto.clone(),
+            git_checked_at: Instant::now(),
+        },
+    );
     dto
 }
 
@@ -1623,8 +1697,9 @@ fn spawn_startup_ready_watcher(
     pane: Arc<PtyPane>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut output_rx = pane.subscribe();
         let deadline = Instant::now() + STARTUP_READY_WATCH_TIMEOUT;
-        while Instant::now() < deadline {
+        loop {
             if !pane.is_alive() {
                 return;
             }
@@ -1655,7 +1730,18 @@ fn spawn_startup_ready_watcher(
                 mgr.emit(MuxEvent::TabUpdated { tab: updated });
                 return;
             }
-            tokio::time::sleep(STARTUP_READY_POLL_INTERVAL).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let wait = remaining.min(STARTUP_READY_POLL_FALLBACK);
+            match tokio::time::timeout(wait, output_rx.recv()).await {
+                Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
+                    while output_rx.try_recv().is_ok() {}
+                }
+                Err(_) => {}
+            }
         }
     })
 }

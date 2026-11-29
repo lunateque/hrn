@@ -46,6 +46,8 @@ mod mux;
 mod mux_draw;
 mod mux_draw_modals;
 mod mux_keys;
+#[cfg(test)]
+mod mux_perf_bench;
 mod mux_state;
 mod mux_theme;
 mod notify;
@@ -96,7 +98,10 @@ pub use git_ui::{
     BoxCommitMsgGenerator, CommitMsgGenerator, GitUiAction, GitWorkbench, run_git_workbench,
 };
 pub use git_ui_ops::{GitFileEntry, find_repo_root, validate_revision};
-pub use mux::{MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiUpdate, run_mux_tui};
+pub use mux::{
+    MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiReceiver, MuxUiSender, MuxUiUpdate,
+    mux_channel, run_mux_tui,
+};
 pub use port::{
     AgentActivityItem, AgentActivityKind, AgentCounts, AgentDefRow, AgentHubEntry,
     AgentHubSnapshot, AgentHubStatus, ApprovalAsk, AskPrompt, Backend, CommitPreview,

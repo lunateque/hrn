@@ -4,6 +4,7 @@ use crate::mux_draw::draw;
 use crate::mux_state::{MuxAppState, MuxMode};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, MouseButton, MouseEventKind,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -17,10 +18,54 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(16);
+const INPUT_POLL_SLICE: Duration = Duration::from_millis(15);
+const MAX_DRAIN_PER_FRAME: usize = 512;
+
+enum MuxLoopEvent {
+    Update(MuxUiUpdate),
+    Terminal(Event),
+}
+
+/// Cloneable sender pushing daemon SSE and PTY WebSocket updates into [`run_mux_tui`].
+#[derive(Clone, Debug)]
+pub struct MuxUiSender {
+    tx: mpsc::Sender<MuxLoopEvent>,
+}
+
+impl MuxUiSender {
+    /// Push a UI update to the fullscreen `hrn-mux` event loop, waking it immediately.
+    ///
+    /// # Errors
+    /// Returns the undelivered update if the TUI loop has already exited.
+    pub fn send(&self, update: MuxUiUpdate) -> Result<(), mpsc::SendError<MuxUiUpdate>> {
+        self.tx
+            .send(MuxLoopEvent::Update(update))
+            .map_err(|err| match err.0 {
+                MuxLoopEvent::Update(u) => mpsc::SendError(u),
+                MuxLoopEvent::Terminal(_) => {
+                    mpsc::SendError(MuxUiUpdate::Error("mux channel closed".to_owned()))
+                }
+            })
+    }
+}
+
+/// Receiver end of [`mux_channel`], passed to [`run_mux_tui`].
+pub struct MuxUiReceiver {
+    tx: mpsc::Sender<MuxLoopEvent>,
+    rx: mpsc::Receiver<MuxLoopEvent>,
+}
+
+/// Create a unified channel pair feeding daemon updates and terminal input into [`run_mux_tui`].
+#[must_use]
+pub fn mux_channel() -> (MuxUiSender, MuxUiReceiver) {
+    let (tx, rx) = mpsc::channel();
+    (MuxUiSender { tx: tx.clone() }, MuxUiReceiver { tx, rx })
+}
 
 /// Exit reason returned by [`run_mux_tui`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +187,75 @@ impl Drop for AltScreenGuard {
     }
 }
 
+struct InputThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl InputThreadGuard {
+    fn spawn(tx: mpsc::Sender<MuxLoopEvent>) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("hrn-mux-input".to_owned())
+            .spawn(move || input_reader_loop(&stop_flag, &tx))?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for InputThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn should_forward_terminal_event(ev: &Event) -> bool {
+    match ev {
+        Event::Key(k) => k.kind != KeyEventKind::Release,
+        Event::Mouse(m) => matches!(
+            m.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+        ),
+        Event::Resize(_, _) | Event::Paste(_) => true,
+        Event::FocusGained | Event::FocusLost => false,
+    }
+}
+
+fn input_reader_loop(stop: &AtomicBool, tx: &mpsc::Sender<MuxLoopEvent>) {
+    while !stop.load(Ordering::Acquire) {
+        match event::poll(INPUT_POLL_SLICE) {
+            Ok(true) => loop {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match event::read() {
+                    Ok(ev) => {
+                        if should_forward_terminal_event(&ev)
+                            && tx.send(MuxLoopEvent::Terminal(ev)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+                if !matches!(event::poll(Duration::ZERO), Ok(true)) {
+                    break;
+                }
+            },
+            Ok(false) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// Run the fullscreen `hrn-mux` TUI on the alternate screen until the user detaches (`q`) or stops
 /// the daemon (`Q`). Always restores the user's normal terminal screen on exit.
 ///
@@ -149,7 +263,7 @@ impl Drop for AltScreenGuard {
 /// Returns an I/O error if raw mode, alternate screen, or terminal drawing fails.
 pub fn run_mux_tui(
     backend: &dyn MuxUiBackend,
-    rx: &mpsc::Receiver<MuxUiUpdate>,
+    rx: &MuxUiReceiver,
     opts: MuxTuiOptions,
 ) -> io::Result<MuxExitAction> {
     let _guard = AltScreenGuard::enter()?;
@@ -178,7 +292,16 @@ pub fn run_mux_tui(
     state.focus_workspace_for_cwd(backend);
     state.attach_initial_tab();
 
-    let result = drive_loop(&mut terminal, &mut state, backend, rx);
+    let input_guard = InputThreadGuard::spawn(rx.tx.clone())?;
+    let result = drive_loop(
+        &mut terminal,
+        &mut state,
+        backend,
+        &rx.rx,
+        size.width,
+        size.height,
+    );
+    drop(input_guard);
     backend.detach_pane();
     result
 }
@@ -240,13 +363,22 @@ fn drive_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut MuxAppState,
     backend: &dyn MuxUiBackend,
-    rx: &mpsc::Receiver<MuxUiUpdate>,
+    rx: &mpsc::Receiver<MuxLoopEvent>,
+    mut term_cols: u16,
+    mut term_rows: u16,
 ) -> io::Result<MuxExitAction> {
     let mut dirty = true;
     loop {
-        while let Ok(update) = rx.try_recv() {
-            state.apply_update(update, backend);
-            dirty = true;
+        for _ in 0..MAX_DRAIN_PER_FRAME {
+            if state.exit_action.is_some() {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(ev) => {
+                    dirty |= apply_loop_event(ev, state, backend, &mut term_cols, &mut term_rows);
+                }
+                Err(_) => break,
+            }
         }
         if dirty {
             terminal.draw(|f| draw(f, state))?;
@@ -264,11 +396,28 @@ fn drive_loop(
         if let Some(action) = state.exit_action {
             return Ok(action);
         }
-        if event::poll(POLL_INTERVAL)? {
-            let ev = event::read()?;
-            let size = terminal.size()?;
-            state.handle_terminal_event(ev, size.width, size.height, backend);
-            dirty = true;
+        let Ok(first) = rx.recv() else {
+            return Ok(MuxExitAction::Detached);
+        };
+        dirty |= apply_loop_event(first, state, backend, &mut term_cols, &mut term_rows);
+    }
+}
+
+fn apply_loop_event(
+    ev: MuxLoopEvent,
+    state: &mut MuxAppState,
+    backend: &dyn MuxUiBackend,
+    term_cols: &mut u16,
+    term_rows: &mut u16,
+) -> bool {
+    match ev {
+        MuxLoopEvent::Update(update) => state.apply_update(update, backend),
+        MuxLoopEvent::Terminal(term_ev) => {
+            if let Event::Resize(c, r) = term_ev {
+                *term_cols = c;
+                *term_rows = r;
+            }
+            state.handle_terminal_event(term_ev, *term_cols, *term_rows, backend)
         }
     }
 }

@@ -7,6 +7,7 @@ use crate::mux_keys::{
     AttachedShortcut, PrefixAction, classify_attached_shortcut, classify_prefix_key,
     encode_bracketed_paste, encode_key_for_pty,
 };
+use crate::mux_theme::MuxPalette;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -223,6 +224,7 @@ pub(crate) struct MuxAppState {
     pub(crate) status_notice: Option<String>,
     pub(crate) exit_action: Option<MuxExitAction>,
     pub(crate) hit_map: MuxHitMap,
+    pub(crate) palette: MuxPalette,
 }
 
 impl MuxAppState {
@@ -250,6 +252,7 @@ impl MuxAppState {
             status_notice: None,
             exit_action: None,
             hit_map: MuxHitMap::default(),
+            palette: MuxPalette::current(),
         };
         state.rebuild_nav_preserving_selection();
         state
@@ -335,15 +338,19 @@ impl MuxAppState {
     }
 
     /// Apply one background SSE/PTY update from the daemon bridge.
-    pub(crate) fn apply_update(&mut self, update: MuxUiUpdate, backend: &dyn MuxUiBackend) {
+    ///
+    /// Returns `true` when visible TUI state changed and requires a redraw.
+    pub(crate) fn apply_update(&mut self, update: MuxUiUpdate, backend: &dyn MuxUiBackend) -> bool {
         match update {
             MuxUiUpdate::WorkspacesSnapshot(workspaces) => {
                 self.replace_workspaces(workspaces);
                 self.sync_attachment(backend);
+                true
             }
             MuxUiUpdate::TabsSnapshot(tabs) => {
                 self.replace_tabs(tabs);
                 self.sync_attachment(backend);
+                true
             }
             MuxUiUpdate::MuxEvent(env) => self.apply_mux_event(env.event, backend),
             MuxUiUpdate::PtyReset {
@@ -360,11 +367,17 @@ impl MuxAppState {
                     if c != self.pane_cols || r != self.pane_rows {
                         self.parser.set_size(self.pane_rows, self.pane_cols);
                     }
+                    true
+                } else {
+                    false
                 }
             }
             MuxUiUpdate::PtyBytes { pane_id, bytes } => {
-                if self.active_pane_id.as_deref() == Some(pane_id.as_str()) {
+                if self.active_pane_id.as_deref() == Some(pane_id.as_str()) && !bytes.is_empty() {
                     self.parser.process(&bytes);
+                    true
+                } else {
+                    false
                 }
             }
             MuxUiUpdate::PtyClosed { pane_id } => {
@@ -372,19 +385,24 @@ impl MuxAppState {
                     self.status_notice = Some(format!("Pane `{pane_id}` closed"));
                     self.mode = MuxMode::Nav;
                     self.prefix_active = false;
+                    true
+                } else {
+                    false
                 }
             }
             MuxUiUpdate::Error(msg) => {
                 self.status_notice = Some(msg);
+                true
             }
         }
     }
 
-    fn apply_mux_event(&mut self, event: MuxEvent, backend: &dyn MuxUiBackend) {
+    fn apply_mux_event(&mut self, event: MuxEvent, backend: &dyn MuxUiBackend) -> bool {
         match event {
             MuxEvent::WorkspaceCreated { workspace } | MuxEvent::WorkspaceUpdated { workspace } => {
                 self.upsert_workspace(workspace);
                 self.sync_attachment(backend);
+                true
             }
             MuxEvent::WorkspaceClosed { workspace_id } => {
                 self.workspaces.retain(|w| w.id != workspace_id);
@@ -394,6 +412,7 @@ impl MuxAppState {
                 }
                 self.rebuild_nav_preserving_selection();
                 self.sync_attachment(backend);
+                true
             }
             MuxEvent::TabCreated { tab } | MuxEvent::TabUpdated { tab } => {
                 let exited_notice = if matches!(tab.status, TabStatus::Exited | TabStatus::Error)
@@ -418,6 +437,7 @@ impl MuxAppState {
                     }
                     self.status_notice = Some(notice);
                 }
+                true
             }
             MuxEvent::TabClosed { tab_id } => {
                 self.tabs.retain(|t| t.id != tab_id);
@@ -425,6 +445,7 @@ impl MuxAppState {
                 self.last_tab_per_workspace.retain(|_, v| v != &tab_id);
                 self.rebuild_nav_preserving_selection();
                 self.sync_attachment(backend);
+                true
             }
             MuxEvent::SubagentUpdated { tab_id, subagent } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -437,13 +458,15 @@ impl MuxAppState {
                 }
                 self.rebuild_nav_preserving_selection();
                 self.refresh_sub_result_if_needed(backend);
+                true
             }
             MuxEvent::ChatMessage { tab_id, entry } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.chat_history.push(entry);
                 }
+                false
             }
-            MuxEvent::HookReceived { .. } => {}
+            MuxEvent::HookReceived { .. } => false,
         }
     }
 
@@ -666,34 +689,43 @@ impl MuxAppState {
     }
 
     /// Handle one crossterm terminal event (keyboard, paste, mouse, resize).
+    ///
+    /// Returns `true` when visible TUI state changed and requires a redraw (pure PTY passthrough
+    /// keypresses return `false` so we do not repaint twice before the child echoes bytes back).
     pub(crate) fn handle_terminal_event(
         &mut self,
         event: Event,
         term_cols: u16,
         term_rows: u16,
         backend: &dyn MuxUiBackend,
-    ) {
+    ) -> bool {
         match event {
-            Event::Resize(cols, rows) => self.update_viewport(cols, rows, backend),
+            Event::Resize(cols, rows) => {
+                self.update_viewport(cols, rows, backend);
+                true
+            }
             Event::Paste(text) => self.handle_paste(&text, backend),
             Event::Mouse(mouse) => self.handle_mouse(mouse, backend),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.status_notice = None;
-                if self.modal.is_some() {
+                let had_notice = self.status_notice.take().is_some();
+                let changed = if self.modal.is_some() {
                     self.handle_modal_key(key, backend);
+                    true
                 } else if self.mode == MuxMode::Attached {
-                    self.handle_attached_key(key, term_cols, term_rows, backend);
+                    self.handle_attached_key(key, term_cols, term_rows, backend)
                 } else {
                     self.handle_nav_key(key, term_cols, term_rows, backend);
-                }
+                    true
+                };
+                had_notice || changed
             }
-            _ => {}
+            _ => false,
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent, backend: &dyn MuxUiBackend) {
+    fn handle_mouse(&mut self, mouse: MouseEvent, backend: &dyn MuxUiBackend) -> bool {
         if self.modal.is_some() {
-            return;
+            return false;
         }
         let col = mouse.column;
         let row = mouse.row;
@@ -701,19 +733,24 @@ impl MuxAppState {
             MouseEventKind::ScrollUp => {
                 if self.selected_subagent().is_some() {
                     self.artifact_scroll = self.artifact_scroll.saturating_sub(3);
+                    return true;
                 }
+                false
             }
             MouseEventKind::ScrollDown => {
                 if self.selected_subagent().is_some() {
                     self.artifact_scroll = self.artifact_scroll.saturating_add(3);
+                    return true;
                 }
+                false
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.status_notice = None;
                 self.prefix_active = false;
                 self.handle_left_click(col, row, backend);
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -796,7 +833,7 @@ impl MuxAppState {
         }
     }
 
-    fn handle_paste(&mut self, text: &str, backend: &dyn MuxUiBackend) {
+    fn handle_paste(&mut self, text: &str, backend: &dyn MuxUiBackend) -> bool {
         if let Some(modal) = &mut self.modal {
             match modal {
                 MuxModal::NewTab(form) => {
@@ -816,7 +853,7 @@ impl MuxAppState {
                 | MuxModal::ConfirmCloseWorkspace { .. }
                 | MuxModal::Help => {}
             }
-            return;
+            return true;
         }
         if self.mode == MuxMode::Attached
             && let Some(pane_id) = self.active_pane_id.as_deref()
@@ -824,8 +861,10 @@ impl MuxAppState {
             let payload = encode_bracketed_paste(text);
             if let Err(err) = backend.send_pty_bytes(pane_id, payload) {
                 self.status_notice = Some(err);
+                return true;
             }
         }
+        false
     }
 
     fn handle_attached_key(
@@ -834,11 +873,11 @@ impl MuxAppState {
         term_cols: u16,
         term_rows: u16,
         backend: &dyn MuxUiBackend,
-    ) {
+    ) -> bool {
         if self.prefix_active {
             self.prefix_active = false;
             self.dispatch_prefix_action(classify_prefix_key(key), term_cols, term_rows, backend);
-            return;
+            return true;
         }
         if let Some(shortcut) = classify_attached_shortcut(key) {
             match shortcut {
@@ -852,18 +891,20 @@ impl MuxAppState {
                     self.exit_action = Some(MuxExitAction::Detached);
                 }
             }
-            return;
+            return true;
         }
         let Some(pane_id) = self.active_pane_id.as_deref() else {
             self.mode = MuxMode::Nav;
-            return;
+            return true;
         };
         let bytes = encode_key_for_pty(key);
         if !bytes.is_empty()
             && let Err(err) = backend.send_pty_bytes(pane_id, bytes)
         {
             self.status_notice = Some(err);
+            return true;
         }
+        false
     }
 
     fn dispatch_prefix_action(

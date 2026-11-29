@@ -11,6 +11,8 @@ mod jobs_proc;
 mod pool;
 pub mod process_job;
 pub mod pty_pane;
+#[cfg(test)]
+mod pty_pane_bench;
 mod session;
 #[cfg(test)]
 mod session_tests;
