@@ -6,7 +6,7 @@
 //! and a rolling hourly delivery budget.
 
 use crate::mux::subagents::preview_text;
-use hrn_edge_ipc::{AgentDriverKind, TabDto, TabStatus, WaitTabsMode};
+use hrn_edge_ipc::{AgentDriverKind, TabDto, TabRole, TabStatus, WaitTabsMode};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -29,9 +29,10 @@ const MAX_NOTICE_SUMMARY_CHARS: usize = 180;
 /// Per-observer watch registration attached to a delegated L1 session tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TabWatch {
-    /// Fire once when the watched tab completes a delegated turn (`Working -> Idle` or explicit
-    /// `turn_finished` hook). Disarmed automatically after firing so later manual human turns do
-    /// not spam the orchestrator.
+    /// Fire when the watched tab completes a delegated turn (`Working -> Idle` or explicit
+    /// `turn_finished` hook) with no child subagents still running. Stays armed across autonomous
+    /// multi-turn follow-ups (such as background subagent callbacks or background shell tasks)
+    /// until the tab exits/errors or a human submits a manual prompt into the idle session PTY.
     pub(crate) arm_turn_done: bool,
 }
 
@@ -225,11 +226,37 @@ pub(crate) fn register_tab_watch(
     }
 }
 
-/// Decide whether a tab status transition should notify a watcher and update its one-shot arm flag.
+/// Decide whether interactive human PTY input represents taking over an idle delegated session
+/// (disarming further `TurnDone` wakeups) rather than approving a permission prompt, scrolling,
+/// or poking a session whose background subagents are still running.
+pub(crate) const fn should_disarm_watchers_on_human_input(
+    role: TabRole,
+    status: TabStatus,
+    initial_prompt_pending: bool,
+    has_running_subagents: bool,
+    submits_line: bool,
+) -> bool {
+    submits_line
+        && matches!(role, TabRole::Session)
+        && matches!(status, TabStatus::Idle)
+        && !initial_prompt_pending
+        && !has_running_subagents
+}
+
+/// Disarm delegated turn-completion watches after a human manually submits a new prompt into
+/// an `Idle` session tab so later purely human turns do not spam the orchestrator.
+pub(crate) fn disarm_watchers_on_human_takeover(watchers: &mut HashMap<String, TabWatch>) {
+    for watch in watchers.values_mut() {
+        watch.arm_turn_done = false;
+    }
+}
+
+/// Decide whether a tab status transition should notify a watcher and update its arm flag.
 pub(crate) const fn classify_transition_notice(
     prev: TabStatus,
     next: TabStatus,
     turn_finished_hook: bool,
+    has_running_subagents: bool,
     watch: &mut TabWatch,
 ) -> Option<NoticeKind> {
     match next {
@@ -249,8 +276,13 @@ pub(crate) const fn classify_transition_notice(
             if matches!(prev, TabStatus::Starting) {
                 return None;
             }
+            // Drivers like Claude emit an intermediate `Stop` while waiting for a background
+            // subagent to report back and then resume automatically. Hold the completion notice
+            // until all child subagents reach a terminal state.
+            if has_running_subagents {
+                return None;
+            }
             if watch.arm_turn_done && (matches!(prev, TabStatus::Working) || turn_finished_hook) {
-                watch.arm_turn_done = false;
                 Some(NoticeKind::TurnDone)
             } else {
                 None
@@ -325,7 +357,8 @@ pub(crate) fn tab_matches_wait_mode(
 ) -> bool {
     match mode {
         WaitTabsMode::Idle => {
-            if initial_prompt_pending
+            let has_running_subagents = dto.subagents.iter().any(|s| !s.status.is_terminal());
+            if (initial_prompt_pending || has_running_subagents)
                 && alive
                 && !matches!(dto.status, TabStatus::Exited | TabStatus::Error)
             {
@@ -394,13 +427,19 @@ mod tests {
     }
 
     #[test]
-    fn transition_classifier_ignores_boot_idle_and_disarms_after_one_shot_turn_done() {
+    fn transition_classifier_holds_while_subagents_run_and_disarms_on_human_takeover() {
         let mut watch = TabWatch {
             arm_turn_done: true,
         };
         // Boot readiness (`Starting -> Idle`) must NOT notify and must keep arm_turn_done armed.
         assert_eq!(
-            classify_transition_notice(TabStatus::Starting, TabStatus::Idle, false, &mut watch),
+            classify_transition_notice(
+                TabStatus::Starting,
+                TabStatus::Idle,
+                false,
+                false,
+                &mut watch
+            ),
             None
         );
         assert!(watch.arm_turn_done);
@@ -411,34 +450,133 @@ mod tests {
                 TabStatus::Working,
                 TabStatus::WaitingInput,
                 false,
+                false,
                 &mut watch
             ),
             Some(NoticeKind::WaitingInput)
         );
         assert!(watch.arm_turn_done);
 
-        // Working -> Idle fires once and immediately disarms.
+        // Intermediate Stop while a background subagent is still running must stay silent and armed.
         assert_eq!(
-            classify_transition_notice(TabStatus::Working, TabStatus::Idle, true, &mut watch),
+            classify_transition_notice(TabStatus::Working, TabStatus::Idle, true, true, &mut watch),
+            None
+        );
+        assert!(watch.arm_turn_done);
+
+        // Once subagents finish and Claude emits its final Stop (even from Idle without UserPromptSubmit),
+        // TurnDone fires cleanly and stays armed for autonomous follow-up turns.
+        assert_eq!(
+            classify_transition_notice(TabStatus::Idle, TabStatus::Idle, true, false, &mut watch),
             Some(NoticeKind::TurnDone)
         );
-        assert!(!watch.arm_turn_done);
+        assert!(watch.arm_turn_done);
 
-        // Subsequent manual turn (`Working -> Idle`) stays silent until re-armed.
+        // Autonomous background follow-up (e.g. background bash completion -> Stop) also wakes observer.
         assert_eq!(
-            classify_transition_notice(TabStatus::Working, TabStatus::Idle, true, &mut watch),
+            classify_transition_notice(
+                TabStatus::Working,
+                TabStatus::Idle,
+                true,
+                false,
+                &mut watch
+            ),
+            Some(NoticeKind::TurnDone)
+        );
+        assert!(watch.arm_turn_done);
+
+        // Explicit human takeover disarms subsequent manual turns until the orchestrator re-arms.
+        let mut watchers = HashMap::from([("tab_2".to_owned(), watch)]);
+        disarm_watchers_on_human_takeover(&mut watchers);
+        let mut disarmed = watchers["tab_2"];
+        assert!(!disarmed.arm_turn_done);
+        assert_eq!(
+            classify_transition_notice(
+                TabStatus::Working,
+                TabStatus::Idle,
+                true,
+                false,
+                &mut disarmed
+            ),
             None
         );
 
         // Terminal exit still notifies once.
         assert_eq!(
-            classify_transition_notice(TabStatus::Idle, TabStatus::Exited, false, &mut watch),
+            classify_transition_notice(
+                TabStatus::Idle,
+                TabStatus::Exited,
+                false,
+                false,
+                &mut disarmed
+            ),
             Some(NoticeKind::Exited)
         );
         assert_eq!(
-            classify_transition_notice(TabStatus::Exited, TabStatus::Exited, false, &mut watch),
+            classify_transition_notice(
+                TabStatus::Exited,
+                TabStatus::Exited,
+                false,
+                false,
+                &mut disarmed
+            ),
             None
         );
+    }
+
+    #[test]
+    fn human_takeover_disarms_only_idle_session_line_submission() {
+        assert!(should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::Idle,
+            false,
+            false,
+            true
+        ));
+        // Permission approval (WaitingInput), scrolling (no newline), active work,
+        // pending initial prompt, running subagents, or orchestrator tabs must NOT disarm.
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::WaitingInput,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::Working,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::Idle,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::Idle,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Session,
+            TabStatus::Idle,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_disarm_watchers_on_human_input(
+            TabRole::Subdirector,
+            TabStatus::Idle,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -578,6 +716,43 @@ mod tests {
         assert!(tab_matches_wait_mode(
             WaitTabsMode::Change,
             &idle,
+            true,
+            false,
+            Some(TabStatus::Working)
+        ));
+
+        // Idle wait stays pending while any child subagent is still running, then resolves once completed.
+        let mut idle_with_sub = sample_tab_dto(TabStatus::Idle);
+        idle_with_sub.subagents.push(hrn_edge_ipc::SubagentPaneDto {
+            id: "native_a1".to_owned(),
+            tab_id: "tab_2".to_owned(),
+            pane_id: None,
+            role: "reviewer".to_owned(),
+            runtime: "native".to_owned(),
+            model: None,
+            tier: hrn_edge_ipc::SubagentTier::TierB,
+            status: hrn_edge_ipc::SubagentStatus::Running,
+            prompt_preview: "Review diff".to_owned(),
+            summary: None,
+            artifact_path: None,
+            worktree_path: None,
+            started_at_ms: 0,
+            finished_at_ms: None,
+            error: None,
+        });
+        assert!(!tab_matches_wait_mode(
+            WaitTabsMode::Idle,
+            &idle_with_sub,
+            true,
+            false,
+            Some(TabStatus::Working)
+        ));
+        if let Some(sub) = idle_with_sub.subagents.first_mut() {
+            sub.status = hrn_edge_ipc::SubagentStatus::Completed;
+        }
+        assert!(tab_matches_wait_mode(
+            WaitTabsMode::Idle,
+            &idle_with_sub,
             true,
             false,
             Some(TabStatus::Working)
