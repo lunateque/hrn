@@ -11,8 +11,8 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, execute};
 use hrn_edge_ipc::{
-    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxEventEnvelope, SubResultDto,
-    TabDto, WorkspaceDto,
+    CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, MuxStartupView,
+    SubResultDto, TabDto, WorkspaceDto,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -79,6 +79,8 @@ pub enum MuxExitAction {
 /// Asynchronous updates pushed from the daemon SSE + active PTY WebSocket bridge into the UI.
 #[derive(Clone, Debug)]
 pub enum MuxUiUpdate {
+    /// Initial or refreshed live daemon `[mux]` configuration.
+    ConfigSnapshot(Box<MuxConfigDto>),
     /// Initial or refreshed full workspace list.
     WorkspacesSnapshot(Vec<WorkspaceDto>),
     /// Initial or refreshed full tab list.
@@ -114,6 +116,10 @@ pub enum MuxUiUpdate {
 
 /// Synchronous backend bridge invoked by the `hrn-mux` TUI loop to issue daemon API calls.
 pub trait MuxUiBackend: Send {
+    /// Fetch the live daemon `[mux]` configuration and detected local CLI drivers.
+    fn get_config(&self) -> Result<MuxConfigDto, String>;
+    /// Persist and broadcast an updated daemon `[mux]` configuration.
+    fn update_config(&self, cfg: MuxConfigDto) -> Result<MuxConfigDto, String>;
     /// Fetch the current list of multiplexer workspaces.
     fn list_workspaces(&self) -> Result<Vec<WorkspaceDto>, String>;
     /// Create a new project workspace bound to a directory.
@@ -272,6 +278,13 @@ pub fn run_mux_tui(
 
     let size = terminal.size()?;
     let mut state = MuxAppState::new(opts.default_cwd, size.width, size.height);
+    let mux_config = match backend.get_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            state.status_notice = Some(err);
+            MuxConfigDto::default()
+        }
+    };
     let mut workspaces = match backend.list_workspaces() {
         Ok(list) => list,
         Err(err) => {
@@ -279,18 +292,19 @@ pub fn run_mux_tui(
             Vec::new()
         }
     };
-    let mut tabs = match backend.list_tabs() {
+    let tabs = match backend.list_tabs() {
         Ok(list) => list,
         Err(err) => {
             state.status_notice = Some(err);
             Vec::new()
         }
     };
-    bootstrap_initial_session(&mut state, &mut workspaces, &mut tabs, backend);
+    ensure_initial_workspace(&mut state, &mut workspaces, backend);
+    state.apply_update(MuxUiUpdate::ConfigSnapshot(Box::new(mux_config)), backend);
     state.apply_update(MuxUiUpdate::WorkspacesSnapshot(workspaces), backend);
     state.apply_update(MuxUiUpdate::TabsSnapshot(tabs), backend);
-    state.focus_workspace_for_cwd(backend);
-    state.attach_initial_tab();
+    state.focus_workspace_for_cwd();
+    apply_startup_view(&mut state, backend);
 
     let input_guard = InputThreadGuard::spawn(rx.tx.clone())?;
     let result = drive_loop(
@@ -306,56 +320,38 @@ pub fn run_mux_tui(
     result
 }
 
-/// On a fresh start with no open sessions, ensure a workspace exists for `default_cwd` and
-/// immediately launch an `hrn` session inside it so bare `hrn` lands ready to prompt.
-fn bootstrap_initial_session(
+/// Ensure at least one workspace exists for `default_cwd` on a fresh daemon without auto-spawning
+/// a session that would hijack the Daemon Monitor landing screen.
+fn ensure_initial_workspace(
     state: &mut MuxAppState,
     workspaces: &mut Vec<WorkspaceDto>,
-    tabs: &mut Vec<TabDto>,
     backend: &dyn MuxUiBackend,
 ) {
-    if !tabs.is_empty() || !state.default_cwd.is_dir() {
+    if !workspaces.is_empty() || !state.default_cwd.is_dir() {
         return;
     }
     let cwd_str = state.default_cwd.to_string_lossy().into_owned();
-    let matched_ws = workspaces
-        .iter()
-        .find(|w| crate::mux_state::paths_match(&w.cwd, &cwd_str))
-        .cloned();
-    let target_ws = match matched_ws {
-        Some(ws) => Some(ws),
-        None => match backend.create_workspace(CreateWorkspaceRequest {
-            cwd: cwd_str.clone(),
-            name: None,
-        }) {
-            Ok(ws) => {
-                workspaces.push(ws.clone());
-                Some(ws)
-            }
-            Err(err) => {
-                state.status_notice = Some(err);
-                workspaces.first().cloned()
-            }
-        },
-    };
-    let (ws_id, tab_cwd) = match target_ws {
-        Some(ws) => (Some(ws.id), ws.cwd),
-        None => (None, cwd_str),
-    };
-    let req = CreateTabRequest {
-        driver: AgentDriverKind::Hrn,
-        cwd: tab_cwd,
-        workspace_id: ws_id,
-        title: None,
-        model: None,
-        initial_prompt: None,
-        is_conductor: false,
-        cols: Some(state.pane_cols),
-        rows: Some(state.pane_rows),
-    };
-    match backend.create_tab(req) {
-        Ok(tab) => tabs.push(tab),
+    match backend.create_workspace(CreateWorkspaceRequest {
+        cwd: cwd_str,
+        name: None,
+    }) {
+        Ok(ws) => workspaces.push(ws),
         Err(err) => state.status_notice = Some(err),
+    }
+}
+
+/// Apply the configured startup landing behavior or open the first-run OMP-style Setup Wizard.
+fn apply_startup_view(state: &mut MuxAppState, backend: &dyn MuxUiBackend) {
+    let skip_wizard = std::env::var("HRN_MUX_SKIP_WIZARD").as_deref() == Ok("1");
+    if !state.mux_config.configured && !skip_wizard {
+        state.select_monitor(backend);
+        state.open_daemon_config_modal(true);
+        return;
+    }
+    match state.mux_config.startup {
+        MuxStartupView::Monitor => state.select_monitor(backend),
+        MuxStartupView::Director => state.jump_or_spawn_director(true, backend),
+        MuxStartupView::LastSession => state.attach_most_recent_session(backend),
     }
 }
 

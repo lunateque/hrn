@@ -1,11 +1,12 @@
 //! Detached daemon auto-bootstrap, admin scope enforcement, and `hrn mux` CLI commands.
 
-use crate::cli::{MuxCommand, MuxWorkspaceCommand};
+use crate::cli::{MuxCommand, MuxConfigArgs, MuxWorkspaceCommand};
 use crate::sub_cmd::{is_leaf_subagent_env, parse_loopback_url_addr};
 use crate::term::out;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
-    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, TabDto, WorkspaceDto,
+    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
+    MuxStartupView, TabDto, TabRole, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -219,54 +220,117 @@ fn try_spawn_direct_windows(
     false
 }
 
-/// Enforce `hrn mux` admin boundaries:
-/// - Leaf subagents (`HRN_SUB_LEAF=1`) are always refused.
-/// - Regular tabs (`HRN_TAB_ID` set without `HRN_HUB_ADMIN=1`) are refused and directed to `hrn sub`.
-/// - Tab `#0` Conductor (`HRN_HUB_ADMIN=1`) and host terminals are permitted.
-fn check_mux_admin_guard(
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuxScopeKind {
+    Admin,
+    Workspace { workspace_id: String },
+}
+
+enum MuxCliScope {
+    Admin(IpcClient),
+    Workspace {
+        client: IpcClient,
+        workspace_id: String,
+    },
+}
+
+/// Enforce 4-tier `hrn mux` authority boundaries:
+/// - L0 Leaf subagents (`HRN_SUB_LEAF=1`) are always refused.
+/// - L1 Main Agent sessions (`HRN_TAB_ID` without `HRN_HUB_ADMIN=1` or `HRN_WS_TOKEN`) are refused
+///   and directed to `hrn sub`.
+/// - L2 Workspace Sub-directors (`HRN_WS_TOKEN` + `HRN_WORKSPACE_ID`) get strictly workspace-scoped
+///   access to `/v1/ws/{ws_id}/*`.
+/// - L3 Global Director (`HRN_HUB_ADMIN=1`) and host terminals get full daemon admin access.
+fn check_mux_scope(
     in_leaf: bool,
     tab_id: Option<&str>,
     hub_admin: Option<&str>,
-) -> Result<()> {
+    ws_id: Option<&str>,
+    ws_token: Option<&str>,
+) -> Result<MuxScopeKind> {
     if in_leaf {
         return Err(HrnError::Auth(
-            "`hrn mux` is forbidden inside a flat leaf subagent (`HRN_SUB_LEAF=1`)".to_owned(),
+            "`hrn mux` is forbidden inside a flat Task subagent (`HRN_SUB_LEAF=1`)".to_owned(),
         ));
     }
-    let has_tab = tab_id.is_some_and(|s| !s.trim().is_empty());
     let is_admin = hub_admin.is_some_and(|v| v.trim() == "1");
-    if has_tab && !is_admin {
+    if is_admin {
+        return Ok(MuxScopeKind::Admin);
+    }
+    let has_ws_token = ws_token.is_some_and(|s| !s.trim().is_empty());
+    let ws_id_trimmed = ws_id.map(str::trim).filter(|s| !s.is_empty());
+    if has_ws_token {
+        let Some(workspace_id) = ws_id_trimmed else {
+            return Err(HrnError::Auth(
+                "`HRN_WS_TOKEN` is set without `HRN_WORKSPACE_ID`".to_owned(),
+            ));
+        };
+        return Ok(MuxScopeKind::Workspace {
+            workspace_id: workspace_id.to_owned(),
+        });
+    }
+    let has_tab = tab_id.is_some_and(|s| !s.trim().is_empty());
+    if has_tab {
         return Err(HrnError::Auth(
-            "`hrn mux` admin control is restricted to the user or Tab #0 Conductor \
-             (`HRN_HUB_ADMIN=1`); regular tabs must use `hrn sub` for flat leaf subagents"
+            "`hrn mux` control is restricted to the user, Global Director (`HRN_HUB_ADMIN=1`), \
+             or Workspace Sub-directors (`HRN_WS_TOKEN`); L1 sessions must use `hrn sub` for flat tasks"
                 .to_owned(),
         ));
     }
-    Ok(())
+    Ok(MuxScopeKind::Admin)
 }
 
-async fn resolve_mux_admin_client(run_file_path: &Path) -> Result<IpcClient> {
+async fn resolve_mux_scope(run_file_path: &Path) -> Result<MuxCliScope> {
     let tab_id = std::env::var("HRN_TAB_ID").ok();
     let hub_admin = std::env::var("HRN_HUB_ADMIN").ok();
-    check_mux_admin_guard(
+    let ws_id = std::env::var("HRN_WORKSPACE_ID").ok();
+    let ws_token = std::env::var("HRN_WS_TOKEN").ok();
+    match check_mux_scope(
         is_leaf_subagent_env(),
         tab_id.as_deref(),
         hub_admin.as_deref(),
-    )?;
-
-    if hub_admin.as_deref().map(str::trim) == Some("1")
-        && let (Ok(url), Ok(token)) = (
-            std::env::var("HRN_MUX_URL"),
-            std::env::var("HRN_MUX_ADMIN_TOKEN"),
-        )
-        && !url.trim().is_empty()
-        && !token.trim().is_empty()
-    {
-        let addr = parse_loopback_url_addr(&url)?;
-        return IpcClient::new(addr, token.trim().to_owned(), None);
+        ws_id.as_deref(),
+        ws_token.as_deref(),
+    )? {
+        MuxScopeKind::Admin => {
+            if hub_admin.as_deref().map(str::trim) == Some("1")
+                && let (Ok(url), Ok(token)) = (
+                    std::env::var("HRN_MUX_URL"),
+                    std::env::var("HRN_MUX_ADMIN_TOKEN"),
+                )
+                && !url.trim().is_empty()
+                && !token.trim().is_empty()
+            {
+                let addr = parse_loopback_url_addr(&url)?;
+                return Ok(MuxCliScope::Admin(IpcClient::new(
+                    addr,
+                    token.trim().to_owned(),
+                    None,
+                )?));
+            }
+            Ok(MuxCliScope::Admin(
+                connect_or_start_daemon(run_file_path).await?,
+            ))
+        }
+        MuxScopeKind::Workspace { workspace_id } => {
+            let url = std::env::var("HRN_MUX_URL").map_err(|_| {
+                HrnError::Auth("workspace Sub-director is missing `HRN_MUX_URL`".to_owned())
+            })?;
+            let token = ws_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HrnError::Auth("workspace Sub-director is missing `HRN_WS_TOKEN`".to_owned())
+                })?;
+            let addr = parse_loopback_url_addr(&url)?;
+            let client = IpcClient::new(addr, token.to_owned(), None)?;
+            Ok(MuxCliScope::Workspace {
+                client,
+                workspace_id,
+            })
+        }
     }
-
-    connect_or_start_daemon(run_file_path).await
 }
 
 /// Dispatch `hrn` (bare) or `hrn mux <subcommand>`.
@@ -274,34 +338,54 @@ pub(crate) async fn run_mux_command(
     command: Option<MuxCommand>,
     run_file_path: &Path,
 ) -> Result<()> {
-    match command {
-        None => {
-            let client = resolve_mux_admin_client(run_file_path).await?;
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                let cwd = std::env::current_dir()?;
-                crate::mux::tui_client::run_mux_tui_client(client, cwd).await
-            } else {
-                let tabs = client.list_tabs().await?;
-                print_tabs(&tabs, false)?;
-                Ok(())
+    if matches!(command, Some(MuxCommand::Stop)) {
+        return run_stop(run_file_path).await;
+    }
+    match resolve_mux_scope(run_file_path).await? {
+        MuxCliScope::Admin(client) => match command {
+            None => {
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                    let cwd = std::env::current_dir()?;
+                    crate::mux::tui_client::run_mux_tui_client(client, cwd).await
+                } else {
+                    let tabs = client.list_tabs().await?;
+                    print_tabs(&tabs, false)?;
+                    Ok(())
+                }
             }
-        }
-        Some(MuxCommand::Stop) => run_stop(run_file_path).await,
-        Some(cmd) => {
-            let client = resolve_mux_admin_client(run_file_path).await?;
-            run_subcommand(&client, cmd).await
-        }
+            Some(cmd) => run_admin_subcommand(&client, cmd).await,
+        },
+        MuxCliScope::Workspace {
+            client,
+            workspace_id,
+        } => match command {
+            None => Err(HrnError::Auth(
+                "interactive `hrn` monitor requires host or Global Director scope; \
+                 Sub-directors use `hrn mux ls|new|send|screen|rename|close`"
+                    .to_owned(),
+            )),
+            Some(cmd) => run_workspace_scoped_subcommand(&client, &workspace_id, cmd).await,
+        },
     }
 }
 
 async fn run_stop(run_file_path: &Path) -> Result<()> {
     let tab_id = std::env::var("HRN_TAB_ID").ok();
     let hub_admin = std::env::var("HRN_HUB_ADMIN").ok();
-    check_mux_admin_guard(
+    let ws_id = std::env::var("HRN_WORKSPACE_ID").ok();
+    let ws_token = std::env::var("HRN_WS_TOKEN").ok();
+    let scope = check_mux_scope(
         is_leaf_subagent_env(),
         tab_id.as_deref(),
         hub_admin.as_deref(),
+        ws_id.as_deref(),
+        ws_token.as_deref(),
     )?;
+    if !matches!(scope, MuxScopeKind::Admin) {
+        return Err(HrnError::Auth(
+            "workspace Sub-directors cannot stop the shared `hrn` daemon".to_owned(),
+        ));
+    }
 
     let Ok(client) = IpcClient::from_run_file(run_file_path) else {
         out("hrn daemon is not running\n");
@@ -327,7 +411,7 @@ async fn run_stop(run_file_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
+async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
     match cmd {
         MuxCommand::Ws { command } => run_workspace_subcommand(client, command).await?,
         MuxCommand::Ls { json } => {
@@ -344,21 +428,17 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
             prompt,
             json,
         } => {
-            let resolved_driver = driver.or(driver_pos).unwrap_or_else(|| "hrn".to_owned());
-            let tab = spawn_tab(
+            run_new_session_subcommand(
                 client,
-                SpawnTabArgs {
-                    driver_raw: &resolved_driver,
-                    cwd,
-                    workspace,
-                    title,
-                    model,
-                    initial_prompt: prompt,
-                    is_conductor: false,
-                },
+                driver.or(driver_pos),
+                cwd,
+                workspace,
+                title,
+                model,
+                prompt,
+                json,
             )
             .await?;
-            print_tab_created(&tab, json)?;
         }
         MuxCommand::Rename { tab, title } => {
             let tabs = client.list_tabs().await?;
@@ -369,28 +449,46 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
                 updated.index, updated.id, updated.title
             ));
         }
-        MuxCommand::Conductor {
+        MuxCommand::Director {
             driver,
             cwd,
             model,
             prompt,
             json,
         } => {
-            let tab = spawn_tab(
+            spawn_orchestrator_tab(
                 client,
-                SpawnTabArgs {
-                    driver_raw: &driver,
-                    cwd,
-                    workspace: None,
-                    title: Some("Дирижёр".to_owned()),
-                    model,
-                    initial_prompt: prompt,
-                    is_conductor: true,
-                },
+                TabRole::Director,
+                None,
+                cwd,
+                driver,
+                model,
+                prompt,
+                json,
             )
             .await?;
-            print_tab_created(&tab, json)?;
         }
+        MuxCommand::Subdirector {
+            workspace,
+            cwd,
+            driver,
+            model,
+            prompt,
+            json,
+        } => {
+            spawn_orchestrator_tab(
+                client,
+                TabRole::Subdirector,
+                workspace,
+                cwd,
+                driver,
+                model,
+                prompt,
+                json,
+            )
+            .await?;
+        }
+        MuxCommand::Config(args) => run_config_subcommand(client, *args).await?,
         MuxCommand::Send { tab, prompt } => {
             let tabs = client.list_tabs().await?;
             let resolved = resolve_tab_target(&tabs, &tab)?;
@@ -400,7 +498,7 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
                 resolved.index, resolved.id
             ));
         }
-        MuxCommand::Screen { tab, ansi } => print_tab_screen(client, &tab, ansi).await?,
+        MuxCommand::Screen { tab, ansi } => print_tab_screen(client, None, &tab, ansi).await?,
         MuxCommand::Close { tab } => {
             let tabs = client.list_tabs().await?;
             let resolved = resolve_tab_target(&tabs, &tab)?;
@@ -412,10 +510,255 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
     Ok(())
 }
 
-async fn print_tab_screen(client: &IpcClient, tab: &str, ansi: bool) -> Result<()> {
-    let tabs = client.list_tabs().await?;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CLI arguments for `hrn mux new`"
+)]
+async fn run_new_session_subcommand(
+    client: &IpcClient,
+    driver: Option<String>,
+    cwd: Option<PathBuf>,
+    workspace: Option<String>,
+    title: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let resolved_driver = match driver {
+        Some(d) => d,
+        None => client.get_mux_config().await.map_or_else(
+            |_| "hrn".to_owned(),
+            |c| c.default_session_driver.as_str().to_owned(),
+        ),
+    };
+    let tab = spawn_tab(
+        client,
+        SpawnTabArgs {
+            driver_raw: &resolved_driver,
+            cwd,
+            workspace,
+            title,
+            model,
+            initial_prompt: prompt,
+            role: TabRole::Session,
+        },
+    )
+    .await?;
+    print_tab_created(&tab, json)
+}
+
+async fn run_workspace_scoped_subcommand(
+    client: &IpcClient,
+    workspace_id: &str,
+    cmd: MuxCommand,
+) -> Result<()> {
+    match cmd {
+        MuxCommand::Ls { json } => {
+            let tabs = client.ws_list_tabs(workspace_id).await?;
+            print_tabs(&tabs, json)?;
+        }
+        MuxCommand::New {
+            driver_pos,
+            driver,
+            cwd,
+            workspace,
+            title,
+            model,
+            prompt,
+            json,
+        } => {
+            if let Some(target_ws) = workspace.as_deref().filter(|s| !s.trim().is_empty())
+                && target_ws != workspace_id
+            {
+                return Err(HrnError::Auth(format!(
+                    "Sub-director for `{workspace_id}` cannot spawn sessions in `{target_ws}`"
+                )));
+            }
+            let driver_raw = driver.or(driver_pos).unwrap_or_else(|| "hrn".to_owned());
+            let driver: AgentDriverKind = driver_raw.parse().map_err(HrnError::Config)?;
+            let dir = match cwd {
+                Some(path) => path.to_string_lossy().into_owned(),
+                None => String::new(),
+            };
+            let tab = client
+                .ws_create_tab(
+                    workspace_id,
+                    &CreateTabRequest {
+                        driver,
+                        cwd: dir,
+                        workspace_id: Some(workspace_id.to_owned()),
+                        title,
+                        model,
+                        initial_prompt: prompt,
+                        is_conductor: false,
+                        role: TabRole::Session,
+                        cols: None,
+                        rows: None,
+                    },
+                )
+                .await?;
+            print_tab_created(&tab, json)?;
+        }
+        MuxCommand::Rename { tab, title } => {
+            let tabs = client.ws_list_tabs(workspace_id).await?;
+            let resolved = resolve_tab_target(&tabs, &tab)?;
+            let updated = client
+                .ws_rename_tab(workspace_id, &resolved.id, title)
+                .await?;
+            out(&format!(
+                "renamed #{} ({}) -> {}\n",
+                updated.index, updated.id, updated.title
+            ));
+        }
+        MuxCommand::Send { tab, prompt } => {
+            let tabs = client.ws_list_tabs(workspace_id).await?;
+            let resolved = resolve_tab_target(&tabs, &tab)?;
+            client
+                .ws_send_tab_prompt(workspace_id, &resolved.id, prompt)
+                .await?;
+            out(&format!(
+                "sent prompt to #{} ({})\n",
+                resolved.index, resolved.id
+            ));
+        }
+        MuxCommand::Screen { tab, ansi } => {
+            print_tab_screen(client, Some(workspace_id), &tab, ansi).await?;
+        }
+        MuxCommand::Close { tab } => {
+            let tabs = client.ws_list_tabs(workspace_id).await?;
+            let resolved = resolve_tab_target(&tabs, &tab)?;
+            client.ws_close_tab(workspace_id, &resolved.id).await?;
+            out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
+        }
+        MuxCommand::Ws { .. }
+        | MuxCommand::Director { .. }
+        | MuxCommand::Subdirector { .. }
+        | MuxCommand::Config(_)
+        | MuxCommand::Stop => {
+            return Err(HrnError::Auth(format!(
+                "Sub-director for `{workspace_id}` is restricted to sessions inside its workspace \
+                 (`ls`, `new`, `send`, `screen`, `rename`, `close`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn run_config_subcommand(client: &IpcClient, args: MuxConfigArgs) -> Result<()> {
+    let mut cfg = client.get_mux_config().await?;
+    let mut mutated = false;
+    if let Some(startup) = args.startup.as_deref() {
+        cfg.startup = parse_startup_view(startup)?;
+        mutated = true;
+    }
+    if let Some(drv) = args.director_driver.as_deref() {
+        cfg.director.driver = drv.parse().map_err(HrnError::Config)?;
+        mutated = true;
+    }
+    if let Some(model) = args.director_model.as_deref() {
+        cfg.director.model = normalize_optional_model(model);
+        mutated = true;
+    }
+    if let Some(flag) = args.director_auto_start {
+        cfg.director.auto_start = flag;
+        mutated = true;
+    }
+    if let Some(drv) = args.subdirector_driver.as_deref() {
+        cfg.subdirector.driver = drv.parse().map_err(HrnError::Config)?;
+        mutated = true;
+    }
+    if let Some(model) = args.subdirector_model.as_deref() {
+        cfg.subdirector.model = normalize_optional_model(model);
+        mutated = true;
+    }
+    if let Some(flag) = args.subdirector_auto_start {
+        cfg.subdirector.auto_start = flag;
+        mutated = true;
+    }
+    if let Some(drv) = args.default_driver.as_deref() {
+        cfg.default_session_driver = drv.parse().map_err(HrnError::Config)?;
+        mutated = true;
+    }
+    if let Some(flag) = args.persist_workspaces {
+        cfg.persist_workspaces = flag;
+        mutated = true;
+    }
+    if mutated {
+        cfg.configured = true;
+        cfg = client.update_mux_config(&cfg).await?;
+    }
+    print_mux_config(&cfg, args.json)
+}
+
+fn parse_startup_view(raw: &str) -> Result<MuxStartupView> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "monitor" | "dashboard" => Ok(MuxStartupView::Monitor),
+        "director" | "conductor" => Ok(MuxStartupView::Director),
+        "last_session" | "last-session" | "last" => Ok(MuxStartupView::LastSession),
+        other => Err(HrnError::Config(format!(
+            "unknown startup view `{other}` (expected monitor, director, or last_session)"
+        ))),
+    }
+}
+
+fn normalize_optional_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(cfg)?));
+        return Ok(());
+    }
+    let detected: Vec<String> = cfg
+        .detected_drivers
+        .iter()
+        .map(|d| {
+            format!(
+                "{} {}",
+                if d.available { "ok" } else { "missing" },
+                d.driver.as_str()
+            )
+        })
+        .collect();
+    out(&format!(
+        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
+        cfg.configured,
+        cfg.startup.as_str(),
+        cfg.director.driver.as_str(),
+        cfg.director.model.as_deref().unwrap_or("(default)"),
+        cfg.director.auto_start,
+        cfg.subdirector.driver.as_str(),
+        cfg.subdirector.model.as_deref().unwrap_or("(default)"),
+        cfg.subdirector.auto_start,
+        cfg.default_session_driver.as_str(),
+        cfg.persist_workspaces,
+        cfg.workspaces.len(),
+        if detected.is_empty() {
+            "-".to_owned()
+        } else {
+            detected.join(", ")
+        }
+    ));
+    Ok(())
+}
+
+async fn print_tab_screen(
+    client: &IpcClient,
+    workspace_id: Option<&str>,
+    tab: &str,
+    ansi: bool,
+) -> Result<()> {
+    let tabs = match workspace_id {
+        Some(ws) => client.ws_list_tabs(ws).await?,
+        None => client.list_tabs().await?,
+    };
     let resolved = resolve_tab_target(&tabs, tab)?;
-    let snap = client.pane_snapshot(&resolved.pane_id).await?;
+    let snap = match workspace_id {
+        Some(ws) => client.ws_pane_snapshot(ws, &resolved.pane_id).await?,
+        None => client.pane_snapshot(&resolved.pane_id).await?,
+    };
     if ansi {
         let bytes = B64
             .decode(snap.state_ansi_base64.as_bytes())
@@ -490,7 +833,45 @@ struct SpawnTabArgs<'a> {
     title: Option<String>,
     model: Option<String>,
     initial_prompt: Option<String>,
-    is_conductor: bool,
+    role: TabRole,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI command forwarding for Director and Subdirector launch"
+)]
+async fn spawn_orchestrator_tab(
+    client: &IpcClient,
+    role: TabRole,
+    workspace: Option<String>,
+    cwd: Option<PathBuf>,
+    driver: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let cfg = client.get_mux_config().await.unwrap_or_default();
+    let (default_cfg, title) = match role {
+        TabRole::Director => (&cfg.director, "Director"),
+        TabRole::Subdirector => (&cfg.subdirector, "Sub-director"),
+        TabRole::Session => (&cfg.subdirector, "Session"),
+    };
+    let resolved_driver = driver.unwrap_or_else(|| default_cfg.driver.as_str().to_owned());
+    let resolved_model = model.or_else(|| default_cfg.model.clone());
+    let tab = spawn_tab(
+        client,
+        SpawnTabArgs {
+            driver_raw: &resolved_driver,
+            cwd,
+            workspace,
+            title: Some(title.to_owned()),
+            model: resolved_model,
+            initial_prompt: prompt,
+            role,
+        },
+    )
+    .await?;
+    print_tab_created(&tab, json)
 }
 
 async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto> {
@@ -514,7 +895,8 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             title: args.title,
             model: args.model,
             initial_prompt: args.initial_prompt,
-            is_conductor: args.is_conductor,
+            is_conductor: args.role == TabRole::Director,
+            role: args.role,
             cols: None,
             rows: None,
         })
@@ -590,7 +972,11 @@ fn print_tabs(tabs: &[TabDto], json: bool) -> Result<()> {
         return Ok(());
     }
     for tab in tabs {
-        let role = if tab.is_conductor { " [conductor]" } else { "" };
+        let role = match tab.effective_role() {
+            TabRole::Director => " [director]",
+            TabRole::Subdirector => " [subdirector]",
+            TabRole::Session => "",
+        };
         out(&format!(
             "#{}\t{}\t{}\t{:?}\tsubs={}\t{}{}\t{}\n",
             tab.index,
@@ -621,8 +1007,8 @@ fn print_tab_created(tab: &TabDto, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a user-supplied tab selector (`"0"`, `"#0"`, `"conductor"`, `"1"`, `"tab_1"`, or unique
-/// id/title prefix) against `tabs`.
+/// Resolve a user-supplied tab selector (`"0"`, `"#0"`, `"director"`, `"conductor"`,
+/// `"subdirector"`, `"1"`, `"tab_1"`, or unique id/title prefix) against `tabs`.
 pub(crate) fn resolve_tab_target<'a>(tabs: &'a [TabDto], selector: &str) -> Result<&'a TabDto> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
@@ -630,11 +1016,25 @@ pub(crate) fn resolve_tab_target<'a>(tabs: &'a [TabDto], selector: &str) -> Resu
             "tab selector must not be empty".to_owned(),
         ));
     }
-    if trimmed.eq_ignore_ascii_case("conductor") {
+    if trimmed.eq_ignore_ascii_case("director") || trimmed.eq_ignore_ascii_case("conductor") {
         return tabs
             .iter()
-            .find(|t| t.is_conductor)
-            .ok_or_else(|| HrnError::Store("Conductor tab (#0) is not running".to_owned()));
+            .find(|t| t.effective_role() == TabRole::Director)
+            .ok_or_else(|| HrnError::Store("Global Director (#0) is not running".to_owned()));
+    }
+    if trimmed.eq_ignore_ascii_case("subdirector") || trimmed.eq_ignore_ascii_case("sub-director") {
+        let matches: Vec<&TabDto> = tabs
+            .iter()
+            .filter(|t| t.effective_role() == TabRole::Subdirector)
+            .collect();
+        return match matches.as_slice() {
+            [only] => Ok(only),
+            [] => Err(HrnError::Store("no Sub-director is running".to_owned())),
+            _ => Err(HrnError::Config(format!(
+                "multiple Sub-directors running ({}); target by tab id or index",
+                matches.len()
+            ))),
+        };
     }
     if let Some(exact) = tabs.iter().find(|t| t.id == trimmed) {
         return Ok(exact);
@@ -666,7 +1066,7 @@ mod tests {
     use super::*;
     use hrn_edge_ipc::TabStatus;
 
-    fn sample_tab(id: &str, index: usize, is_conductor: bool, title: &str) -> TabDto {
+    fn sample_tab(id: &str, index: usize, role: TabRole, title: &str) -> TabDto {
         TabDto {
             id: id.to_owned(),
             index,
@@ -677,7 +1077,8 @@ mod tests {
             cwd: ".".to_owned(),
             model: None,
             status: TabStatus::Idle,
-            is_conductor,
+            is_conductor: role == TabRole::Director,
+            role,
             cols: 120,
             rows: 36,
             created_at_ms: 0,
@@ -692,31 +1093,54 @@ mod tests {
     }
 
     #[test]
-    fn mux_admin_guard_enforces_tab_and_leaf_boundaries() {
-        assert!(check_mux_admin_guard(false, None, None).is_ok());
-        assert!(check_mux_admin_guard(false, Some("tab_0"), Some("1")).is_ok());
-        assert!(check_mux_admin_guard(false, Some("tab_1"), None).is_err());
-        assert!(check_mux_admin_guard(false, Some("tab_1"), Some("0")).is_err());
-        assert!(check_mux_admin_guard(true, None, Some("1")).is_err());
+    fn mux_scope_guard_enforces_four_tier_boundaries() {
+        assert_eq!(
+            check_mux_scope(false, None, None, None, None).expect("host"),
+            MuxScopeKind::Admin
+        );
+        assert_eq!(
+            check_mux_scope(false, Some("tab_0"), Some("1"), None, None).expect("director"),
+            MuxScopeKind::Admin
+        );
+        assert_eq!(
+            check_mux_scope(false, Some("tab_1"), None, Some("ws_1"), Some("ws_tok"))
+                .expect("subdirector"),
+            MuxScopeKind::Workspace {
+                workspace_id: "ws_1".to_owned()
+            }
+        );
+        assert!(check_mux_scope(false, Some("tab_1"), None, None, Some("ws_tok")).is_err());
+        assert!(check_mux_scope(false, Some("tab_2"), None, Some("ws_1"), None).is_err());
+        assert!(check_mux_scope(false, Some("tab_2"), Some("0"), None, None).is_err());
+        assert!(check_mux_scope(true, None, Some("1"), None, None).is_err());
     }
 
     #[test]
-    fn resolve_tab_target_matches_index_conductor_and_id() {
+    fn resolve_tab_target_matches_director_subdirector_index_and_id() {
         let tabs = vec![
-            sample_tab("tab_0", 0, true, "Дирижёр"),
-            sample_tab("tab_1", 1, false, "backend"),
-            sample_tab("tab_2", 2, false, "frontend"),
+            sample_tab("tab_0", 0, TabRole::Director, "Director"),
+            sample_tab("tab_1", 1, TabRole::Subdirector, "Sub-director"),
+            sample_tab("tab_2", 2, TabRole::Session, "backend"),
+            sample_tab("tab_3", 3, TabRole::Session, "frontend"),
         ];
         assert_eq!(
-            resolve_tab_target(&tabs, "conductor").expect("0").id,
+            resolve_tab_target(&tabs, "director").expect("dir").id,
             "tab_0"
         );
+        assert_eq!(
+            resolve_tab_target(&tabs, "conductor").expect("alias").id,
+            "tab_0"
+        );
+        assert_eq!(
+            resolve_tab_target(&tabs, "subdirector").expect("sd").id,
+            "tab_1"
+        );
         assert_eq!(resolve_tab_target(&tabs, "#0").expect("#0").id, "tab_0");
-        assert_eq!(resolve_tab_target(&tabs, "1").expect("1").id, "tab_1");
-        assert_eq!(resolve_tab_target(&tabs, "tab_2").expect("id").id, "tab_2");
+        assert_eq!(resolve_tab_target(&tabs, "2").expect("2").id, "tab_2");
+        assert_eq!(resolve_tab_target(&tabs, "tab_3").expect("id").id, "tab_3");
         assert_eq!(
             resolve_tab_target(&tabs, "backend").expect("title").id,
-            "tab_1"
+            "tab_2"
         );
         assert!(resolve_tab_target(&tabs, "99").is_err());
     }

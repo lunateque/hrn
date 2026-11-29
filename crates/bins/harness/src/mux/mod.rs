@@ -2,6 +2,7 @@
 //! `hrn`), dual-channel hook/transcript ingestion, and flat (`depth = 1`) leaf subagents.
 
 pub(crate) mod bootstrap;
+pub(crate) mod config_store;
 pub(crate) mod drivers;
 pub(crate) mod hooks;
 pub(crate) mod manager;

@@ -3,7 +3,7 @@ use crate::http_util::upgrade_websocket;
 use crate::mux_protocol::{
     AgentDriverKind, ChatTurnEntry, HookIngestBody, MuxEvent, MuxEventEnvelope, MuxPtyAttachment,
     PaneSnapshotDto, PtyInputRequest, PtyWsControl, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, TabDto, TabStatus,
+    SubWaitRequest, SubagentPaneDto, TabDto, TabRole, TabStatus,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_http::{SseParser, WsEvent, connect_ws, split_upgraded_ws};
@@ -652,6 +652,7 @@ impl MockMuxBackend {
             cwd: "/repo".to_owned(),
             model: Some("sonnet".to_owned()),
             status: TabStatus::Idle,
+            role: TabRole::Session,
             is_conductor: false,
             cols: 120,
             rows: 36,
@@ -704,6 +705,7 @@ impl MuxBackend for MockMuxBackend {
     fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>> {
         let mut st = self.state.lock().expect("lock");
         let idx = st.tabs.len() + 1;
+        let role = req.effective_role();
         let tab = TabDto {
             id: format!("tab_{idx}"),
             index: idx,
@@ -714,6 +716,7 @@ impl MuxBackend for MockMuxBackend {
             cwd: req.cwd,
             model: req.model,
             status: TabStatus::Idle,
+            role,
             is_conductor: req.is_conductor,
             cols: 120,
             rows: 36,

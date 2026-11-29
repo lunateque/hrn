@@ -80,6 +80,229 @@ impl FromStr for AgentDriverKind {
     }
 }
 
+/// Orchestration role tier of a top-level `hrn-mux` tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabRole {
+    /// L1 Main Agent session inside a workspace (can spawn L0 leaf tasks via `hrn sub`).
+    #[default]
+    Session,
+    /// L2 Workspace Sub-director managing Main Agent sessions strictly inside one workspace.
+    Subdirector,
+    /// L3 Global Director managing all workspaces, Sub-directors, and daemon settings.
+    Director,
+}
+
+impl TabRole {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Subdirector => "subdirector",
+            Self::Director => "director",
+        }
+    }
+
+    /// Human-readable short role label for TUI and CLI headers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Subdirector => "Sub-director",
+            Self::Director => "Director",
+        }
+    }
+
+    /// Whether this tab is the L3 Global Director.
+    #[must_use]
+    pub const fn is_director(self) -> bool {
+        matches!(self, Self::Director)
+    }
+
+    /// Whether this tab is an L2 Workspace Sub-director.
+    #[must_use]
+    pub const fn is_subdirector(self) -> bool {
+        matches!(self, Self::Subdirector)
+    }
+}
+
+/// Default landing view when opening the bare `hrn` daemon TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MuxStartupView {
+    /// Live Daemon Monitor Dashboard showing Director, Workspaces, Sub-directors, Sessions & Tasks.
+    #[default]
+    Monitor,
+    /// Start or attach directly to the Global Director PTY.
+    Director,
+    /// Reattach the most recent session (falling back to Monitor when none exist).
+    LastSession,
+}
+
+impl MuxStartupView {
+    /// Canonical config identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Monitor => "monitor",
+            Self::Director => "director",
+            Self::LastSession => "last_session",
+        }
+    }
+
+    /// Human-readable label shown in the setup wizard and config modal.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Monitor => "Monitor Dashboard",
+            Self::Director => "Global Director",
+            Self::LastSession => "Last Session",
+        }
+    }
+
+    /// All startup view choices in selector order.
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Monitor, Self::Director, Self::LastSession]
+    }
+}
+
+impl fmt::Display for MuxStartupView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MuxStartupView {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monitor" | "dashboard" | "overview" => Ok(Self::Monitor),
+            "director" | "conductor" => Ok(Self::Director),
+            "last_session" | "last-session" | "last" | "session" => Ok(Self::LastSession),
+            other => Err(format!(
+                "unknown startup view `{other}` (expected one of: monitor, director, last_session)"
+            )),
+        }
+    }
+}
+
+/// Driver, model override, and auto-start policy for Director or Sub-director roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleAgentConfigDto {
+    /// CLI driver powering this orchestrator role.
+    pub driver: AgentDriverKind,
+    /// Optional model alias or override passed to the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the daemon automatically launches this role on boot / workspace creation.
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+impl RoleAgentConfigDto {
+    /// Default configuration for the L3 Global Director (`hrn`, on-demand).
+    #[must_use]
+    pub const fn default_director() -> Self {
+        Self {
+            driver: AgentDriverKind::Hrn,
+            model: None,
+            auto_start: false,
+        }
+    }
+
+    /// Default configuration for L2 Workspace Sub-directors (`hrn`, on-demand).
+    #[must_use]
+    pub const fn default_subdirector() -> Self {
+        Self {
+            driver: AgentDriverKind::Hrn,
+            model: None,
+            auto_start: false,
+        }
+    }
+}
+
+/// Persisted workspace definition stored under `[[mux.workspaces]]` in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspaceDto {
+    /// Optional explicit workspace name (defaults to directory basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Root working directory of the workspace.
+    pub cwd: String,
+    /// Optional per-workspace Sub-director driver override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdirector_driver: Option<AgentDriverKind>,
+    /// Optional per-workspace Sub-director model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdirector_model: Option<String>,
+}
+
+/// Runtime installation probe for one [`AgentDriverKind`], surfaced in the Setup Wizard & Config UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverAvailabilityDto {
+    /// Driver identifier.
+    pub driver: AgentDriverKind,
+    /// Whether the executable was detected on `PATH` (or built-in).
+    pub available: bool,
+    /// Short human-readable probe detail (e.g. `"built-in"`, `"found on PATH"`, `"not installed"`).
+    pub detail: String,
+}
+
+const fn default_session_driver() -> AgentDriverKind {
+    AgentDriverKind::Hrn
+}
+
+const fn default_persist_workspaces() -> bool {
+    true
+}
+
+/// Live daemon `[mux]` configuration exchanged over `GET/PUT /v1/mux/config`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxConfigDto {
+    /// Whether the user has saved or completed the first-run daemon setup wizard.
+    #[serde(default)]
+    pub configured: bool,
+    /// Default landing screen when bare `hrn` opens.
+    #[serde(default)]
+    pub startup: MuxStartupView,
+    /// L3 Global Director settings.
+    #[serde(default = "RoleAgentConfigDto::default_director")]
+    pub director: RoleAgentConfigDto,
+    /// L2 Workspace Sub-director default settings.
+    #[serde(default = "RoleAgentConfigDto::default_subdirector")]
+    pub subdirector: RoleAgentConfigDto,
+    /// Default driver pre-selected for new L1 Main Agent sessions.
+    #[serde(default = "default_session_driver")]
+    pub default_session_driver: AgentDriverKind,
+    /// Whether workspace create/rename/close updates `[[mux.workspaces]]` in `config.toml`.
+    #[serde(default = "default_persist_workspaces")]
+    pub persist_workspaces: bool,
+    /// Persisted workspaces restored when `hrn daemon` starts.
+    #[serde(default)]
+    pub workspaces: Vec<SavedWorkspaceDto>,
+    /// Detected local driver binaries (read-only metadata populated by the daemon).
+    #[serde(default)]
+    pub detected_drivers: Vec<DriverAvailabilityDto>,
+}
+
+impl Default for MuxConfigDto {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            startup: MuxStartupView::Monitor,
+            director: RoleAgentConfigDto::default_director(),
+            subdirector: RoleAgentConfigDto::default_subdirector(),
+            default_session_driver: default_session_driver(),
+            persist_workspaces: default_persist_workspaces(),
+            workspaces: Vec::new(),
+            detected_drivers: Vec::new(),
+        }
+    }
+}
+
 /// Top-level Herdr-style workspace grouping project terminals and AI agent tabs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDto {
@@ -249,9 +472,12 @@ pub struct TabDto {
     pub cwd: String,
     /// Main PTY pane identifier (used with `/v1/mux/panes/{pane_id}/ws`).
     pub pane_id: String,
-    /// Whether this is the privileged Tab `#0` Control Room / Conductor (`HRN_HUB_ADMIN=1`).
+    /// Whether this is the privileged Tab `#0` Global Director (`HRN_HUB_ADMIN=1`).
     #[serde(default)]
     pub is_conductor: bool,
+    /// Orchestration role tier (`director`, `subdirector`, or `session`).
+    #[serde(default)]
+    pub role: TabRole,
     /// Current busy/idle lifecycle state.
     pub status: TabStatus,
     /// Optional model override passed to the driver.
@@ -285,6 +511,18 @@ pub struct TabDto {
     pub subagents: Vec<SubagentPaneDto>,
 }
 
+impl TabDto {
+    /// Effective orchestration role, reconciling legacy `is_conductor` wire messages.
+    #[must_use]
+    pub const fn effective_role(&self) -> TabRole {
+        if self.is_conductor {
+            TabRole::Director
+        } else {
+            self.role
+        }
+    }
+}
+
 /// Request body for `POST /v1/mux/tabs`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateTabRequest {
@@ -295,15 +533,18 @@ pub struct CreateTabRequest {
     /// Optional target workspace identifier (auto-matched/created from `cwd` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
-    /// Optional explicit tab title (defaults to directory basename or `"Conductor"`).
+    /// Optional explicit tab title (defaults to directory basename, `"Director"`, or `"Sub-director"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Spawn as the opt-in Tab `#0` Conductor granted `HRN_HUB_ADMIN=1`.
+    /// Legacy alias for `role = TabRole::Director` (granted `HRN_HUB_ADMIN=1`).
     #[serde(default)]
     pub is_conductor: bool,
+    /// Requested orchestration tier (`session`, `subdirector`, or `director`).
+    #[serde(default)]
+    pub role: TabRole,
     /// Initial terminal width in columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
@@ -313,6 +554,18 @@ pub struct CreateTabRequest {
     /// Optional initial prompt submitted once the driver is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
+}
+
+impl CreateTabRequest {
+    /// Effective requested role, honoring both `role` and legacy `is_conductor`.
+    #[must_use]
+    pub const fn effective_role(&self) -> TabRole {
+        if self.is_conductor {
+            TabRole::Director
+        } else {
+            self.role
+        }
+    }
 }
 
 /// Request body for `POST /v1/mux/tabs/{id}/prompt`.
@@ -536,6 +789,11 @@ pub enum MuxEvent {
         /// Hook event name.
         event: String,
     },
+    /// Daemon `[mux]` configuration was updated live.
+    ConfigUpdated {
+        /// Updated daemon configuration snapshot.
+        config: Box<MuxConfigDto>,
+    },
 }
 
 /// Monotonically sequenced SSE envelope emitted by `GET /v1/mux/events`.
@@ -666,4 +924,98 @@ pub trait MuxBackend: Send + Sync + 'static {
     ) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
     /// Fetch full metadata and markdown artifact content for `sub_id` inside `tab_id`.
     fn sub_result(&self, tab_id: String, sub_id: String) -> BoxFuture<Result<SubResultDto>>;
+    /// Fetch the live daemon `[mux]` configuration and detected driver availability.
+    fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
+        Box::pin(async { Ok(MuxConfigDto::default()) })
+    }
+    /// Persist and apply updated daemon `[mux]` configuration.
+    fn update_mux_config(&self, _cfg: MuxConfigDto) -> BoxFuture<Result<MuxConfigDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "mux config updates are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Verify an L2 workspace-scoped `HRN_WS_TOKEN` strictly bound to `workspace_id`.
+    fn verify_workspace_token(&self, _workspace_id: &str, _token: &str) -> bool {
+        false
+    }
+    /// List all tabs belonging strictly to `workspace_id`.
+    fn list_workspace_tabs(&self, _workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Fetch one tab strictly belonging to `workspace_id`.
+    fn get_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Spawn a new L1 Main Agent session strictly inside `workspace_id`.
+    fn create_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _req: CreateTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Submit a prompt to a tab strictly belonging to `workspace_id`.
+    fn send_workspace_prompt(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _req: SendPromptRequest,
+    ) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename a tab strictly belonging to `workspace_id`.
+    fn rename_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _title: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Close a tab strictly belonging to `workspace_id`.
+    fn close_workspace_tab(&self, _workspace_id: String, _tab_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Capture a snapshot of a pane strictly belonging to `workspace_id`.
+    fn workspace_pane_snapshot(
+        &self,
+        _workspace_id: String,
+        _pane_id: String,
+    ) -> BoxFuture<Result<PaneSnapshotDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
 }

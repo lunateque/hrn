@@ -7,8 +7,8 @@
 use crate::term::out;
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
-    CreateTabRequest, CreateWorkspaceRequest, IpcClient, PtyWsControl, SubResultDto, TabDto,
-    WorkspaceDto,
+    CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto, PtyWsControl, SubResultDto,
+    TabDto, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use hrn_tui::{
@@ -80,6 +80,18 @@ impl Drop for IpcMuxUiBackend {
 }
 
 impl MuxUiBackend for IpcMuxUiBackend {
+    fn get_config(&self) -> std::result::Result<MuxConfigDto, String> {
+        self.rt
+            .block_on(self.client.get_mux_config())
+            .map_err(|e| e.to_string())
+    }
+
+    fn update_config(&self, cfg: MuxConfigDto) -> std::result::Result<MuxConfigDto, String> {
+        self.rt
+            .block_on(self.client.update_mux_config(&cfg))
+            .map_err(|e| e.to_string())
+    }
+
     fn list_workspaces(&self) -> std::result::Result<Vec<WorkspaceDto>, String> {
         self.rt
             .block_on(self.client.list_workspaces())
@@ -326,6 +338,13 @@ pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) 
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+            if let Ok(cfg) = sse_client.get_mux_config().await
+                && sse_tx
+                    .send(MuxUiUpdate::ConfigSnapshot(Box::new(cfg)))
+                    .is_err()
+            {
+                return;
+            }
             if let Ok(workspaces) = sse_client.list_workspaces().await
                 && sse_tx
                     .send(MuxUiUpdate::WorkspacesSnapshot(workspaces))

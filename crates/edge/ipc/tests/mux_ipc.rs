@@ -11,10 +11,10 @@ use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
     AgentDriverKind, ApproveRequest, CreateSessionRequest, CreateTabRequest,
     CreateWorkspaceRequest, DaemonBackend, DaemonEvent, DaemonServer, HookIngestBody, IpcClient,
-    MuxBackend, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
-    SendPromptRequest, SessionSummaryDto, StartTurnRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
-    TabStatus, WorkspaceDto, ct_eq, post_hook_sync,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
+    PaneSnapshotDto, PtyInputRequest, SendPromptRequest, SessionSummaryDto, StartTurnRequest,
+    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
+    SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WorkspaceDto, ct_eq, post_hook_sync,
 };
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::collections::HashMap;
@@ -59,10 +59,13 @@ type HookRecord = (String, Option<String>, String, String);
 struct MockMuxBackend {
     hook_tokens: HashMap<String, String>,
     tab_tokens: HashMap<String, String>,
+    ws_tokens: HashMap<String, String>,
     hooks_seen: Mutex<Vec<HookRecord>>,
     inputs_seen: Mutex<Vec<Vec<u8>>>,
     resizes_seen: Mutex<Vec<(u16, u16)>>,
     workspaces: Mutex<Vec<WorkspaceDto>>,
+    tabs: Mutex<Vec<TabDto>>,
+    config: Mutex<MuxConfigDto>,
     pty_tx: broadcast::Sender<Vec<u8>>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
 }
@@ -75,15 +78,29 @@ impl MockMuxBackend {
         let mut tab_tokens = HashMap::new();
         tab_tokens.insert("tab_1".to_owned(), "tab-tok-1".to_owned());
         tab_tokens.insert("tab_2".to_owned(), "tab-tok-2".to_owned());
+        let mut ws_tokens = HashMap::new();
+        ws_tokens.insert("ws_1".to_owned(), "ws-tok-1".to_owned());
+        ws_tokens.insert("ws_2".to_owned(), "ws-tok-2".to_owned());
         let (pty_tx, _) = broadcast::channel(32);
         let (events_tx, _) = broadcast::channel(32);
+        let mut t0 = Self::sample_tab("tab_0", 0);
+        t0.role = TabRole::Director;
+        t0.is_conductor = true;
+        t0.workspace_id = None;
+        let mut t1 = Self::sample_tab("tab_1", 1);
+        t1.workspace_id = Some("ws_1".to_owned());
+        let mut t2 = Self::sample_tab("tab_2", 2);
+        t2.workspace_id = Some("ws_2".to_owned());
         Self {
             hook_tokens,
             tab_tokens,
+            ws_tokens,
             hooks_seen: Mutex::new(Vec::new()),
             inputs_seen: Mutex::new(Vec::new()),
             resizes_seen: Mutex::new(Vec::new()),
             workspaces: Mutex::new(Vec::new()),
+            tabs: Mutex::new(vec![t0, t1, t2]),
+            config: Mutex::new(MuxConfigDto::default()),
             pty_tx,
             events_tx,
         }
@@ -98,6 +115,11 @@ impl MockMuxBackend {
             driver: AgentDriverKind::Hrn,
             cwd: ".".to_owned(),
             pane_id: format!("pane_{id}"),
+            role: if index == 0 {
+                TabRole::Director
+            } else {
+                TabRole::Session
+            },
             is_conductor: index == 0,
             status: TabStatus::Idle,
             model: None,
@@ -406,6 +428,165 @@ impl MuxBackend for MockMuxBackend {
             })
         })
     }
+
+    fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
+        let cfg = self.config.lock().unwrap().clone();
+        Box::pin(async move { Ok(cfg) })
+    }
+
+    fn update_mux_config(&self, cfg: MuxConfigDto) -> BoxFuture<Result<MuxConfigDto>> {
+        *self.config.lock().unwrap() = cfg.clone();
+        let _ = self.events_tx.send(MuxEventEnvelope {
+            seq: 20,
+            timestamp_ms: 20,
+            event: MuxEvent::ConfigUpdated {
+                config: Box::new(cfg.clone()),
+            },
+        });
+        Box::pin(async move { Ok(cfg) })
+    }
+
+    fn verify_workspace_token(&self, workspace_id: &str, token: &str) -> bool {
+        self.ws_tokens
+            .get(workspace_id)
+            .is_some_and(|expected| ct_eq(expected.as_bytes(), token.as_bytes()))
+    }
+
+    fn list_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {
+        let tabs: Vec<TabDto> = self
+            .tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.workspace_id.as_deref() == Some(workspace_id.as_str()))
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(tabs) })
+    }
+
+    fn get_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<TabDto>> {
+        let found = self
+            .tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str()))
+            .cloned();
+        Box::pin(async move {
+            found.ok_or_else(|| {
+                HrnError::Auth(format!(
+                    "tab `{tab_id}` does not belong to workspace `{workspace_id}`"
+                ))
+            })
+        })
+    }
+
+    fn create_workspace_tab(
+        &self,
+        workspace_id: String,
+        req: CreateTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        if req.effective_role() != TabRole::Session {
+            return Box::pin(async {
+                Err(HrnError::Auth(
+                    "Sub-director may only spawn L1 Session tabs".to_owned(),
+                ))
+            });
+        }
+        let mut guard = self.tabs.lock().unwrap();
+        let idx = guard.len() + 1;
+        let mut tab = Self::sample_tab(&format!("tab_{idx}"), idx);
+        tab.driver = req.driver;
+        tab.workspace_id = Some(workspace_id);
+        tab.role = TabRole::Session;
+        tab.is_conductor = false;
+        if let Some(title) = req.title {
+            tab.title = title;
+        }
+        guard.push(tab.clone());
+        Box::pin(async move { Ok(tab) })
+    }
+
+    fn send_workspace_prompt(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        _req: SendPromptRequest,
+    ) -> BoxFuture<Result<()>> {
+        let ok =
+            self.tabs.lock().unwrap().iter().any(|t| {
+                t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str())
+            });
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(HrnError::Auth("cross-workspace prompt denied".to_owned()))
+            }
+        })
+    }
+
+    fn rename_workspace_tab(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        title: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        let mut guard = self.tabs.lock().unwrap();
+        let res = guard
+            .iter_mut()
+            .find(|t| t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str()))
+            .map(|t| {
+                t.title = title;
+                t.clone()
+            })
+            .ok_or_else(|| HrnError::Auth("cross-workspace rename denied".to_owned()));
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<()>> {
+        let mut guard = self.tabs.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|t| {
+            !(t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str()))
+        });
+        let removed = guard.len() != before;
+        Box::pin(async move {
+            if removed {
+                Ok(())
+            } else {
+                Err(HrnError::Auth("cross-workspace close denied".to_owned()))
+            }
+        })
+    }
+
+    fn workspace_pane_snapshot(
+        &self,
+        workspace_id: String,
+        pane_id: String,
+    ) -> BoxFuture<Result<PaneSnapshotDto>> {
+        let ok = self.tabs.lock().unwrap().iter().any(|t| {
+            t.pane_id == pane_id && t.workspace_id.as_deref() == Some(workspace_id.as_str())
+        });
+        Box::pin(async move {
+            if ok {
+                Ok(PaneSnapshotDto {
+                    pane_id,
+                    cols: 120,
+                    rows: 40,
+                    cursor_row: 0,
+                    cursor_col: 0,
+                    alive: true,
+                    screen_text: "ws1 screen".to_owned(),
+                    state_ansi_base64: B64.encode(b"ws1 screen"),
+                })
+            } else {
+                Err(HrnError::Auth(
+                    "cross-workspace pane snapshot denied".to_owned(),
+                ))
+            }
+        })
+    }
 }
 
 #[tokio::test]
@@ -599,6 +780,160 @@ async fn mux_workspaces_and_rename_http_and_sse_roundtrip() {
             .expect("list empty")
             .is_empty()
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mux_config_get_and_put_roundtrip() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = DaemonServer::bind_with_mux(
+        listen,
+        "admin-secret".to_owned(),
+        "host-fp".to_owned(),
+        Arc::new(DummyDaemonBackend),
+        Some(Arc::clone(&mux) as Arc<dyn MuxBackend>),
+    )
+    .await
+    .expect("bind daemon with mux");
+    let addr = handle.addr();
+
+    let admin = IpcClient::new(addr, "admin-secret".to_owned(), Some("host-fp".to_owned()))
+        .expect("admin client");
+    let ws1 = IpcClient::new(addr, "ws-tok-1".to_owned(), None).expect("ws1 client");
+
+    assert!(matches!(
+        ws1.get_mux_config()
+            .await
+            .expect_err("ws token denied on config"),
+        HrnError::Auth(_)
+    ));
+    let mut cfg = admin.get_mux_config().await.expect("get_mux_config");
+    assert!(!cfg.configured);
+    cfg.configured = true;
+    cfg.startup = MuxStartupView::Director;
+    cfg.director.driver = AgentDriverKind::Claude;
+    cfg.subdirector.driver = AgentDriverKind::Codex;
+    let saved = admin
+        .update_mux_config(&cfg)
+        .await
+        .expect("update_mux_config");
+    assert!(saved.configured);
+    assert_eq!(saved.startup, MuxStartupView::Director);
+    assert_eq!(saved.director.driver, AgentDriverKind::Claude);
+    assert_eq!(saved.subdirector.driver, AgentDriverKind::Codex);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_token_enforces_subdirector_isolation() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = DaemonServer::bind_with_mux(
+        listen,
+        "admin-secret".to_owned(),
+        "host-fp".to_owned(),
+        Arc::new(DummyDaemonBackend),
+        Some(Arc::clone(&mux) as Arc<dyn MuxBackend>),
+    )
+    .await
+    .expect("bind daemon with mux");
+    let addr = handle.addr();
+    let ws1 = IpcClient::new(addr, "ws-tok-1".to_owned(), None).expect("ws1 client");
+
+    // 1. L2 workspace token (`ws_1`) can list/create/prompt/rename/snapshot/close ONLY `ws_1`.
+    let ws1_tabs = ws1.ws_list_tabs("ws_1").await.expect("ws1 list");
+    assert_eq!(ws1_tabs.len(), 1);
+    assert_eq!(ws1_tabs[0].id, "tab_1");
+
+    let created = ws1
+        .ws_create_tab(
+            "ws_1",
+            &CreateTabRequest {
+                driver: AgentDriverKind::Shell,
+                cwd: ".".to_owned(),
+                workspace_id: Some("ws_1".to_owned()),
+                title: Some("worker-1".to_owned()),
+                model: None,
+                role: TabRole::Session,
+                is_conductor: false,
+                cols: None,
+                rows: None,
+                initial_prompt: None,
+            },
+        )
+        .await
+        .expect("ws1 create session");
+    assert_eq!(created.workspace_id.as_deref(), Some("ws_1"));
+
+    let renamed = ws1
+        .ws_rename_tab("ws_1", &created.id, "worker-1-v2".to_owned())
+        .await
+        .expect("ws1 rename");
+    assert_eq!(renamed.title, "worker-1-v2");
+    ws1.ws_send_tab_prompt("ws_1", &created.id, "hi".to_owned())
+        .await
+        .expect("ws1 prompt");
+    let snap = ws1
+        .ws_pane_snapshot("ws_1", "pane_tab_1")
+        .await
+        .expect("ws1 snapshot");
+    assert_eq!(snap.screen_text, "ws1 screen");
+    ws1.ws_close_tab("ws_1", &created.id)
+        .await
+        .expect("ws1 close");
+
+    // 2. Cross-workspace, role escalation, Director tab, and admin endpoints MUST be denied.
+    assert!(matches!(
+        ws1.ws_list_tabs("ws_2")
+            .await
+            .expect_err("ws1 denied on ws2"),
+        HrnError::Auth(_)
+    ));
+    assert!(matches!(
+        ws1.ws_get_tab("ws_1", "tab_2")
+            .await
+            .expect_err("ws1 denied on ws2 tab_2"),
+        HrnError::Auth(_)
+    ));
+    assert!(matches!(
+        ws1.ws_get_tab("ws_1", "tab_0")
+            .await
+            .expect_err("ws1 denied on Director tab_0"),
+        HrnError::Auth(_)
+    ));
+    assert!(matches!(
+        ws1.ws_create_tab(
+            "ws_1",
+            &CreateTabRequest {
+                driver: AgentDriverKind::Hrn,
+                cwd: ".".to_owned(),
+                workspace_id: Some("ws_1".to_owned()),
+                title: None,
+                model: None,
+                role: TabRole::Director,
+                is_conductor: true,
+                cols: None,
+                rows: None,
+                initial_prompt: None,
+            },
+        )
+        .await
+        .expect_err("ws1 cannot escalate to Director"),
+        HrnError::Auth(_)
+    ));
+    assert!(matches!(
+        ws1.list_workspaces()
+            .await
+            .expect_err("ws1 denied on admin ws"),
+        HrnError::Auth(_)
+    ));
+    assert!(matches!(
+        ws1.shutdown().await.expect_err("ws1 denied on shutdown"),
+        HrnError::Auth(_)
+    ));
 
     handle.shutdown().await;
 }

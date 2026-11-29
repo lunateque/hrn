@@ -1,7 +1,10 @@
 //! End-to-end `ConPTY` integration tests for bare `hrn` fullscreen `hrn-mux`, CLI guards,
 //! daemon startup/shutdown lifecycle, and live external agent drivers (`claude`, `codex`, `agy`).
 
-use hrn_edge_ipc::{AgentDriverKind, IpcClient, TabDto, TabStatus, WorkspaceDto, read_run_file};
+use hrn_edge_ipc::{
+    AgentDriverKind, IpcClient, MuxConfigDto, MuxStartupView, PtyInputRequest, TabDto, TabRole,
+    TabStatus, WorkspaceDto, read_run_file,
+};
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,12 +112,16 @@ impl E2eEnv {
         );
         env_vars.insert("HRN_PROFILE".to_owned(), id);
         for clear in [
+            "HRN_ROLE",
+            "HRN_WORKSPACE_ID",
+            "HRN_WS_TOKEN",
             "HRN_TAB_ID",
             "HRN_TAB_TOKEN",
             "HRN_SUB_LEAF",
             "HRN_HUB_ADMIN",
             "HRN_MUX_URL",
             "HRN_MUX_ADMIN_TOKEN",
+            "HRN_MUX_SKIP_WIZARD",
         ] {
             env_vars.insert(clear.to_owned(), String::new());
         }
@@ -140,12 +147,16 @@ impl E2eEnv {
         let mut env_vars = BTreeMap::new();
         env_vars.insert("HRN_PROFILE".to_owned(), id);
         for clear in [
+            "HRN_ROLE",
+            "HRN_WORKSPACE_ID",
+            "HRN_WS_TOKEN",
             "HRN_TAB_ID",
             "HRN_TAB_TOKEN",
             "HRN_SUB_LEAF",
             "HRN_HUB_ADMIN",
             "HRN_MUX_URL",
             "HRN_MUX_ADMIN_TOKEN",
+            "HRN_MUX_SKIP_WIZARD",
         ] {
             env_vars.insert(clear.to_owned(), String::new());
         }
@@ -312,25 +323,73 @@ async fn wait_for_file_gone(path: &Path, timeout: Duration) -> Result<(), String
 async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     let env = E2eEnv::hermetic("tui")?;
 
-    // 1. Launch bare `hrn` directly in a real 120x36 ConPTY — verifies auto-bootstrap,
-    //    auto-created default workspace, and immediate attached live `hrn` session (`PTY` + `[HRN]`).
+    // 1. Bare `hrn` on an unconfigured profile opens the OMP-style First-Run Setup Wizard,
+    //    then pressing Enter saves `[mux]` to `config.toml` and lands on Daemon Monitor Dashboard.
     let tui = env.spawn_bare_tui(120, 36)?;
+    let (client, ws_id) = verify_wizard_and_monitor_dashboard(&env, &tui).await?;
+
+    // 2. Launch an `hrn` Session (`a`), drive `/help`, quick-open Shell (`Ctrl+b t`), cycle back
+    //    (`Ctrl+b [`), and return to Daemon Monitor Dashboard (`Ctrl+b m`).
+    verify_session_launch_and_prefix_switch(&client, &ws_id, &tui).await?;
+
+    // 3. Launch L3 Global Director (`d`), L2 Workspace Sub-director (`s`), inspect live Daemon
+    //    Config modal (`c`), and cycle sidebar Full -> Compact -> Hidden -> Full (`b`).
+    verify_director_subdirector_config_and_sidebar(&client, &ws_id, &tui).await?;
+
+    // 4. Detach (`q`), reattach (skips wizard now that `[mux].configured = true` and opens Monitor
+    //    Dashboard directly), then stop daemon (`Q` + `y`).
+    verify_detach_reattach_and_stop(&env, &client, &tui).await?;
+    diag("bare_hrn_tui_conpty_full_lifecycle PASSED");
+    Ok(())
+}
+
+async fn verify_wizard_and_monitor_dashboard(
+    env: &E2eEnv,
+    tui: &PtyPane,
+) -> Result<(IpcClient, String), String> {
     wait_for_screen(
-        &tui,
+        tui,
         Duration::from_secs(25),
-        "auto-launched hrn session",
+        "first-run Setup Wizard",
+        |s| s.contains("hrn Daemon Setup Wizard") && s.contains("Director driver"),
+    )
+    .await?;
+
+    tui.write_input(b"\r")
+        .map_err(|e| format!("press Enter to save Setup Wizard: {e}"))?;
+    wait_for_screen(
+        tui,
+        Duration::from_secs(10),
+        "Daemon Monitor Dashboard after wizard save",
         |s| {
-            s.contains("SPACES")
-                && s.contains("SESSIONS")
-                && s.contains("PTY")
-                && s.contains("[HRN]")
-                && s.contains("[IDLE]")
-                && s.contains('❯')
+            !s.contains("hrn Daemon Setup Wizard")
+                && s.contains("WORKSPACES")
+                && s.contains("MONITOR")
+                && s.contains("Director")
         },
     )
     .await?;
 
     let client = env.ipc_client()?;
+    let cfg = client
+        .get_mux_config()
+        .await
+        .map_err(|e| format!("get_mux_config after wizard: {e}"))?;
+    assert!(
+        cfg.configured,
+        "wizard save must persist `[mux] configured = true`"
+    );
+    let cfg_path = env
+        .config_path
+        .as_ref()
+        .ok_or_else(|| "missing hermetic config_path".to_owned())?;
+    let on_disk =
+        std::fs::read_to_string(cfg_path).map_err(|e| format!("read saved config.toml: {e}"))?;
+    assert!(
+        on_disk.contains("[mux]") && on_disk.contains("configured = true"),
+        "expected `[mux]` block persisted to config.toml, got:\n{on_disk}"
+    );
+
     let workspaces = client
         .list_workspaces()
         .await
@@ -345,53 +404,35 @@ async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
         .list_tabs()
         .await
         .map_err(|e| format!("list_tabs after startup: {e}"))?;
-    assert_eq!(initial_tabs.len(), 1, "expected 1 auto-created hrn tab");
-    let initial_hrn = initial_tabs
-        .first()
-        .ok_or_else(|| "missing auto-created hrn tab".to_owned())?;
-    assert_eq!(initial_hrn.index, 1);
-    assert_eq!(initial_hrn.driver, AgentDriverKind::Hrn);
-    assert_eq!(initial_hrn.workspace_id.as_deref(), Some(ws_id.as_str()));
-
-    // 2. Drive the auto-opened `hrn` PTY directly (`/help\r`) without leaving PTY mode!
-    tui.write_input(b"/help\r")
-        .map_err(|e| format!("write `/help` into auto-attached hrn PTY: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(10), "hrn /help output", |s| {
-        s.contains("/clear") || s.contains("/model") || s.contains("/exit")
-    })
-    .await?;
-
-    // 3. Test `Ctrl+b t` right from Attached PTY to quick-open a companion Shell tab (#2) in the same workspace.
-    verify_prefix_quick_shell_and_switch(&client, &ws_id, &tui).await?;
-
-    // 4. Verify New Session modal (`n`) defaults to `[hrn]` first, then dismiss via `Esc`.
-    tui.write_input(b"n")
-        .map_err(|e| format!("write `n` to inspect modal default: {e}"))?;
-    wait_for_screen(
-        &tui,
-        Duration::from_secs(5),
-        "new session modal defaults to hrn",
-        |s| s.contains("New Session") && s.contains("[hrn]") && s.contains("shell"),
-    )
-    .await?;
-    tui.write_input(b"\x1b")
-        .map_err(|e| format!("write Esc to close new session modal: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(5), "modal dismissed", |s| {
-        !s.contains("New Session") && s.contains("NAV")
-    })
-    .await?;
-
-    // 5. Spawn Tab #0 Conductor via `0`, cycle Full->Compact->Hidden->Full sidebar, detach, reattach (lands in PTY!), and stop.
-    verify_conductor_detach_reattach_and_stop(&env, &client, &tui).await?;
-    diag("bare_hrn_tui_conpty_full_lifecycle PASSED");
-    Ok(())
+    assert!(
+        initial_tabs.is_empty(),
+        "default on-demand startup should not auto-spawn Director/Sub-director/Session tabs"
+    );
+    Ok((client, ws_id))
 }
 
-async fn verify_prefix_quick_shell_and_switch(
+async fn verify_session_launch_and_prefix_switch(
     client: &IpcClient,
     ws_id: &str,
     tui: &PtyPane,
 ) -> Result<(), String> {
+    // Press `a` in Monitor Dashboard -> spawns default `hrn` Session and attaches PTY.
+    tui.write_input(b"a")
+        .map_err(|e| format!("press `a` to spawn hrn session: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(20), "attached hrn session", |s| {
+        s.contains("PTY") && s.contains("[HRN]") && s.contains("[IDLE]") && s.contains('❯')
+    })
+    .await?;
+
+    // Drive the attached `hrn` PTY directly (`/help\r`).
+    tui.write_input(b"/help\r")
+        .map_err(|e| format!("write `/help` into attached hrn PTY: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(10), "hrn /help output", |s| {
+        s.contains("/clear") || s.contains("/model") || s.contains("/exit")
+    })
+    .await?;
+
+    // `Ctrl+b t` from Attached PTY quick-opens a companion Shell tab (#2) in the same workspace.
     tui.write_input(b"\x02")
         .map_err(|e| format!("write Ctrl+b prefix: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "Ctrl+b PREFIX pill", |s| {
@@ -409,13 +450,12 @@ async fn verify_prefix_quick_shell_and_switch(
         .list_tabs()
         .await
         .map_err(|e| format!("list_tabs after Ctrl+b t: {e}"))?;
-    assert_eq!(tabs.len(), 2, "expected 2 tabs in active workspace");
+    assert_eq!(tabs.len(), 2, "expected 2 session tabs in active workspace");
     let shell_tab = tabs
         .iter()
         .find(|t| t.driver == AgentDriverKind::Shell)
         .ok_or_else(|| "missing shell tab #2".to_owned())?
         .clone();
-    assert_eq!(shell_tab.index, 2);
     assert_eq!(shell_tab.workspace_id.as_deref(), Some(ws_id));
     wait_for_tab_status(
         client,
@@ -426,18 +466,9 @@ async fn verify_prefix_quick_shell_and_switch(
     )
     .await?;
 
-    // Cycle back to tab #1 (`hrn`) via `Ctrl+b [`, then switch to NAV via F12.
-    tui.write_input(b"\x02")
-        .map_err(|e| format!("write Ctrl+b prefix for prev tab: {e}"))?;
-    wait_for_screen(
-        tui,
-        Duration::from_secs(5),
-        "Ctrl+b PREFIX before `[`",
-        |s| s.contains("PREFIX"),
-    )
-    .await?;
-    tui.write_input(b"[")
-        .map_err(|e| format!("write `[` to cycle back to hrn: {e}"))?;
+    // Cycle back to `hrn` via `Ctrl+b [`, then return to Monitor Dashboard via `Ctrl+b m`.
+    tui.write_input(b"\x02[")
+        .map_err(|e| format!("write Ctrl+b [ to cycle back to hrn: {e}"))?;
     wait_for_screen(
         tui,
         Duration::from_secs(5),
@@ -446,70 +477,126 @@ async fn verify_prefix_quick_shell_and_switch(
     )
     .await?;
 
-    tui.write_input(b"\x1b[24~")
-        .map_err(|e| format!("write F12 detach to NAV: {e}"))?;
-    wait_for_screen(tui, Duration::from_secs(5), "return to NAV via F12", |s| {
-        s.contains("NAV") && s.contains("q detach")
-    })
+    tui.write_input(b"\x02m")
+        .map_err(|e| format!("write Ctrl+b m to return to Monitor: {e}"))?;
+    wait_for_screen(
+        tui,
+        Duration::from_secs(5),
+        "return to Monitor via Ctrl+b m",
+        |s| s.contains("MONITOR") && s.contains("q detach"),
+    )
     .await?;
     Ok(())
 }
 
-async fn verify_conductor_detach_reattach_and_stop(
-    env: &E2eEnv,
+async fn verify_director_subdirector_config_and_sidebar(
     client: &IpcClient,
+    ws_id: &str,
     tui: &PtyPane,
 ) -> Result<(), String> {
-    verify_conductor_and_sidebar(client, tui).await?;
-    verify_detach_reattach_and_stop(env, client, tui).await
-}
-
-async fn verify_conductor_and_sidebar(client: &IpcClient, tui: &PtyPane) -> Result<(), String> {
-    tui.write_input(b"0")
-        .map_err(|e| format!("write `0` for Conductor: {e}"))?;
-    wait_for_screen(
-        tui,
-        Duration::from_secs(15),
-        "Conductor #0 active in tab bar",
-        |s| s.contains("★#0"),
-    )
+    // 1. Launch L3 Global Director via `d` from Monitor.
+    tui.write_input(b"d")
+        .map_err(|e| format!("write `d` to launch Director: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(15), "L3 Director active", |s| {
+        s.contains("PTY ·") && !s.contains("NAV") && s.contains("★ Director")
+    })
     .await?;
-
-    let tabs_after_0 = client
+    let tabs_after_dir = client
         .list_tabs()
         .await
-        .map_err(|e| format!("list_tabs after `0`: {e}"))?;
-    let conductor = tabs_after_0
+        .map_err(|e| format!("list_tabs after `d`: {e}"))?;
+    let director = tabs_after_dir
         .iter()
-        .find(|t| t.index == 0)
-        .ok_or_else(|| "missing Conductor tab #0".to_owned())?;
-    assert!(conductor.is_conductor, "tab #0 must be marked is_conductor");
+        .find(|t| t.effective_role() == TabRole::Director)
+        .ok_or_else(|| "missing L3 Director tab".to_owned())?;
+    assert_eq!(director.index, 0);
+    assert!(director.is_conductor);
     wait_for_tab_status(
         client,
-        &conductor.id,
+        &director.id,
         Duration::from_secs(20),
-        "Conductor #0 Idle",
+        "Director Idle",
         |t| t.status == TabStatus::Idle,
     )
     .await?;
 
-    // Cycle sidebar: Full -> Compact -> Hidden -> Full.
+    // Return to NAV (`F12`), then launch L2 Sub-director via `s`.
+    tui.write_input(b"\x1b[24~")
+        .map_err(|e| format!("write F12 from Director: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "NAV from Director", |s| {
+        s.contains("NAV ·") && s.contains("q detach")
+    })
+    .await?;
+
+    tui.write_input(b"s")
+        .map_err(|e| format!("write `s` to launch Sub-director: {e}"))?;
+    wait_for_screen(
+        tui,
+        Duration::from_secs(15),
+        "L2 Sub-director active",
+        |s| {
+            s.contains("PTY ·")
+                && !s.contains("NAV")
+                && s.contains("◆ Sub-dir")
+                && !s.contains("○ ◆ Sub-dir")
+        },
+    )
+    .await?;
+    let tabs_after_sub = client
+        .list_tabs()
+        .await
+        .map_err(|e| format!("list_tabs after `s`: {e}"))?;
+    let subdir = tabs_after_sub
+        .iter()
+        .find(|t| t.effective_role() == TabRole::Subdirector)
+        .ok_or_else(|| "missing L2 Sub-director tab".to_owned())?;
+    assert_eq!(subdir.workspace_id.as_deref(), Some(ws_id));
+    wait_for_tab_status(
+        client,
+        &subdir.id,
+        Duration::from_secs(20),
+        "Sub-director Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    // Return to Monitor via `Ctrl+b m`, open live Config modal (`c`), dismiss (`Esc`), cycle sidebar.
+    tui.write_input(b"\x02m")
+        .map_err(|e| format!("write Ctrl+b m from Sub-director: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "back to Monitor", |s| {
+        s.contains("MONITOR")
+    })
+    .await?;
+
+    tui.write_input(b"c")
+        .map_err(|e| format!("write `c` to open Daemon Config modal: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "Daemon Config modal", |s| {
+        s.contains("hrn Daemon Config") && s.contains("Sub-dir driver")
+    })
+    .await?;
+    tui.write_input(b"\x1b")
+        .map_err(|e| format!("write Esc to close Config modal: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "Config modal closed", |s| {
+        !s.contains("hrn Daemon Config") && s.contains("MONITOR")
+    })
+    .await?;
+
     tui.write_input(b"b")
         .map_err(|e| format!("cycle sidebar to compact: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "sidebar compact", |s| {
-        !s.contains("SPACES") && s.contains('◈')
+        !s.contains("SESSIONS") && s.contains('│')
     })
     .await?;
     tui.write_input(b"b")
         .map_err(|e| format!("cycle sidebar to hidden: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "sidebar hidden", |s| {
-        !s.contains("SPACES") && !s.contains('◈')
+        !s.contains("SESSIONS") && !s.contains('│')
     })
     .await?;
     tui.write_input(b"b")
         .map_err(|e| format!("cycle sidebar back to full: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "sidebar restored", |s| {
-        s.contains("SPACES") && s.contains("SESSIONS")
+        s.contains("SESSIONS") && s.contains("[c]Cfg")
     })
     .await?;
     Ok(())
@@ -536,37 +623,28 @@ async fn verify_detach_reattach_and_stop(
         .map_err(|e| format!("daemon should stay alive after `q`: {e}"))?;
     assert_eq!(
         kept.len(),
-        3,
-        "daemon should retain #0 Conductor, #1 hrn, and #2 Shell after `q`"
+        4,
+        "daemon should retain Director, Sub-director, hrn, and shell after `q`"
     );
 
-    // Reattach lands straight in Attached PTY mode with all tabs intact!
+    // Reattach does NOT show the Setup Wizard again (`configured = true`) and lands directly
+    // on the Daemon Monitor Dashboard showing all live tiers!
     let tui2 = env.spawn_bare_tui(120, 36)?;
     wait_for_screen(
         &tui2,
         Duration::from_secs(10),
-        "reattach lands directly in PTY with workspaces and tabs",
+        "reattach lands on Daemon Monitor Dashboard without wizard",
         |s| {
-            s.contains("SPACES")
-                && s.contains("PTY")
-                && s.contains("#0")
-                && s.contains("[HRN]")
-                && s.contains("[SH]")
+            !s.contains("hrn Daemon Setup Wizard")
+                && s.contains("WORKSPACES")
+                && s.contains("MONITOR")
+                && s.contains("Director")
+                && s.contains("Sub-dir")
         },
     )
     .await?;
 
-    // Switch to NAV via F12, then stop daemon via `Q` + `y`.
-    tui2.write_input(b"\x1b[24~")
-        .map_err(|e| format!("write F12 before stop modal: {e}"))?;
-    wait_for_screen(
-        &tui2,
-        Duration::from_secs(5),
-        "NAV after reattach F12",
-        |s| s.contains("NAV") && s.contains("Q stop"),
-    )
-    .await?;
-
+    // Stop daemon via `Q` + `y` directly from Monitor Dashboard (Nav mode).
     tui2.write_input(b"Q")
         .map_err(|e| format!("write `Q` stop modal: {e}"))?;
     wait_for_screen(
@@ -789,6 +867,315 @@ async fn daemon_startup_error_fails_fast_with_log_detail() -> Result<(), String>
     diag(&format!(
         "daemon_startup_error_fails_fast_with_log_detail PASSED in {elapsed:?}"
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn subdirector_workspace_isolation_and_config_cli_e2e() -> Result<(), String> {
+    let env = E2eEnv::hermetic("ws-iso")?;
+
+    // 1. Live `hrn mux config` CLI roundtrip + persistence to `config.toml`.
+    verify_mux_config_cli_roundtrip(&env)?;
+
+    // 2. Create two isolated workspaces (`alpha`, `beta`), one shell Session in each, and an L2
+    //    Sub-director strictly bound to `alpha`.
+    let dir_a = env.work_dir.join("alpha");
+    let dir_b = env.work_dir.join("beta");
+    std::fs::create_dir_all(&dir_a).map_err(|e| format!("mkdir alpha: {e}"))?;
+    std::fs::create_dir_all(&dir_b).map_err(|e| format!("mkdir beta: {e}"))?;
+    let ws_a: WorkspaceDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_a.to_string_lossy(),
+        "--name",
+        "alpha",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse ws alpha: {e}"))?;
+    let ws_b: WorkspaceDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_b.to_string_lossy(),
+        "--name",
+        "beta",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse ws beta: {e}"))?;
+
+    let tab_a: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "a-sess",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse tab_a: {e}"))?;
+    let tab_b: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "beta",
+        "--title",
+        "b-sess",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse tab_b: {e}"))?;
+    let subdir_a: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        "alpha",
+        "--driver",
+        "shell",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse subdir_a: {e}"))?;
+    assert_eq!(subdir_a.effective_role(), TabRole::Subdirector);
+    assert_eq!(subdir_a.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+
+    let admin_client = env.ipc_client()?;
+    wait_for_tab_status(
+        &admin_client,
+        &subdir_a.id,
+        Duration::from_secs(20),
+        "subdir_a Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    // 3. Inspect the REAL environment injected into the live Sub-director process and exercise
+    //    `hrn mux` CLI & direct HTTP with those exact credentials.
+    let sub_env = capture_live_subdirector_env(&admin_client, &subdir_a.pane_id, &dir_a).await?;
+    assert_eq!(
+        sub_env.get("HRN_ROLE").map(String::as_str),
+        Some("subdirector")
+    );
+    assert_eq!(
+        sub_env.get("HRN_WORKSPACE_ID").map(String::as_str),
+        Some(ws_a.id.as_str())
+    );
+    assert!(
+        sub_env
+            .get("HRN_WS_TOKEN")
+            .is_some_and(|t| !t.trim().is_empty()),
+        "Sub-director must receive a non-empty HRN_WS_TOKEN"
+    );
+    assert!(
+        sub_env
+            .get("HRN_HUB_ADMIN")
+            .is_none_or(|v| v.trim().is_empty()),
+        "Sub-director must NEVER receive HRN_HUB_ADMIN"
+    );
+    assert!(
+        sub_env
+            .get("HRN_MUX_ADMIN_TOKEN")
+            .is_none_or(|v| v.trim().is_empty()),
+        "Sub-director must NEVER receive HRN_MUX_ADMIN_TOKEN"
+    );
+
+    verify_subdirector_cli_and_http_isolation(&env, &sub_env, &ws_a, &ws_b, &tab_a, &tab_b).await?;
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    diag("subdirector_workspace_isolation_and_config_cli_e2e PASSED");
+    Ok(())
+}
+
+fn verify_mux_config_cli_roundtrip(env: &E2eEnv) -> Result<(), String> {
+    let raw = env.run_hrn_ok(&[
+        "mux",
+        "config",
+        "--startup",
+        "director",
+        "--director-driver",
+        "claude",
+        "--subdirector-driver",
+        "codex",
+        "--default-driver",
+        "shell",
+        "--json",
+    ])?;
+    let cfg: MuxConfigDto =
+        serde_json::from_str(&raw).map_err(|e| format!("parse mux config JSON `{raw}`: {e}"))?;
+    assert!(cfg.configured);
+    assert_eq!(cfg.startup, MuxStartupView::Director);
+    assert_eq!(cfg.director.driver, AgentDriverKind::Claude);
+    assert_eq!(cfg.subdirector.driver, AgentDriverKind::Codex);
+    assert_eq!(cfg.default_session_driver, AgentDriverKind::Shell);
+
+    let cfg_path = env
+        .config_path
+        .as_ref()
+        .ok_or_else(|| "missing hermetic config_path".to_owned())?;
+    let on_disk =
+        std::fs::read_to_string(cfg_path).map_err(|e| format!("read config.toml: {e}"))?;
+    assert!(
+        on_disk.contains("[mux.director]")
+            && on_disk.contains("claude")
+            && on_disk.contains("codex"),
+        "expected `[mux]` updates persisted to config.toml, got:\n{on_disk}"
+    );
+    Ok(())
+}
+
+async fn capture_live_subdirector_env(
+    client: &IpcClient,
+    pane_id: &str,
+    dir: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let dump_path = dir.join("subdir_env.txt");
+    let done_path = dir.join("subdir_env.done");
+    let dump_s = dump_path.to_string_lossy();
+    let done_s = done_path.to_string_lossy();
+    #[cfg(windows)]
+    let cmd = format!(
+        "@(\"HRN_ROLE=$($env:HRN_ROLE)\",\"HRN_WORKSPACE_ID=$($env:HRN_WORKSPACE_ID)\",\
+         \"HRN_WS_TOKEN=$($env:HRN_WS_TOKEN)\",\"HRN_MUX_URL=$($env:HRN_MUX_URL)\",\
+         \"HRN_HUB_ADMIN=$($env:HRN_HUB_ADMIN)\",\"HRN_MUX_ADMIN_TOKEN=$($env:HRN_MUX_ADMIN_TOKEN)\",\
+         \"HRN_TAB_ID=$($env:HRN_TAB_ID)\",\"HRN_TAB_TOKEN=$($env:HRN_TAB_TOKEN)\") \
+         | Set-Content -LiteralPath '{dump_s}'; Set-Content -LiteralPath '{done_s}' -Value 'ok'\r"
+    );
+    #[cfg(not(windows))]
+    let cmd = format!(
+        "printf 'HRN_ROLE=%s\\nHRN_WORKSPACE_ID=%s\\nHRN_WS_TOKEN=%s\\nHRN_MUX_URL=%s\\n\
+         HRN_HUB_ADMIN=%s\\nHRN_MUX_ADMIN_TOKEN=%s\\nHRN_TAB_ID=%s\\nHRN_TAB_TOKEN=%s\\n' \
+         \"$HRN_ROLE\" \"$HRN_WORKSPACE_ID\" \"$HRN_WS_TOKEN\" \"$HRN_MUX_URL\" \
+         \"$HRN_HUB_ADMIN\" \"$HRN_MUX_ADMIN_TOKEN\" \"$HRN_TAB_ID\" \"$HRN_TAB_TOKEN\" \
+         > '{dump_s}' && printf ok > '{done_s}'\r"
+    );
+
+    client
+        .pane_input(
+            pane_id,
+            &PtyInputRequest {
+                data_base64: None,
+                text: Some(cmd),
+                bracketed_paste: false,
+                submit_enter: false,
+            },
+        )
+        .await
+        .map_err(|e| format!("inject env dump into Sub-director PTY: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done_path.is_file() {
+        if Instant::now() >= deadline {
+            let screen = client
+                .pane_snapshot(pane_id)
+                .await
+                .map_or_else(|_| String::new(), |s| s.screen_text);
+            return Err(format!(
+                "timed out waiting for Sub-director env dump.\n--- screen ---\n{screen}\n--- end ---"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let raw = std::fs::read_to_string(&dump_path).map_err(|e| format!("read env dump: {e}"))?;
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        }
+    }
+    Ok(map)
+}
+
+async fn verify_subdirector_cli_and_http_isolation(
+    env: &E2eEnv,
+    sub_env: &BTreeMap<String, String>,
+    ws_a: &WorkspaceDto,
+    ws_b: &WorkspaceDto,
+    tab_a: &TabDto,
+    tab_b: &TabDto,
+) -> Result<(), String> {
+    let run_as_sub = |args: &[&str]| -> Result<Output, String> {
+        let mut cmd = env.hrn_cmd(args);
+        for (k, v) in sub_env {
+            if v.is_empty() {
+                cmd.env_remove(k);
+            } else {
+                cmd.env(k, v);
+            }
+        }
+        cmd.output()
+            .map_err(|e| format!("run Sub-director `hrn {}`: {e}", args.join(" ")))
+    };
+
+    // Allowed: list ONLY workspace alpha tabs (must NOT leak beta's tab_b).
+    let ls_out = run_as_sub(&["mux", "ls", "--json"])?;
+    assert!(
+        ls_out.status.success(),
+        "Sub-director `hrn mux ls` failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let visible: Vec<TabDto> = serde_json::from_slice(&ls_out.stdout)
+        .map_err(|e| format!("parse Sub-director ls JSON: {e}"))?;
+    assert!(visible.iter().any(|t| t.id == tab_a.id));
+    assert!(
+        visible.iter().all(|t| t.id != tab_b.id),
+        "Sub-director must NEVER see another workspace's tabs"
+    );
+
+    // Allowed: spawn, rename, snapshot, and close a Session inside own workspace `alpha`.
+    let new_out = run_as_sub(&["mux", "new", "shell", "--title", "from-sd", "--json"])?;
+    assert!(
+        new_out.status.success(),
+        "Sub-director `hrn mux new` failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let spawned: TabDto =
+        serde_json::from_slice(&new_out.stdout).map_err(|e| format!("parse spawned tab: {e}"))?;
+    assert_eq!(spawned.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    assert_eq!(spawned.effective_role(), TabRole::Session);
+    assert!(
+        run_as_sub(&["mux", "rename", "from-sd", "from-sd-v2"])?
+            .status
+            .success()
+    );
+    assert!(run_as_sub(&["mux", "screen", &tab_a.id])?.status.success());
+    assert!(
+        run_as_sub(&["mux", "close", "from-sd-v2"])?
+            .status
+            .success()
+    );
+
+    // Denied via CLI: cross-workspace tab access, workspace mgmt, Director, Config, Stop.
+    for denied in [
+        vec!["mux", "screen", tab_b.id.as_str()],
+        vec!["mux", "close", tab_b.id.as_str()],
+        vec!["mux", "ws", "ls"],
+        vec!["mux", "director"],
+        vec!["mux", "config"],
+        vec!["mux", "stop"],
+    ] {
+        let out = run_as_sub(&denied)?;
+        assert!(
+            !out.status.success(),
+            "Sub-director MUST be refused `hrn {}`",
+            denied.join(" ")
+        );
+    }
+
+    // Denied directly at HTTP layer even if caller bypasses CLI guards.
+    let rf = read_run_file(&env.run_file).map_err(|e| format!("read run.json: {e}"))?;
+    let addr = rf
+        .loopback_addr()
+        .map_err(|e| format!("parse loopback addr: {e}"))?;
+    let ws_token = sub_env
+        .get("HRN_WS_TOKEN")
+        .cloned()
+        .ok_or_else(|| "missing HRN_WS_TOKEN".to_owned())?;
+    let ws_client =
+        IpcClient::new(addr, ws_token, None).map_err(|e| format!("create ws IpcClient: {e}"))?;
+    assert!(ws_client.ws_list_tabs(&ws_b.id).await.is_err());
+    assert!(ws_client.list_tabs().await.is_err());
+    assert!(ws_client.get_mux_config().await.is_err());
     Ok(())
 }
 

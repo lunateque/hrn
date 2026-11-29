@@ -206,6 +206,9 @@ struct ConfigFile {
     /// Live collaboration settings (`[collab]`).
     #[serde(default)]
     collab: CollabFile,
+    /// Multi-workspace `hrn` daemon multiplexer settings (`[mux]`).
+    #[serde(default)]
+    mux: hrn_edge_ipc::MuxConfigDto,
     /// Optional allowlist of enabled model selectors (path-scoped arrays resolved before lowering).
     #[serde(default)]
     enabled_models: Vec<String>,
@@ -301,6 +304,8 @@ pub(crate) struct Config {
         reason = "parsed during Config load; hrn update reloads strictly from operator layers"
     )]
     pub(crate) update: UpdateConfig,
+    /// Multi-workspace `hrn` daemon multiplexer settings (`[mux]`).
+    pub(crate) mux: hrn_edge_ipc::MuxConfigDto,
 }
 
 fn bad(msg: impl Into<String>) -> HrnError {
@@ -569,6 +574,7 @@ impl Config {
             collab,
             commit: file.commit,
             update: file.update,
+            mux: file.mux,
         })
     }
 

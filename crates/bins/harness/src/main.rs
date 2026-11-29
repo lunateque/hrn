@@ -287,10 +287,11 @@ async fn exec_command(
 
 /// Start the local daemon with frontend defaults (`out_enabled = false`).
 async fn daemon_command(overlays: &[PathBuf], listen: &str) -> Result {
-    let (mut cfg, _, merged, _, _) = wiring::load_config_with_discovery(overlays).await?;
+    let (mut cfg, _, merged, global, _) = wiring::load_config_with_discovery(overlays).await?;
     cfg.apply_output_default(&merged, false);
     daemon::run_daemon(
         &cfg,
+        Some(global),
         &database_location()?,
         &run_file_location()?,
         &host_key_location()?,

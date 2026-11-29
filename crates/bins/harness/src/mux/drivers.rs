@@ -123,24 +123,36 @@ pub(crate) enum CleanupGuard {
     ),
 }
 
-/// Privilege and isolation role of a launched `ConPTY` pane.
+/// Privilege and isolation role of a launched `ConPTY` pane across the 4-tier hierarchy:
+/// `Director` (L3 global) -> `Subdirector` (L2 workspace) -> `Main` (L1 session) -> `LeafSubagent` (L0 task).
 #[derive(Clone, Debug)]
 pub(crate) enum TabLaunchRole {
-    /// Standard isolated project tab (`HRN_TAB_TOKEN` scoped exclusively to `tab_id`).
+    /// L1 isolated session (Main Agent): `HRN_TAB_TOKEN` scoped exclusively to `tab_id`.
     Main {
         tab_id: String,
         tab_token: String,
+        workspace_id: Option<String>,
         mux_url: String,
     },
-    /// Privileged opt-in Tab `#0` Conductor granted `HRN_HUB_ADMIN=1` + admin token.
-    Conductor {
+    /// L2 workspace-scoped Sub-director: `HRN_WS_TOKEN` + `HRN_WORKSPACE_ID` scoped strictly to
+    /// one workspace. NEVER receives `HRN_HUB_ADMIN` or `HRN_MUX_ADMIN_TOKEN`.
+    Subdirector {
+        tab_id: String,
+        tab_token: String,
+        workspace_id: String,
+        workspace_name: String,
+        ws_token: String,
+        mux_url: String,
+    },
+    /// L3 Global Director (`tab_0`): granted `HRN_HUB_ADMIN=1` + admin token across all workspaces.
+    Director {
         tab_id: String,
         tab_token: String,
         mux_url: String,
         admin_token: String,
     },
-    /// Flat (`depth = 1`) Tier C leaf subagent: receives `HRN_SUB_LEAF=1`, NEVER receives
-    /// `HRN_TAB_TOKEN`, `HRN_TAB_ID`, `HRN_HUB_ADMIN`, or `HRN_MUX_ADMIN_TOKEN`.
+    /// L0 flat (`depth = 1`) leaf subagent: receives `HRN_SUB_LEAF=1`, NEVER receives
+    /// `HRN_TAB_TOKEN`, `HRN_TAB_ID`, `HRN_WS_TOKEN`, `HRN_HUB_ADMIN`, or `HRN_MUX_ADMIN_TOKEN`.
     LeafSubagent {
         sub_id: String,
         role: String,
@@ -207,18 +219,39 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
         TabLaunchRole::Main {
             tab_id,
             tab_token,
+            workspace_id,
             mux_url,
         } => {
+            env.insert("HRN_ROLE".to_owned(), "session".to_owned());
             env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
             env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
             env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
+            if let Some(ws_id) = workspace_id {
+                env.insert("HRN_WORKSPACE_ID".to_owned(), ws_id.clone());
+            }
         }
-        TabLaunchRole::Conductor {
+        TabLaunchRole::Subdirector {
+            tab_id,
+            tab_token,
+            workspace_id,
+            ws_token,
+            mux_url,
+            ..
+        } => {
+            env.insert("HRN_ROLE".to_owned(), "subdirector".to_owned());
+            env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
+            env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
+            env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
+            env.insert("HRN_WORKSPACE_ID".to_owned(), workspace_id.clone());
+            env.insert("HRN_WS_TOKEN".to_owned(), ws_token.clone());
+        }
+        TabLaunchRole::Director {
             tab_id,
             tab_token,
             mux_url,
             admin_token,
         } => {
+            env.insert("HRN_ROLE".to_owned(), "director".to_owned());
             env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
             env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
             env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
@@ -226,6 +259,7 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
             env.insert("HRN_MUX_ADMIN_TOKEN".to_owned(), admin_token.clone());
         }
         TabLaunchRole::LeafSubagent { sub_id, role, .. } => {
+            env.insert("HRN_ROLE".to_owned(), "subagent".to_owned());
             env.insert("HRN_SUB_LEAF".to_owned(), "1".to_owned());
             env.insert("HRN_SUB_ID".to_owned(), sub_id.clone());
             env.insert("HRN_SUB_ROLE".to_owned(), role.clone());
@@ -237,26 +271,41 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
 fn system_prompt_for_role(role: &TabLaunchRole) -> String {
     match role {
         TabLaunchRole::Main { tab_id, .. } => format!(
-            "You are running inside isolated `hrn-mux` tab `{tab_id}`. \
-             You can fan out flat (depth = 1) leaf subagents via shell command `hrn sub`: \
+            "You are a Main Agent (L1 Session) running inside isolated `hrn` session `{tab_id}`. \
+             You can fan out flat (depth = 1) Task subagents via `hrn sub`: \
              `hrn sub spawn --role <scout|implementer|reviewer|codex|claude|agy> --prompt \"...\" [--worktree]`, \
              `hrn sub batch --json '[...]' --wait`, `hrn sub list`, `hrn sub wait <id>`, `hrn sub result <id>`. \
-             Your tab is horizontally isolated from sibling tabs."
+             Your session is strictly isolated from sibling sessions and other workspaces."
         ),
-        TabLaunchRole::Conductor { .. } => {
-            "You are Tab #0 (Conductor / Дирижёр) inside `hrn-mux` with `HRN_HUB_ADMIN=1`. \
-             You can orchestrate workspaces and tabs via `hrn mux`: \
-             `hrn mux ws ls`, `hrn mux ws new <dir> [--name <name>]`, \
-             `hrn mux ls`, `hrn mux new --driver <claude|codex|agy|hrn|shell> --cwd <dir> [--workspace <ws>] [--title <name>]`, \
-             `hrn mux send <tab_id> \"<prompt>\"`, `hrn mux screen <tab_id>`, `hrn mux close <tab_id>`. \
-             You may also spawn your own flat leaf helpers via `hrn sub`."
+        TabLaunchRole::Subdirector {
+            workspace_id,
+            workspace_name,
+            ..
+        } => format!(
+            "You are the Workspace Sub-director (L2) for workspace `{workspace_name}` (`{workspace_id}`). \
+             You orchestrate Main Agent sessions strictly inside this workspace via `hrn mux`: \
+             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`, \
+             `hrn mux send <session> \"<prompt>\"`, `hrn mux screen <session>`, `hrn mux rename <session> <title>`, \
+             `hrn mux close <session>`. \
+             Your authority is strictly isolated to workspace `{workspace_id}`; you cannot access other workspaces, \
+             the Global Director, or daemon settings. You may also spawn flat task subagents via `hrn sub`."
+        ),
+        TabLaunchRole::Director { .. } => {
+            "You are the Global Director (L3, Tab #0) of the `hrn` daemon with full cross-workspace authority (`HRN_HUB_ADMIN=1`). \
+             Hierarchy: Director (all workspaces) -> Sub-director (one workspace) -> Session (Main Agent) -> Task (flat subagent). \
+             You manage workspaces, Sub-directors, sessions, and daemon config via `hrn mux`: \
+             `hrn mux ws ls`, `hrn mux ws new <dir> [--name <name>]`, `hrn mux ws rename <ws> <name>`, `hrn mux ws close <ws>`, \
+             `hrn mux subdirector --workspace <ws> [--driver <drv>] [--prompt \"...\"]`, \
+             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> --workspace <ws> [--title <name>]`, \
+             `hrn mux send <tab> \"<prompt>\"`, `hrn mux screen <tab>`, `hrn mux close <tab>`, `hrn mux config`. \
+             Prefer delegating per-workspace execution to each workspace's Sub-director."
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {
             role, instructions, ..
         } => format!(
-            "You are a flat (depth = 1) leaf subagent with role `{role}`. \
-             NEVER spawn nested subagents or invoke `hrn sub`. \
+            "You are a flat (depth = 1) Task subagent (L0) with role `{role}`. \
+             NEVER spawn nested subagents or invoke `hrn sub` / `hrn mux`. \
              Complete the assigned task directly, concisely, and accurately. {instructions}"
         ),
     }
@@ -1117,5 +1166,85 @@ mod tests {
             parse_claude_trust_dialog("Welcome to Claude Code\n❯ "),
             None
         );
+    }
+
+    #[test]
+    fn common_env_enforces_four_tier_token_isolation() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let make_ctx = |role: TabLaunchRole| TabLaunchContext {
+            driver: AgentDriverKind::Hrn,
+            cwd: PathBuf::from("."),
+            model: None,
+            cols: 120,
+            rows: 36,
+            hook_url: "http://127.0.0.1:9999/hook".to_owned(),
+            hook_token: "hook_tok".to_owned(),
+            job: Arc::clone(&job),
+            role,
+        };
+
+        let director = build_common_env(&make_ctx(TabLaunchRole::Director {
+            tab_id: "tab_0".to_owned(),
+            tab_token: "t0".to_owned(),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+            admin_token: "admin_secret".to_owned(),
+        }));
+        assert_eq!(
+            director.get("HRN_ROLE").map(String::as_str),
+            Some("director")
+        );
+        assert_eq!(director.get("HRN_HUB_ADMIN").map(String::as_str), Some("1"));
+        assert_eq!(
+            director.get("HRN_MUX_ADMIN_TOKEN").map(String::as_str),
+            Some("admin_secret")
+        );
+        assert!(!director.contains_key("HRN_WS_TOKEN"));
+
+        let subdirector = build_common_env(&make_ctx(TabLaunchRole::Subdirector {
+            tab_id: "tab_1".to_owned(),
+            tab_token: "t1".to_owned(),
+            workspace_id: "ws_1".to_owned(),
+            workspace_name: "api".to_owned(),
+            ws_token: "ws_secret_1".to_owned(),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        }));
+        assert_eq!(
+            subdirector.get("HRN_ROLE").map(String::as_str),
+            Some("subdirector")
+        );
+        assert_eq!(
+            subdirector.get("HRN_WORKSPACE_ID").map(String::as_str),
+            Some("ws_1")
+        );
+        assert_eq!(
+            subdirector.get("HRN_WS_TOKEN").map(String::as_str),
+            Some("ws_secret_1")
+        );
+        assert!(!subdirector.contains_key("HRN_HUB_ADMIN"));
+        assert!(!subdirector.contains_key("HRN_MUX_ADMIN_TOKEN"));
+
+        let session = build_common_env(&make_ctx(TabLaunchRole::Main {
+            tab_id: "tab_2".to_owned(),
+            tab_token: "t2".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        }));
+        assert_eq!(session.get("HRN_ROLE").map(String::as_str), Some("session"));
+        assert_eq!(session.get("HRN_TAB_TOKEN").map(String::as_str), Some("t2"));
+        assert!(!session.contains_key("HRN_WS_TOKEN"));
+        assert!(!session.contains_key("HRN_HUB_ADMIN"));
+        assert!(!session.contains_key("HRN_MUX_ADMIN_TOKEN"));
+
+        let leaf = build_common_env(&make_ctx(TabLaunchRole::LeafSubagent {
+            sub_id: "sub_01".to_owned(),
+            role: "scout".to_owned(),
+            instructions: String::new(),
+        }));
+        assert_eq!(leaf.get("HRN_ROLE").map(String::as_str), Some("subagent"));
+        assert_eq!(leaf.get("HRN_SUB_LEAF").map(String::as_str), Some("1"));
+        assert!(!leaf.contains_key("HRN_TAB_TOKEN"));
+        assert!(!leaf.contains_key("HRN_WS_TOKEN"));
+        assert!(!leaf.contains_key("HRN_HUB_ADMIN"));
+        assert!(!leaf.contains_key("HRN_MUX_ADMIN_TOKEN"));
     }
 }

@@ -1,8 +1,12 @@
 //! Terminal-native rounded overlay modals for `hrn-mux`
-//! (`NewTab`, `NewWorkspace`, `Rename`, `Prompt`, `ConfirmCloseWorkspace`, `ConfirmStopDaemon`, `Help`).
+//! (`DaemonConfig`, `NewTab`, `NewWorkspace`, `Rename`, `Prompt`, `ConfirmCloseWorkspace`,
+//! `ConfirmStopDaemon`, `Help`).
 
-use crate::mux_state::{MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget};
+use crate::mux_modals_state::{
+    DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget,
+};
 use crate::mux_theme::{MuxPalette, clip_chars};
+use hrn_edge_ipc::MuxStartupView;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -12,6 +16,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wr
 /// Render the active `hrn-mux` modal centered over `area`.
 pub(crate) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &MuxModal, pal: &MuxPalette) {
     match modal {
+        MuxModal::DaemonConfig(form) => draw_daemon_config_modal(frame, area, form, pal),
         MuxModal::ConfirmStopDaemon => draw_confirm_stop(frame, area, pal),
         MuxModal::ConfirmCloseWorkspace {
             name, tab_count, ..
@@ -22,6 +27,227 @@ pub(crate) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &MuxModal, pa
         MuxModal::NewWorkspace(form) => draw_new_workspace_modal(frame, area, form, pal),
         MuxModal::Help => draw_help_modal(frame, area, pal),
     }
+}
+
+fn draw_daemon_config_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    form: &DaemonConfigForm,
+    pal: &MuxPalette,
+) {
+    let popup = centered_rect(area, 78, 19);
+    frame.render_widget(Clear, popup);
+    let title = if form.is_wizard {
+        " hrn Daemon Setup Wizard "
+    } else {
+        " hrn Daemon Config "
+    };
+    let block = modal_block(title, pal.border_focus, pal);
+
+    let detected_line = build_detected_drivers_line(&form.detected_drivers, pal);
+    let orch_labels = ["hrn", "claude", "codex", "agy"];
+    let sess_labels = ["hrn", "shell", "claude", "codex", "agy"];
+    let startup_labels = [
+        MuxStartupView::Monitor.label(),
+        MuxStartupView::Director.label(),
+        MuxStartupView::LastSession.label(),
+    ];
+
+    let footer_hint = if form.is_wizard {
+        "  ←/→/Space change · ↑/↓/Tab field · Enter save & open Monitor · Esc skip"
+    } else {
+        "  ←/→/Space change · ↑/↓/Tab field · Enter save to config.toml · Esc cancel"
+    };
+
+    let lines = vec![
+        Line::styled(
+            "  Hierarchy: Director (all) → Sub-director (workspace) → Session → Task",
+            Style::default().fg(pal.subtext),
+        ),
+        detected_line,
+        Line::raw(""),
+        choice_row(
+            form.field == 0,
+            "Director driver ",
+            &orch_labels,
+            form.director_driver_idx,
+            pal,
+        ),
+        form_field_line(
+            form.field == 1,
+            "Director model",
+            &form.director_model,
+            true,
+            pal,
+        ),
+        toggle_row(
+            form.field == 2,
+            "Director auto   ",
+            form.director_auto_start,
+            "launch Director when daemon boots",
+            pal,
+        ),
+        choice_row(
+            form.field == 3,
+            "Sub-dir driver  ",
+            &orch_labels,
+            form.subdirector_driver_idx,
+            pal,
+        ),
+        form_field_line(
+            form.field == 4,
+            "Sub-dir model ",
+            &form.subdirector_model,
+            true,
+            pal,
+        ),
+        toggle_row(
+            form.field == 5,
+            "Sub-dir auto    ",
+            form.subdirector_auto_start,
+            "launch Sub-director per workspace",
+            pal,
+        ),
+        choice_row(
+            form.field == 6,
+            "Default session ",
+            &sess_labels,
+            form.default_session_driver_idx,
+            pal,
+        ),
+        choice_row(
+            form.field == 7,
+            "Startup screen  ",
+            &startup_labels,
+            form.startup_idx,
+            pal,
+        ),
+        toggle_row(
+            form.field == 8,
+            "Save workspaces ",
+            form.persist_workspaces,
+            "restore workspaces on daemon boot",
+            pal,
+        ),
+        Line::raw(""),
+        Line::styled(footer_hint, Style::default().fg(pal.muted)),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.modal_bg)),
+        popup,
+    );
+}
+
+fn build_detected_drivers_line(
+    detected: &[hrn_edge_ipc::DriverAvailabilityDto],
+    pal: &MuxPalette,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled("  CLIs   ", Style::default().fg(pal.muted))];
+    if detected.is_empty() {
+        spans.push(Span::styled(
+            "hrn · claude · codex · agy · shell",
+            Style::default().fg(pal.subtext),
+        ));
+    } else {
+        for (i, d) in detected.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            let (glyph, color) = if d.available {
+                ("✓", pal.success)
+            } else {
+                ("✗", pal.muted)
+            };
+            spans.push(Span::styled(
+                format!("{glyph} {}", d.driver.as_str()),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    Line::from(spans)
+}
+
+fn choice_row(
+    active: bool,
+    label: &str,
+    choices: &[&str],
+    selected_idx: usize,
+    pal: &MuxPalette,
+) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(
+            if active { "▎ " } else { "  " },
+            Style::default().fg(pal.accent),
+        ),
+        Span::styled(
+            label.to_owned(),
+            Style::default()
+                .fg(if active { pal.text } else { pal.muted })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ];
+    for (idx, item) in choices.iter().enumerate() {
+        if idx == selected_idx {
+            spans.push(Span::styled(
+                format!("[{item}]"),
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {item} "),
+                Style::default().fg(pal.muted),
+            ));
+        }
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
+fn toggle_row(
+    active: bool,
+    label: &str,
+    enabled: bool,
+    hint: &str,
+    pal: &MuxPalette,
+) -> Line<'static> {
+    let badge = if enabled {
+        Span::styled(
+            "[ON]",
+            Style::default()
+                .fg(pal.pill_fg)
+                .bg(pal.success)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("[off]", Style::default().fg(pal.muted).bg(pal.active_bg))
+    };
+    Line::from(vec![
+        Span::styled(
+            if active { "▎ " } else { "  " },
+            Style::default().fg(pal.accent),
+        ),
+        Span::styled(
+            label.to_owned(),
+            Style::default()
+                .fg(if active { pal.text } else { pal.muted })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        badge,
+        Span::styled(format!("  {hint}"), Style::default().fg(pal.muted)),
+    ])
 }
 
 fn draw_confirm_stop(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
@@ -305,9 +531,13 @@ fn draw_new_workspace_modal(
 }
 
 fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
-    let popup = centered_rect(area, 76, 21);
+    let popup = centered_rect(area, 78, 24);
     frame.render_widget(Clear, popup);
-    let block = modal_block(" hrn · Shortcuts ", pal.border_focus, pal);
+    let block = modal_block(
+        " hrn Daemon · Shortcuts & Hierarchy ",
+        pal.border_focus,
+        pal,
+    );
     let row = |key: &'static str, desc: &'static str| {
         Line::from(vec![
             Span::styled(
@@ -324,52 +554,55 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
         )
     };
     let lines = vec![
+        section("4-TIER HIERARCHY: Director (all) → Sub-director (ws) → Session → Task"),
+        row("m / M  (or Esc)", "Open Daemon Monitor Dashboard"),
+        row(
+            "d / 0",
+            "Start or attach L3 Global Director (all workspaces)",
+        ),
+        row("s", "Start or attach L2 Workspace Sub-director (scoped)"),
+        row("c", "Open Daemon Config (drivers, models, auto-start)"),
+        Line::raw(""),
         section("ATTACHED PTY  &  CTRL+B PREFIX"),
         row("F12 / Ctrl+]", "Switch to Navigation mode (also Alt+Esc)"),
         row(
             "Ctrl+b then ...",
-            "a hrn · t shell · c new · W space · 1-9 tab · [/] cycle · b sidebar",
+            "m monitor · 0/D director · s sub-dir · C config · b sidebar",
+        ),
+        row(
+            "Ctrl+b then ...",
+            "a session · t shell · n/c new · W space · 1-9 tab · [/] cycle",
         ),
         row(
             "Ctrl+b r / x / d",
             "Rename active session / Close session / Detach TUI",
         ),
-        row(
-            "Mouse",
-            "Click workspaces, tabs, +, mode pill, or terminal viewport",
-        ),
         Line::raw(""),
-        section("NAVIGATION MODE (F12)"),
+        section("NAVIGATION & MONITOR MODE"),
         row(
             "j / k / ↑ / ↓",
-            "Select workspace, session, subagent, or #0 Conductor",
+            "Navigate Monitor, Director, Workspaces, Sub-dir, Sessions & Tasks",
         ),
         row(
             "Enter / i",
-            "Attach PTY (or activate workspace / launch #0)",
+            "Attach PTY or start selected Director / Sub-director",
         ),
         row(
-            "a / t",
-            "Quick-open hrn session / Shell terminal in workspace",
+            "a / t / n",
+            "Quick default session / Shell / Pick session driver",
         ),
         row(
-            "n / c",
-            "New session picker modal (hrn / shell / claude / codex / agy)",
+            "W / r / p / x",
+            "New workspace / Rename / Send prompt / Close item",
         ),
         row(
-            "W / r",
-            "Create a new workspace / Rename workspace or session",
+            "h / l  or  1..9",
+            "Cycle or jump to sessions #1..9 in active workspace",
         ),
         row(
-            "h / l  or  [ / ]",
-            "Previous / next session in active workspace",
+            "b / q / Q",
+            "Cycle sidebar / Detach TUI (daemon stays alive) / Stop daemon",
         ),
-        row("1..9  /  0", "Jump to session #1..9 / Tab #0 Conductor"),
-        row(
-            "p / x / b",
-            "Send prompt / Close item / Cycle sidebar density",
-        ),
-        row("q / Q", "Detach TUI (daemon stays alive) / Stop daemon"),
     ];
     frame.render_widget(
         Paragraph::new(lines)

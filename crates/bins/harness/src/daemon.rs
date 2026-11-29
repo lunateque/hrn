@@ -153,6 +153,7 @@ impl DaemonBackend for RuntimeDaemonBackend {
 /// Run the local loopback `hrn daemon` until `Ctrl+C`.
 pub(crate) async fn run_daemon(
     cfg: &Config,
+    config_path: Option<PathBuf>,
     db_path: &Path,
     run_file_path: &Path,
     host_key_path: &Path,
@@ -181,10 +182,12 @@ pub(crate) async fn run_daemon(
     let data_dir = run_file_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mux = Arc::new(crate::mux::MuxManager::new(
+    let mux = Arc::new(crate::mux::MuxManager::new_with_config(
         initial_runtime,
         data_dir,
         token.clone(),
+        cfg.mux.clone(),
+        config_path,
     ));
     let backend = Arc::new(RuntimeDaemonBackend::new(
         Arc::clone(&shared_runtime),
@@ -201,17 +204,21 @@ pub(crate) async fn run_daemon(
     .await?;
     let bound = handle.addr();
     mux.set_daemon_addr(bound);
+    mux.restore_saved_workspaces();
     let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
-    let rf = RunFile {
-        pid,
-        addr: bound.to_string(),
-        token,
-        host_key: identity.fingerprint.clone(),
-        started_at_ms: now_unix_ms(),
-    };
-    write_run_file(run_file_path, &rf)?;
+    write_run_file(
+        run_file_path,
+        &RunFile {
+            pid,
+            addr: bound.to_string(),
+            token,
+            host_key: identity.fingerprint.clone(),
+            started_at_ms: now_unix_ms(),
+        },
+    )?;
 
+    let autostart_task = tokio::spawn(Arc::clone(&mux).auto_start_orchestrators(cwd.clone()));
     let mcp_slot: Arc<tokio::sync::Mutex<Option<McpManager>>> =
         Arc::new(tokio::sync::Mutex::new(None));
     let mcp_task = spawn_daemon_mcp_warmup(
@@ -234,6 +241,7 @@ pub(crate) async fn run_daemon(
         _ = shutdown_rx.changed() => {}
     }
     out("\nshutting down hrn daemon...\n");
+    autostart_task.abort();
     mcp_task.abort();
     mux.shutdown_all().await;
     handle.shutdown().await;

@@ -3,17 +3,21 @@
 
 use crate::mux::{MuxExitAction, MuxUiBackend, MuxUiUpdate};
 use crate::mux_draw::{MuxHitMap, rect_contains};
+use crate::mux_draw_monitor::MonitorHitTarget;
 use crate::mux_keys::{
     AttachedShortcut, PrefixAction, classify_attached_shortcut, classify_prefix_key,
     encode_bracketed_paste, encode_key_for_pty,
+};
+use crate::mux_modals_state::{
+    DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget, non_empty,
 };
 use crate::mux_theme::MuxPalette;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use hrn_edge_ipc::{
-    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxEvent, SubResultDto,
-    SubagentPaneDto, TabDto, TabStatus, WorkspaceDto,
+    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEvent,
+    MuxStartupView, SubResultDto, SubagentPaneDto, TabDto, TabRole, TabStatus, WorkspaceDto,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,159 +55,27 @@ pub(crate) enum MuxMode {
     Attached,
 }
 
-/// One selectable entry in the left sidebar navigation list.
+/// One selectable entry in the left sidebar navigation tree (4-tier hierarchy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NavEntry {
-    /// Project workspace grouping terminals & agents.
+    /// Live Daemon Monitor Dashboard (overview of all tiers and controls).
+    Monitor,
+    /// L3 Global Director (manages all workspaces & Sub-directors).
+    Director,
+    /// Project workspace container grouping a Sub-director, Sessions & Tasks.
     Workspace { workspace_id: String },
-    /// Terminal or AI agent tab inside the active workspace.
+    /// L2 Workspace Sub-director strictly scoped to `workspace_id`.
+    Subdirector { workspace_id: String },
+    /// L1 Main Agent session (or shell terminal) inside the active workspace.
     Tab { tab_id: String },
-    /// Nested flat (`depth = 1`) leaf subagent under `tab_id`.
+    /// L0 flat (`depth = 1`) leaf task subagent under `tab_id`.
     Subagent { tab_id: String, sub_id: String },
-    /// Pinned bottom Tab `#0` Conductor (`Дирижёр`, opt-in `HRN_HUB_ADMIN=1`).
-    Conductor,
-}
-
-/// Target object being renamed in the inline Rename modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RenameTarget {
-    Workspace {
-        workspace_id: String,
-        current: String,
-    },
-    Tab {
-        tab_id: String,
-        current: String,
-    },
-}
-
-/// Interactive overlay modal displayed on top of the main viewport.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MuxModal {
-    /// Create a new terminal or AI agent tab (`n` / `c`).
-    NewTab(NewTabForm),
-    /// Create a new project workspace (`W`).
-    NewWorkspace(NewWorkspaceForm),
-    /// Rename the selected workspace or tab (`r`).
-    Rename { target: RenameTarget, text: String },
-    /// Send a prompt via the driver's verified submit path (`p`).
-    Prompt { tab_id: String, text: String },
-    /// Confirm closing a workspace and all of its tabs (`x` on a workspace).
-    ConfirmCloseWorkspace {
-        workspace_id: String,
-        name: String,
-        tab_count: usize,
-    },
-    /// Confirm stopping the entire detached daemon (`Q`).
-    ConfirmStopDaemon,
-    /// Keyboard & mouse cheat sheet (`?`).
-    Help,
-}
-
-/// Editable fields inside the New Tab modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NewTabForm {
-    pub(crate) driver_idx: usize,
-    pub(crate) field: usize,
-    pub(crate) workspace_id: Option<String>,
-    pub(crate) workspace_label: Option<String>,
-    pub(crate) cwd: String,
-    pub(crate) title: String,
-    pub(crate) model: String,
-    pub(crate) prompt: String,
-}
-
-impl NewTabForm {
-    pub(crate) const DRIVERS: [AgentDriverKind; 5] = [
-        AgentDriverKind::Hrn,
-        AgentDriverKind::Shell,
-        AgentDriverKind::Claude,
-        AgentDriverKind::Codex,
-        AgentDriverKind::Agy,
-    ];
-
-    fn new(
-        default_cwd: &str,
-        workspace_id: Option<String>,
-        workspace_label: Option<String>,
-    ) -> Self {
-        Self {
-            driver_idx: 0,
-            field: 0,
-            workspace_id,
-            workspace_label,
-            cwd: default_cwd.to_owned(),
-            title: String::new(),
-            model: String::new(),
-            prompt: String::new(),
-        }
-    }
-
-    pub(crate) fn driver(&self) -> AgentDriverKind {
-        Self::DRIVERS
-            .get(self.driver_idx)
-            .copied()
-            .unwrap_or(AgentDriverKind::Hrn)
-    }
-
-    fn active_input_mut(&mut self) -> Option<&mut String> {
-        match self.field {
-            1 => Some(&mut self.cwd),
-            2 => Some(&mut self.title),
-            3 => Some(&mut self.model),
-            4 => Some(&mut self.prompt),
-            _ => None,
-        }
-    }
-}
-
-/// Editable fields inside the New Workspace modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NewWorkspaceForm {
-    pub(crate) field: usize,
-    pub(crate) name: String,
-    pub(crate) cwd: String,
-    pub(crate) initial_driver_idx: usize,
-}
-
-impl NewWorkspaceForm {
-    pub(crate) const INITIAL_DRIVERS: [Option<AgentDriverKind>; 6] = [
-        Some(AgentDriverKind::Hrn),
-        Some(AgentDriverKind::Shell),
-        Some(AgentDriverKind::Claude),
-        Some(AgentDriverKind::Codex),
-        Some(AgentDriverKind::Agy),
-        None,
-    ];
-
-    fn new(default_cwd: &str) -> Self {
-        Self {
-            field: 0,
-            name: String::new(),
-            cwd: default_cwd.to_owned(),
-            initial_driver_idx: 0,
-        }
-    }
-
-    fn initial_driver(&self) -> Option<AgentDriverKind> {
-        Self::INITIAL_DRIVERS
-            .get(self.initial_driver_idx)
-            .copied()
-            .flatten()
-    }
-
-    fn active_input_mut(&mut self) -> Option<&mut String> {
-        match self.field {
-            0 => Some(&mut self.name),
-            1 => Some(&mut self.cwd),
-            _ => None,
-        }
-    }
 }
 
 /// Complete client-side state for the fullscreen `hrn-mux` TUI.
 pub(crate) struct MuxAppState {
     pub(crate) default_cwd: PathBuf,
+    pub(crate) mux_config: MuxConfigDto,
     pub(crate) workspaces: Vec<WorkspaceDto>,
     pub(crate) active_workspace_id: Option<String>,
     pub(crate) last_tab_per_workspace: HashMap<String, String>,
@@ -221,6 +93,7 @@ pub(crate) struct MuxAppState {
     pub(crate) pane_rows: u16,
     pub(crate) inspected_sub_result: Option<SubResultDto>,
     pub(crate) artifact_scroll: u16,
+    pub(crate) monitor_scroll: u16,
     pub(crate) status_notice: Option<String>,
     pub(crate) exit_action: Option<MuxExitAction>,
     pub(crate) hit_map: MuxHitMap,
@@ -232,6 +105,7 @@ impl MuxAppState {
         let (pane_cols, pane_rows) = compute_pane_size(term_cols, term_rows, SidebarView::Full);
         let mut state = Self {
             default_cwd,
+            mux_config: MuxConfigDto::default(),
             workspaces: Vec::new(),
             active_workspace_id: None,
             last_tab_per_workspace: HashMap::new(),
@@ -249,6 +123,7 @@ impl MuxAppState {
             pane_rows,
             inspected_sub_result: None,
             artifact_scroll: 0,
+            monitor_scroll: 0,
             status_notice: None,
             exit_action: None,
             hit_map: MuxHitMap::default(),
@@ -262,28 +137,86 @@ impl MuxAppState {
         sidebar_width_for(body_width, self.sidebar_view)
     }
 
+    pub(crate) fn is_monitor_selected(&self) -> bool {
+        matches!(self.selected_entry(), Some(NavEntry::Monitor))
+    }
+
     pub(crate) fn active_workspace(&self) -> Option<&WorkspaceDto> {
         let id = self.active_workspace_id.as_deref()?;
         self.workspaces.iter().find(|w| w.id == id)
     }
 
-    pub(crate) fn workspace_tabs(&self, workspace_id: &str) -> Vec<&TabDto> {
+    /// L3 Global Director tab if currently spawned.
+    pub(crate) fn director_tab(&self) -> Option<&TabDto> {
+        self.tabs.iter().find(|t| t.effective_role().is_director())
+    }
+
+    /// L2 Sub-director tab for `workspace_id` if currently spawned.
+    pub(crate) fn workspace_subdirector(&self, workspace_id: &str) -> Option<&TabDto> {
+        self.tabs.iter().find(|t| {
+            t.effective_role().is_subdirector() && t.workspace_id.as_deref() == Some(workspace_id)
+        })
+    }
+
+    /// L1 Main Agent session tabs inside `workspace_id` (excludes Director & Sub-director).
+    pub(crate) fn workspace_sessions(&self, workspace_id: &str) -> Vec<&TabDto> {
         self.tabs
             .iter()
-            .filter(|t| !t.is_conductor && t.workspace_id.as_deref() == Some(workspace_id))
+            .filter(|t| {
+                t.effective_role() == TabRole::Session
+                    && t.workspace_id.as_deref() == Some(workspace_id)
+            })
             .collect()
     }
 
-    pub(crate) fn active_workspace_tabs(&self) -> Vec<&TabDto> {
+    /// All tabs belonging to `workspace_id` (Sub-director + L1 Sessions) for status rollups.
+    pub(crate) fn workspace_all_tabs(&self, workspace_id: &str) -> Vec<&TabDto> {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                !t.effective_role().is_director() && t.workspace_id.as_deref() == Some(workspace_id)
+            })
+            .collect()
+    }
+
+    /// L1 Main Agent session tabs inside the active workspace.
+    pub(crate) fn active_workspace_sessions(&self) -> Vec<&TabDto> {
         if let Some(ws_id) = self.active_workspace_id.as_deref() {
-            self.workspace_tabs(ws_id)
+            self.workspace_sessions(ws_id)
         } else {
-            self.tabs.iter().filter(|t| !t.is_conductor).collect()
+            self.tabs
+                .iter()
+                .filter(|t| t.effective_role() == TabRole::Session)
+                .collect()
         }
     }
 
-    pub(crate) fn conductor_tab(&self) -> Option<&TabDto> {
-        self.tabs.iter().find(|t| t.is_conductor)
+    /// Resolve the configured `(driver, model)` for `workspace_id`'s Sub-director (honoring any
+    /// per-workspace override stored in `mux_config.workspaces`).
+    pub(crate) fn effective_subdirector_spec(
+        &self,
+        workspace_id: &str,
+    ) -> (AgentDriverKind, Option<String>) {
+        if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id)
+            && let Some(saved) = self
+                .mux_config
+                .workspaces
+                .iter()
+                .find(|s| paths_match(&s.cwd, &ws.cwd))
+        {
+            let driver = saved
+                .subdirector_driver
+                .unwrap_or(self.mux_config.subdirector.driver);
+            let model = saved
+                .subdirector_model
+                .clone()
+                .or_else(|| self.mux_config.subdirector.model.clone());
+            return (driver, model);
+        }
+        (
+            self.mux_config.subdirector.driver,
+            self.mux_config.subdirector.model.clone(),
+        )
     }
 
     pub(crate) fn selected_entry(&self) -> Option<&NavEntry> {
@@ -293,10 +226,12 @@ impl MuxAppState {
     /// Tab currently displayed in the main viewport and highlighted in the top tab bar.
     pub(crate) fn displayed_tab(&self) -> Option<&TabDto> {
         match self.selected_entry()? {
+            NavEntry::Monitor => None,
+            NavEntry::Director => self.director_tab(),
+            NavEntry::Subdirector { workspace_id } => self.workspace_subdirector(workspace_id),
             NavEntry::Tab { tab_id } | NavEntry::Subagent { tab_id, .. } => {
                 self.tabs.iter().find(|t| t.id == *tab_id)
             }
-            NavEntry::Conductor => self.conductor_tab(),
             NavEntry::Workspace { workspace_id } => self.preferred_tab_in_workspace(workspace_id),
         }
     }
@@ -304,14 +239,14 @@ impl MuxAppState {
     fn preferred_tab_in_workspace(&self, workspace_id: &str) -> Option<&TabDto> {
         if let Some(last_id) = self.last_tab_per_workspace.get(workspace_id)
             && let Some(tab) = self.tabs.iter().find(|t| {
-                !t.is_conductor
+                t.effective_role() == TabRole::Session
                     && t.id == *last_id
                     && t.workspace_id.as_deref() == Some(workspace_id)
             })
         {
             return Some(tab);
         }
-        self.workspace_tabs(workspace_id).into_iter().next()
+        self.workspace_sessions(workspace_id).into_iter().next()
     }
 
     pub(crate) fn selected_subagent(&self) -> Option<(&TabDto, &SubagentPaneDto)> {
@@ -325,15 +260,17 @@ impl MuxAppState {
 
     pub(crate) fn selected_pane_id(&self) -> Option<String> {
         match self.selected_entry()? {
+            NavEntry::Monitor => None,
             NavEntry::Subagent { tab_id, sub_id } => self
                 .tabs
                 .iter()
                 .find(|t| t.id == *tab_id)
                 .and_then(|t| t.subagents.iter().find(|s| s.id == *sub_id))
                 .and_then(|s| s.pane_id.clone()),
-            NavEntry::Tab { .. } | NavEntry::Conductor | NavEntry::Workspace { .. } => {
-                self.displayed_tab().map(|t| t.pane_id.clone())
-            }
+            NavEntry::Tab { .. }
+            | NavEntry::Director
+            | NavEntry::Subdirector { .. }
+            | NavEntry::Workspace { .. } => self.displayed_tab().map(|t| t.pane_id.clone()),
         }
     }
 
@@ -342,6 +279,10 @@ impl MuxAppState {
     /// Returns `true` when visible TUI state changed and requires a redraw.
     pub(crate) fn apply_update(&mut self, update: MuxUiUpdate, backend: &dyn MuxUiBackend) -> bool {
         match update {
+            MuxUiUpdate::ConfigSnapshot(cfg) => {
+                self.mux_config = *cfg;
+                true
+            }
             MuxUiUpdate::WorkspacesSnapshot(workspaces) => {
                 self.replace_workspaces(workspaces);
                 self.sync_attachment(backend);
@@ -399,6 +340,10 @@ impl MuxAppState {
 
     fn apply_mux_event(&mut self, event: MuxEvent, backend: &dyn MuxUiBackend) -> bool {
         match event {
+            MuxEvent::ConfigUpdated { config } => {
+                self.mux_config = *config;
+                true
+            }
             MuxEvent::WorkspaceCreated { workspace } | MuxEvent::WorkspaceUpdated { workspace } => {
                 self.upsert_workspace(workspace);
                 self.sync_attachment(backend);
@@ -422,7 +367,7 @@ impl MuxAppState {
                         .exit_code
                         .map_or_else(String::new, |c| format!(" (code {c})"));
                     Some(format!(
-                        "Session {} exited{code_info} — press [x] close, [a] hrn, or [t] shell",
+                        "{} exited{code_info} — press [x] close, [m] monitor, or [a] session",
                         tab.title
                     ))
                 } else {
@@ -471,7 +416,6 @@ impl MuxAppState {
     }
 
     fn replace_workspaces(&mut self, mut workspaces: Vec<WorkspaceDto>) {
-        let was_empty = self.workspaces.is_empty();
         workspaces.sort_by_key(|w| w.index);
         self.workspaces = workspaces;
         let still_valid = self
@@ -482,13 +426,6 @@ impl MuxAppState {
             self.active_workspace_id = self.workspaces.first().map(|w| w.id.clone());
         }
         self.rebuild_nav_preserving_selection();
-        if was_empty
-            && !self.workspaces.is_empty()
-            && matches!(self.selected_entry(), Some(NavEntry::Conductor))
-            && self.conductor_tab().is_none()
-        {
-            self.selected = 0;
-        }
     }
 
     fn upsert_workspace(&mut self, ws: WorkspaceDto) {
@@ -518,37 +455,15 @@ impl MuxAppState {
                 self.workspaces.first().map(|w| w.id.clone()).or_else(|| {
                     self.tabs
                         .iter()
-                        .find(|t| !t.is_conductor)
+                        .find(|t| !t.effective_role().is_director())
                         .and_then(|t| t.workspace_id.clone())
                 });
         }
         self.rebuild_nav_preserving_selection();
-        // On initial snapshot with active tabs, focus the first tab in the active workspace
-        // (or Tab #0 Conductor if it is the only open session).
-        if matches!(
-            self.selected_entry(),
-            Some(NavEntry::Workspace { .. } | NavEntry::Conductor)
-        ) {
-            if let Some(first_tab_id) = self.active_workspace_tabs().first().map(|t| t.id.clone())
-                && let Some(pos) = self
-                    .nav_items
-                    .iter()
-                    .position(|e| matches!(e, NavEntry::Tab { tab_id } if tab_id == &first_tab_id))
-            {
-                self.selected = pos;
-            } else if self.conductor_tab().is_some()
-                && let Some(pos) = self
-                    .nav_items
-                    .iter()
-                    .position(|e| matches!(e, NavEntry::Conductor))
-            {
-                self.selected = pos;
-            }
-        }
     }
 
-    /// Focus the workspace matching `default_cwd` when launching or reattaching from that directory.
-    pub(crate) fn focus_workspace_for_cwd(&mut self, backend: &dyn MuxUiBackend) {
+    /// Set the active workspace to the one matching `default_cwd` without leaving the Monitor view.
+    pub(crate) fn focus_workspace_for_cwd(&mut self) {
         let cwd_str = self.default_cwd.to_string_lossy().into_owned();
         if let Some(ws_id) = self
             .workspaces
@@ -557,20 +472,47 @@ impl MuxAppState {
             .map(|w| w.id.clone())
             && self.active_workspace_id.as_deref() != Some(ws_id.as_str())
         {
-            self.activate_workspace(&ws_id, true, backend);
+            self.active_workspace_id = Some(ws_id);
+            self.rebuild_nav_preserving_selection();
         }
     }
 
-    /// Immediately enter Attached `PTY` mode on initial launch or reattach whenever a live
-    /// interactive tab is displayed so typing goes straight into `hrn` without a `NAV` trap.
-    pub(crate) fn attach_initial_tab(&mut self) {
-        let live_tab = self
-            .displayed_tab()
-            .is_some_and(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error));
-        if live_tab && self.active_pane_id.is_some() {
-            self.mode = MuxMode::Attached;
-            self.prefix_active = false;
+    /// Return focus to the Daemon Monitor Dashboard (detaching any attached PTY).
+    pub(crate) fn select_monitor(&mut self, backend: &dyn MuxUiBackend) {
+        self.selected = 0;
+        self.mode = MuxMode::Nav;
+        self.prefix_active = false;
+        self.sync_attachment(backend);
+    }
+
+    /// Attach the most recent live session (used by `startup = "last_session"`), falling back to
+    /// the Daemon Monitor Dashboard when no live sessions exist.
+    pub(crate) fn attach_most_recent_session(&mut self, backend: &dyn MuxUiBackend) {
+        let candidate = self
+            .active_workspace_sessions()
+            .into_iter()
+            .chain(
+                self.tabs
+                    .iter()
+                    .filter(|t| t.effective_role() == TabRole::Session),
+            )
+            .find(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error))
+            .map(|t| t.id.clone());
+        if let Some(tab_id) = candidate {
+            self.select_tab_by_id(&tab_id, backend);
+            if self.active_pane_id.is_some() {
+                self.mode = MuxMode::Attached;
+                self.prefix_active = false;
+            }
+        } else {
+            self.select_monitor(backend);
         }
+    }
+
+    /// Open the OMP-style First-Run Setup Wizard (`is_wizard = true`) or live Daemon Config editor.
+    pub(crate) fn open_daemon_config_modal(&mut self, is_wizard: bool) {
+        let form = DaemonConfigForm::from_config(&self.mux_config, is_wizard);
+        self.modal = Some(MuxModal::DaemonConfig(form));
     }
 
     fn upsert_tab(&mut self, tab: TabDto) {
@@ -590,14 +532,23 @@ impl MuxAppState {
         let prev = self.selected_entry().cloned();
         self.nav_items.clear();
 
+        self.nav_items.push(NavEntry::Monitor);
+        self.nav_items.push(NavEntry::Director);
+
         for ws in &self.workspaces {
             self.nav_items.push(NavEntry::Workspace {
                 workspace_id: ws.id.clone(),
             });
         }
 
+        if let Some(ws_id) = self.active_workspace_id.clone() {
+            self.nav_items.push(NavEntry::Subdirector {
+                workspace_id: ws_id,
+            });
+        }
+
         let ws_tab_ids: Vec<String> = self
-            .active_workspace_tabs()
+            .active_workspace_sessions()
             .into_iter()
             .map(|t| t.id.clone())
             .collect();
@@ -616,14 +567,13 @@ impl MuxAppState {
                 }
             }
         }
-        self.nav_items.push(NavEntry::Conductor);
 
         if let Some(prev_entry) = prev
             && let Some(pos) = self.nav_items.iter().position(|e| *e == prev_entry)
         {
             self.selected = pos;
         } else if self.selected >= self.nav_items.len() {
-            self.selected = self.nav_items.len().saturating_sub(1);
+            self.selected = 0;
         }
     }
 
@@ -649,7 +599,7 @@ impl MuxAppState {
     /// Ensure the active PTY WS attachment or Tier A/B artifact view matches the current selection.
     pub(crate) fn sync_attachment(&mut self, backend: &dyn MuxUiBackend) {
         if let Some(tab) = self.displayed_tab()
-            && !tab.is_conductor
+            && tab.effective_role() == TabRole::Session
             && let Some(ws_id) = tab.workspace_id.clone()
         {
             self.last_tab_per_workspace.insert(ws_id, tab.id.clone());
@@ -731,6 +681,10 @@ impl MuxAppState {
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                if self.is_monitor_selected() {
+                    self.monitor_scroll = self.monitor_scroll.saturating_sub(3);
+                    return true;
+                }
                 if self.selected_subagent().is_some() {
                     self.artifact_scroll = self.artifact_scroll.saturating_sub(3);
                     return true;
@@ -738,6 +692,10 @@ impl MuxAppState {
                 false
             }
             MouseEventKind::ScrollDown => {
+                if self.is_monitor_selected() {
+                    self.monitor_scroll = self.monitor_scroll.saturating_add(3);
+                    return true;
+                }
                 if self.selected_subagent().is_some() {
                     self.artifact_scroll = self.artifact_scroll.saturating_add(3);
                     return true;
@@ -755,32 +713,16 @@ impl MuxAppState {
     }
 
     fn handle_left_click(&mut self, col: u16, row: u16, backend: &dyn MuxUiBackend) {
-        if self
-            .hit_map
-            .spaces_add_rect
-            .is_some_and(|r| rect_contains(r, col, row))
-        {
-            self.open_new_workspace_modal();
+        if self.handle_chrome_click(col, row, backend) {
             return;
         }
-        if self
+        if let Some(target) = self
             .hit_map
-            .tab_bar_add_rect
-            .is_some_and(|r| rect_contains(r, col, row))
+            .monitor_hits
+            .iter()
+            .find_map(|(r, t)| rect_contains(*r, col, row).then(|| t.clone()))
         {
-            self.open_new_tab_modal();
-            return;
-        }
-        if self
-            .hit_map
-            .mode_pill_rect
-            .is_some_and(|r| rect_contains(r, col, row))
-        {
-            if self.mode == MuxMode::Attached {
-                self.mode = MuxMode::Nav;
-            } else {
-                self.try_attach_current();
-            }
+            self.handle_monitor_hit(target, backend);
             return;
         }
         if let Some(ws_id) = self
@@ -820,22 +762,141 @@ impl MuxAppState {
             }
             return;
         }
-        if self
-            .hit_map
-            .conductor_rect
-            .is_some_and(|r| rect_contains(r, col, row))
-        {
-            self.jump_or_spawn_conductor(true, backend);
-            return;
-        }
         if rect_contains(self.hit_map.main_pane_rect, col, row) && self.active_pane_id.is_some() {
             self.try_attach_current();
+        }
+    }
+
+    fn handle_chrome_click(&mut self, col: u16, row: u16, backend: &dyn MuxUiBackend) -> bool {
+        if self
+            .hit_map
+            .monitor_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+            || self
+                .hit_map
+                .monitor_pill_rect
+                .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.select_monitor(backend);
+            return true;
+        }
+        if self
+            .hit_map
+            .director_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.jump_or_spawn_director(true, backend);
+            return true;
+        }
+        if let Some((rect, ws_id)) = self.hit_map.subdirector_rect.clone()
+            && rect_contains(rect, col, row)
+        {
+            self.jump_or_spawn_subdirector(&ws_id, true, backend);
+            return true;
+        }
+        if self
+            .hit_map
+            .config_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.open_daemon_config_modal(false);
+            return true;
+        }
+        if self
+            .hit_map
+            .help_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.modal = Some(MuxModal::Help);
+            return true;
+        }
+        if self
+            .hit_map
+            .quit_btn_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.exit_action = Some(MuxExitAction::Detached);
+            return true;
+        }
+        if self
+            .hit_map
+            .spaces_add_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.open_new_workspace_modal();
+            return true;
+        }
+        if self
+            .hit_map
+            .tab_bar_add_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.open_new_tab_modal();
+            return true;
+        }
+        if self
+            .hit_map
+            .mode_pill_rect
+            .is_some_and(|r| rect_contains(r, col, row))
+        {
+            if !self.is_monitor_selected() {
+                if self.mode == MuxMode::Attached {
+                    self.mode = MuxMode::Nav;
+                } else {
+                    self.try_attach_current();
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn handle_monitor_hit(&mut self, target: MonitorHitTarget, backend: &dyn MuxUiBackend) {
+        match target {
+            MonitorHitTarget::StartOrAttachDirector => {
+                self.jump_or_spawn_director(true, backend);
+            }
+            MonitorHitTarget::PromptDirector => {
+                if let Some(dir) = self.director_tab() {
+                    self.modal = Some(MuxModal::Prompt {
+                        tab_id: dir.id.clone(),
+                        text: String::new(),
+                    });
+                } else {
+                    self.jump_or_spawn_director(true, backend);
+                }
+            }
+            MonitorHitTarget::NewWorkspace => self.open_new_workspace_modal(),
+            MonitorHitTarget::NewSession => self.open_new_tab_modal(),
+            MonitorHitTarget::OpenConfig => self.open_daemon_config_modal(false),
+            MonitorHitTarget::OpenHelp => self.modal = Some(MuxModal::Help),
+            MonitorHitTarget::SelectWorkspace(ws_id) => {
+                self.active_workspace_id = Some(ws_id);
+                self.rebuild_nav_preserving_selection();
+            }
+            MonitorHitTarget::StartOrAttachSubdirector(ws_id) => {
+                self.jump_or_spawn_subdirector(&ws_id, true, backend);
+            }
+            MonitorHitTarget::NewSessionInWorkspace(ws_id) => {
+                self.active_workspace_id = Some(ws_id);
+                self.rebuild_nav_preserving_selection();
+                self.open_new_tab_modal();
+            }
+            MonitorHitTarget::AttachTab(tab_id) => {
+                self.select_tab_by_id(&tab_id, backend);
+                self.try_attach_current();
+            }
         }
     }
 
     fn handle_paste(&mut self, text: &str, backend: &dyn MuxUiBackend) -> bool {
         if let Some(modal) = &mut self.modal {
             match modal {
+                MuxModal::DaemonConfig(form) => {
+                    if let Some(buf) = form.active_input_mut() {
+                        buf.push_str(text);
+                    }
+                }
                 MuxModal::NewTab(form) => {
                     if let Some(buf) = form.active_input_mut() {
                         buf.push_str(text);
@@ -915,8 +976,15 @@ impl MuxAppState {
         backend: &dyn MuxUiBackend,
     ) {
         match action {
+            PrefixAction::Monitor => self.select_monitor(backend),
+            PrefixAction::Director => self.jump_or_spawn_director(true, backend),
+            PrefixAction::Subdirector => self.jump_or_spawn_active_subdirector(true, backend),
+            PrefixAction::Config => self.open_daemon_config_modal(false),
             PrefixAction::NewTab => self.open_new_tab_modal(),
-            PrefixAction::QuickHrn => self.spawn_quick_driver(AgentDriverKind::Hrn, backend),
+            PrefixAction::QuickDefaultAgent => {
+                let drv = self.mux_config.default_session_driver;
+                self.spawn_quick_driver(drv, backend);
+            }
             PrefixAction::QuickShell => self.spawn_quick_driver(AgentDriverKind::Shell, backend),
             PrefixAction::NewWorkspace => self.open_new_workspace_modal(),
             PrefixAction::FocusSpaces => {
@@ -935,7 +1003,6 @@ impl MuxAppState {
             PrefixAction::SwitchWorkspaceTab(slot) => {
                 self.jump_or_spawn_workspace_slot(slot, true, backend);
             }
-            PrefixAction::Conductor => self.jump_or_spawn_conductor(true, backend),
             PrefixAction::RenameActive => self.open_rename_for_displayed_tab(),
             PrefixAction::CloseActiveTab => self.close_selected(backend),
             PrefixAction::ToggleSidebar => {
@@ -970,6 +1037,10 @@ impl MuxAppState {
             KeyCode::Char('q') => self.exit_action = Some(MuxExitAction::Detached),
             KeyCode::Char('Q') => self.modal = Some(MuxModal::ConfirmStopDaemon),
             KeyCode::Char('?') => self.modal = Some(MuxModal::Help),
+            KeyCode::Char('m' | 'M') | KeyCode::Esc => self.select_monitor(backend),
+            KeyCode::Char('d') => self.jump_or_spawn_director(true, backend),
+            KeyCode::Char('s') => self.jump_or_spawn_active_subdirector(true, backend),
+            KeyCode::Char('c') => self.open_daemon_config_modal(false),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1, backend),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1, backend),
             KeyCode::Char('l' | ']') | KeyCode::Right => {
@@ -978,17 +1049,32 @@ impl MuxAppState {
             KeyCode::Char('h' | '[') | KeyCode::Left => {
                 self.cycle_workspace_tab(-1, false, backend);
             }
-            KeyCode::PageDown => self.artifact_scroll = self.artifact_scroll.saturating_add(10),
-            KeyCode::PageUp => self.artifact_scroll = self.artifact_scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                if self.is_monitor_selected() {
+                    self.monitor_scroll = self.monitor_scroll.saturating_add(6);
+                } else {
+                    self.artifact_scroll = self.artifact_scroll.saturating_add(10);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.is_monitor_selected() {
+                    self.monitor_scroll = self.monitor_scroll.saturating_sub(6);
+                } else {
+                    self.artifact_scroll = self.artifact_scroll.saturating_sub(10);
+                }
+            }
             KeyCode::Enter | KeyCode::Char('i') => self.activate_selected_in_nav(backend),
             KeyCode::Char('b') => {
                 self.sidebar_view = self.sidebar_view.next();
                 self.update_viewport(term_cols, term_rows, backend);
             }
             KeyCode::Char(' ') => self.toggle_expand_selected(),
-            KeyCode::Char('a') => self.spawn_quick_driver(AgentDriverKind::Hrn, backend),
+            KeyCode::Char('a') => {
+                let drv = self.mux_config.default_session_driver;
+                self.spawn_quick_driver(drv, backend);
+            }
             KeyCode::Char('t') => self.spawn_quick_driver(AgentDriverKind::Shell, backend),
-            KeyCode::Char('n' | 'c') => self.open_new_tab_modal(),
+            KeyCode::Char('n') => self.open_new_tab_modal(),
             KeyCode::Char('W') => self.open_new_workspace_modal(),
             KeyCode::Char('r') => self.open_rename_for_selection(),
             KeyCode::Char('p') => self.open_prompt_modal(),
@@ -1003,14 +1089,24 @@ impl MuxAppState {
 
     fn activate_selected_in_nav(&mut self, backend: &dyn MuxUiBackend) {
         match self.selected_entry().cloned() {
-            Some(NavEntry::Conductor) => self.jump_or_spawn_conductor(true, backend),
+            Some(NavEntry::Monitor) => {
+                self.status_notice = Some(
+                    "Monitor Dashboard — press [d] Director, [s] Sub-director, [a]/[n] Session, [c] Config"
+                        .to_owned(),
+                );
+            }
+            Some(NavEntry::Director) => self.jump_or_spawn_director(true, backend),
+            Some(NavEntry::Subdirector { workspace_id }) => {
+                self.jump_or_spawn_subdirector(&workspace_id, true, backend);
+            }
             Some(NavEntry::Workspace { workspace_id }) => {
                 self.activate_workspace(&workspace_id, false, backend);
                 if self.active_pane_id.is_some() {
                     self.try_attach_current();
                 } else {
                     self.status_notice = Some(
-                        "Workspace is empty — press [a] hrn, [t] shell, or [n] choose".to_owned(),
+                        "Workspace is empty — press [s] Sub-director, [a] session, [t] shell, or [n] pick"
+                            .to_owned(),
                     );
                 }
             }
@@ -1048,12 +1144,22 @@ impl MuxAppState {
             ),
             None => (None, None, self.default_cwd.to_string_lossy().into_owned()),
         };
-        self.modal = Some(MuxModal::NewTab(NewTabForm::new(&cwd, ws_id, ws_label)));
+        let default_drv = self.mux_config.default_session_driver;
+        self.modal = Some(MuxModal::NewTab(NewTabForm::new(
+            &cwd,
+            ws_id,
+            ws_label,
+            default_drv,
+        )));
     }
 
     fn open_new_workspace_modal(&mut self) {
         let cwd = self.default_cwd.to_string_lossy().into_owned();
-        self.modal = Some(MuxModal::NewWorkspace(NewWorkspaceForm::new(&cwd)));
+        let default_drv = self.mux_config.default_session_driver;
+        self.modal = Some(MuxModal::NewWorkspace(NewWorkspaceForm::new(
+            &cwd,
+            default_drv,
+        )));
     }
 
     fn open_prompt_modal(&mut self) {
@@ -1062,9 +1168,17 @@ impl MuxAppState {
                 tab_id: tab.id.clone(),
                 text: String::new(),
             });
+        } else if self.is_monitor_selected()
+            && let Some(dir) = self.director_tab()
+        {
+            self.modal = Some(MuxModal::Prompt {
+                tab_id: dir.id.clone(),
+                text: String::new(),
+            });
         } else {
-            self.status_notice =
-                Some("No session selected — press [a] hrn, [t] shell, or [n] choose".to_owned());
+            self.status_notice = Some(
+                "No session selected — press [d] Director, [s] Sub-dir, or [a] session".to_owned(),
+            );
         }
     }
 
@@ -1119,6 +1233,7 @@ impl MuxAppState {
             title: None,
             model: None,
             initial_prompt: None,
+            role: TabRole::Session,
             is_conductor: false,
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
@@ -1186,11 +1301,89 @@ impl MuxAppState {
                 }
                 _ => self.modal = Some(MuxModal::Prompt { tab_id, text }),
             },
+            MuxModal::DaemonConfig(form) => {
+                self.handle_daemon_config_modal_key(form, key, backend);
+            }
             MuxModal::Rename { target, text } => {
                 self.handle_rename_modal_key(target, text, key, backend);
             }
             MuxModal::NewTab(form) => self.handle_new_tab_modal_key(form, key, backend),
             MuxModal::NewWorkspace(form) => self.handle_new_workspace_modal_key(form, key, backend),
+        }
+    }
+
+    fn handle_daemon_config_modal_key(
+        &mut self,
+        mut form: DaemonConfigForm,
+        key: KeyEvent,
+        backend: &dyn MuxUiBackend,
+    ) {
+        let ctrl_s = key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s' | 'S'));
+        match key.code {
+            _ if ctrl_s || key.code == KeyCode::Enter => {
+                let was_wizard = form.is_wizard;
+                let updated = form.to_config();
+                match backend.update_config(updated) {
+                    Ok(saved) => {
+                        self.mux_config = saved;
+                        self.status_notice = Some("Saved daemon config to config.toml".to_owned());
+                        if was_wizard {
+                            match self.mux_config.startup {
+                                MuxStartupView::Monitor => self.select_monitor(backend),
+                                MuxStartupView::Director => {
+                                    self.jump_or_spawn_director(true, backend);
+                                }
+                                MuxStartupView::LastSession => {
+                                    self.attach_most_recent_session(backend);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(err);
+                        self.modal = Some(MuxModal::DaemonConfig(form));
+                    }
+                }
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                form.field = (form.field + 1) % DaemonConfigForm::FIELD_COUNT;
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                form.field = (form.field + DaemonConfigForm::FIELD_COUNT - 1)
+                    % DaemonConfigForm::FIELD_COUNT;
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::Left => {
+                form.step_active_field(-1);
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::Right => {
+                form.step_active_field(1);
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::Char(' ') => {
+                if let Some(buf) = form.active_input_mut() {
+                    buf.push(' ');
+                } else {
+                    form.step_active_field(1);
+                }
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::Backspace => {
+                if let Some(buf) = form.active_input_mut() {
+                    buf.pop();
+                }
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(buf) = form.active_input_mut() {
+                    buf.push(c);
+                }
+                self.modal = Some(MuxModal::DaemonConfig(form));
+            }
+            _ => self.modal = Some(MuxModal::DaemonConfig(form)),
         }
     }
 
@@ -1282,6 +1475,7 @@ impl MuxAppState {
                     title: non_empty(&form.title),
                     model: non_empty(&form.model),
                     initial_prompt: non_empty(&form.prompt),
+                    role: TabRole::Session,
                     is_conductor: false,
                     cols: Some(self.pane_cols),
                     rows: Some(self.pane_rows),
@@ -1368,6 +1562,7 @@ impl MuxAppState {
                                 title: None,
                                 model: None,
                                 initial_prompt: None,
+                                role: TabRole::Session,
                                 is_conductor: false,
                                 cols: Some(self.pane_cols),
                                 rows: Some(self.pane_rows),
@@ -1456,7 +1651,7 @@ impl MuxAppState {
         backend: &dyn MuxUiBackend,
     ) {
         let tabs: Vec<String> = self
-            .active_workspace_tabs()
+            .active_workspace_sessions()
             .into_iter()
             .map(|t| t.id.clone())
             .collect();
@@ -1494,7 +1689,7 @@ impl MuxAppState {
     fn close_selected(&mut self, backend: &dyn MuxUiBackend) {
         if let Some(NavEntry::Workspace { workspace_id }) = self.selected_entry().cloned() {
             if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id) {
-                let tab_count = self.workspace_tabs(&workspace_id).len();
+                let tab_count = self.workspace_all_tabs(&workspace_id).len();
                 self.modal = Some(MuxModal::ConfirmCloseWorkspace {
                     workspace_id: ws.id.clone(),
                     name: ws.name.clone(),
@@ -1518,17 +1713,17 @@ impl MuxAppState {
         backend: &dyn MuxUiBackend,
     ) {
         if slot == 0 {
-            self.jump_or_spawn_conductor(keep_attached, backend);
+            self.jump_or_spawn_director(keep_attached, backend);
             return;
         }
-        let ws_tabs = self.active_workspace_tabs();
+        let ws_tabs = self.active_workspace_sessions();
         let target_id = ws_tabs
             .get(slot.saturating_sub(1))
             .map(|t| t.id.clone())
             .or_else(|| {
                 self.tabs
                     .iter()
-                    .find(|t| t.index == slot)
+                    .find(|t| t.effective_role() == TabRole::Session && t.index == slot)
                     .map(|t| t.id.clone())
             });
         if let Some(tab_id) = target_id {
@@ -1539,9 +1734,10 @@ impl MuxAppState {
         }
     }
 
-    fn jump_or_spawn_conductor(&mut self, attach: bool, backend: &dyn MuxUiBackend) {
-        if self.conductor_tab().is_some() {
-            self.select_conductor(backend);
+    /// Focus (or spawn on demand) the L3 Global Director using `[mux.director]` settings.
+    pub(crate) fn jump_or_spawn_director(&mut self, attach: bool, backend: &dyn MuxUiBackend) {
+        if self.director_tab().is_some() {
+            self.select_director(backend);
             if attach && self.active_pane_id.is_some() {
                 self.mode = MuxMode::Attached;
                 self.prefix_active = false;
@@ -1549,12 +1745,13 @@ impl MuxAppState {
             return;
         }
         let req = CreateTabRequest {
-            driver: AgentDriverKind::Hrn,
+            driver: self.mux_config.director.driver,
             cwd: self.default_cwd.to_string_lossy().into_owned(),
             workspace_id: None,
-            title: Some("Дирижёр".to_owned()),
-            model: None,
+            title: Some("Director".to_owned()),
+            model: self.mux_config.director.model.clone(),
             initial_prompt: None,
+            role: TabRole::Director,
             is_conductor: true,
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
@@ -1562,7 +1759,7 @@ impl MuxAppState {
         match backend.create_tab(req) {
             Ok(tab) => {
                 self.upsert_tab(tab);
-                self.select_conductor(backend);
+                self.select_director(backend);
                 if attach && self.active_pane_id.is_some() {
                     self.mode = MuxMode::Attached;
                     self.prefix_active = false;
@@ -1572,12 +1769,96 @@ impl MuxAppState {
         }
     }
 
-    fn select_conductor(&mut self, backend: &dyn MuxUiBackend) {
+    fn select_director(&mut self, backend: &dyn MuxUiBackend) {
         if let Some(pos) = self
             .nav_items
             .iter()
-            .position(|e| matches!(e, NavEntry::Conductor))
+            .position(|e| matches!(e, NavEntry::Director))
         {
+            self.selected = pos;
+            self.sync_attachment(backend);
+        }
+    }
+
+    /// Focus (or spawn on demand) the L2 Sub-director for the active workspace.
+    pub(crate) fn jump_or_spawn_active_subdirector(
+        &mut self,
+        attach: bool,
+        backend: &dyn MuxUiBackend,
+    ) {
+        let Some(ws_id) = self
+            .active_workspace_id
+            .clone()
+            .or_else(|| self.workspaces.first().map(|w| w.id.clone()))
+        else {
+            self.status_notice =
+                Some("Create a workspace first (`W`) before launching a Sub-director".to_owned());
+            return;
+        };
+        self.jump_or_spawn_subdirector(&ws_id, attach, backend);
+    }
+
+    /// Focus (or spawn on demand) the L2 Sub-director strictly scoped to `workspace_id`.
+    pub(crate) fn jump_or_spawn_subdirector(
+        &mut self,
+        workspace_id: &str,
+        attach: bool,
+        backend: &dyn MuxUiBackend,
+    ) {
+        if self.active_workspace_id.as_deref() != Some(workspace_id) {
+            self.active_workspace_id = Some(workspace_id.to_owned());
+            self.rebuild_nav_preserving_selection();
+        }
+        if self.workspace_subdirector(workspace_id).is_some() {
+            self.select_subdirector(workspace_id, backend);
+            if attach && self.active_pane_id.is_some() {
+                self.mode = MuxMode::Attached;
+                self.prefix_active = false;
+            }
+            return;
+        }
+        let (driver, model) = self.effective_subdirector_spec(workspace_id);
+        let cwd = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .map_or_else(
+                || self.default_cwd.to_string_lossy().into_owned(),
+                |w| w.cwd.clone(),
+            );
+        let req = CreateTabRequest {
+            driver,
+            cwd,
+            workspace_id: Some(workspace_id.to_owned()),
+            title: Some("Sub-director".to_owned()),
+            model,
+            initial_prompt: None,
+            role: TabRole::Subdirector,
+            is_conductor: false,
+            cols: Some(self.pane_cols),
+            rows: Some(self.pane_rows),
+        };
+        match backend.create_tab(req) {
+            Ok(tab) => {
+                self.upsert_tab(tab);
+                self.select_subdirector(workspace_id, backend);
+                if attach && self.active_pane_id.is_some() {
+                    self.mode = MuxMode::Attached;
+                    self.prefix_active = false;
+                }
+            }
+            Err(err) => self.status_notice = Some(err),
+        }
+    }
+
+    fn select_subdirector(&mut self, workspace_id: &str, backend: &dyn MuxUiBackend) {
+        if self.active_workspace_id.as_deref() != Some(workspace_id) {
+            self.active_workspace_id = Some(workspace_id.to_owned());
+            self.rebuild_nav_preserving_selection();
+        }
+        if let Some(pos) = self.nav_items.iter().position(
+            |e| matches!(e, NavEntry::Subdirector { workspace_id: id } if id == workspace_id),
+        ) {
             self.selected = pos;
             self.sync_attachment(backend);
         }
@@ -1585,8 +1866,15 @@ impl MuxAppState {
 
     fn select_tab_by_id(&mut self, tab_id: &str, backend: &dyn MuxUiBackend) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
-            if tab.is_conductor {
-                self.select_conductor(backend);
+            let role = tab.effective_role();
+            if role.is_director() {
+                self.select_director(backend);
+                return;
+            }
+            if role.is_subdirector()
+                && let Some(ws_id) = tab.workspace_id.clone()
+            {
+                self.select_subdirector(&ws_id, backend);
                 return;
             }
             if let Some(ws_id) = tab.workspace_id.clone()
@@ -1627,11 +1915,6 @@ pub(crate) fn compute_pane_size(
     (cols, rows)
 }
 
-fn non_empty(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
 /// Compare two workspace directory paths with cross-platform normalization (trimming trailing
 /// separators and matching case-insensitively on Windows).
 pub(crate) fn paths_match(a: &str, b: &str) -> bool {
@@ -1670,10 +1953,29 @@ mod tests {
         renamed_workspaces: Mutex<Vec<(String, String)>>,
         closed_workspaces: Mutex<Vec<String>>,
         prompts: Mutex<Vec<(String, String)>>,
+        updated_configs: Mutex<Vec<MuxConfigDto>>,
         shutdowns: Mutex<usize>,
     }
 
     impl MuxUiBackend for FakeBackend {
+        fn get_config(&self) -> Result<MuxConfigDto, String> {
+            Ok(self
+                .updated_configs
+                .lock()
+                .expect("lock")
+                .last()
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn update_config(&self, config: MuxConfigDto) -> Result<MuxConfigDto, String> {
+            self.updated_configs
+                .lock()
+                .expect("lock")
+                .push(config.clone());
+            Ok(config)
+        }
+
         fn list_workspaces(&self) -> Result<Vec<WorkspaceDto>, String> {
             Ok(Vec::new())
         }
@@ -1712,18 +2014,19 @@ mod tests {
 
         fn create_tab(&self, req: CreateTabRequest) -> Result<TabDto, String> {
             let mut created = self.created_tabs.lock().expect("lock");
-            let idx = if req.is_conductor {
+            let role = req.effective_role();
+            let idx = if role.is_director() {
                 0
             } else {
                 created.len() + 1
             };
             created.push(req.clone());
-            Ok(sample_tab(
+            Ok(sample_tab_with_role(
                 &format!("tab_{idx}"),
                 idx,
                 req.workspace_id,
                 req.driver,
-                req.is_conductor,
+                role,
             ))
         }
 
@@ -1806,21 +2109,42 @@ mod tests {
         driver: AgentDriverKind,
         is_conductor: bool,
     ) -> TabDto {
+        sample_tab_with_role(
+            id,
+            index,
+            workspace_id,
+            driver,
+            if is_conductor {
+                TabRole::Director
+            } else {
+                TabRole::Session
+            },
+        )
+    }
+
+    fn sample_tab_with_role(
+        id: &str,
+        index: usize,
+        workspace_id: Option<String>,
+        driver: AgentDriverKind,
+        role: TabRole,
+    ) -> TabDto {
         TabDto {
             id: id.to_owned(),
             index,
             workspace_id,
             pane_id: format!("pane_{id}"),
             driver,
-            title: if is_conductor {
-                "Дирижёр".to_owned()
-            } else {
-                driver.as_str().to_owned()
+            title: match role {
+                TabRole::Director => "Director".to_owned(),
+                TabRole::Subdirector => "Sub-director".to_owned(),
+                TabRole::Session => driver.as_str().to_owned(),
             },
             cwd: ".".to_owned(),
             model: None,
             status: TabStatus::Idle,
-            is_conductor,
+            role,
+            is_conductor: role.is_director(),
             cols: 90,
             rows: 30,
             created_at_ms: 0,
@@ -1946,7 +2270,7 @@ mod tests {
             Some(&("pane_tab_1".to_owned(), vec![0x02]))
         );
 
-        // `Ctrl+b d` detaches cleanly.
+        // `Ctrl+b q` detaches cleanly.
         state.handle_terminal_event(
             key_ev(KeyCode::Char('b'), KeyModifiers::CONTROL),
             120,
@@ -1954,7 +2278,7 @@ mod tests {
             &backend,
         );
         state.handle_terminal_event(
-            key_ev(KeyCode::Char('d'), KeyModifiers::NONE),
+            key_ev(KeyCode::Char('q'), KeyModifiers::NONE),
             120,
             40,
             &backend,
@@ -2018,7 +2342,8 @@ mod tests {
         assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_2"));
         assert_eq!(state.mode, MuxMode::Attached);
 
-        // Click mode pill -> toggles Attached -> Nav -> Attached!
+        // Redraw so the mode pill updates from MONITOR to PTY, then click mode pill -> Attached -> Nav -> Attached.
+        term.draw(|f| draw(f, &mut state)).expect("draw");
         let pill = state.hit_map.mode_pill_rect.expect("mode pill rect");
         state.handle_terminal_event(
             Event::Mouse(MouseEvent {
@@ -2077,8 +2402,8 @@ mod tests {
             ]),
             &backend,
         );
-        state.focus_workspace_for_cwd(&backend);
-        state.attach_initial_tab();
+        state.focus_workspace_for_cwd();
+        state.attach_most_recent_session(&backend);
         assert_eq!(state.active_workspace_id.as_deref(), Some("ws_2"));
         assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_2"));
         assert_eq!(state.mode, MuxMode::Attached);
@@ -2109,17 +2434,17 @@ mod tests {
 
         // New Session and New Workspace modals both default to `hrn`.
         assert_eq!(
-            NewTabForm::new("/proj", None, None).driver(),
+            NewTabForm::new("/proj", None, None, AgentDriverKind::Hrn).driver(),
             AgentDriverKind::Hrn
         );
         assert_eq!(
-            NewWorkspaceForm::new("/proj").initial_driver(),
+            NewWorkspaceForm::new("/proj", AgentDriverKind::Hrn).initial_driver(),
             Some(AgentDriverKind::Hrn)
         );
     }
 
     #[test]
-    fn rename_and_sidebar_cycling_and_conductor_launch_work() {
+    fn rename_sidebar_cycling_director_and_subdirector_launch_work() {
         let backend = FakeBackend::default();
         let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
         state.apply_update(
@@ -2127,7 +2452,8 @@ mod tests {
             &backend,
         );
 
-        // Press `r` on workspace -> rename modal -> append "-v2" -> Enter.
+        // Focus workspace row before pressing `r` -> rename modal -> append "-v2" -> Enter.
+        state.activate_workspace("ws_1", false, &backend);
         state.handle_terminal_event(
             key_ev(KeyCode::Char('r'), KeyModifiers::NONE),
             120,
@@ -2180,15 +2506,105 @@ mod tests {
         );
         assert_eq!(state.sidebar_view, SidebarView::Full);
 
-        // Press `0` spawns Conductor #0.
+        // Press `d` spawns L3 Global Director and attaches.
         state.handle_terminal_event(
-            key_ev(KeyCode::Char('0'), KeyModifiers::NONE),
+            key_ev(KeyCode::Char('d'), KeyModifiers::NONE),
             120,
             40,
             &backend,
         );
-        assert!(state.conductor_tab().is_some());
+        assert!(state.director_tab().is_some());
         assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_0"));
+        assert_eq!(state.mode, MuxMode::Attached);
+
+        // `Ctrl+b m` returns to Monitor Dashboard and detaches PTY.
+        state.handle_terminal_event(
+            key_ev(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            120,
+            40,
+            &backend,
+        );
+        state.handle_terminal_event(
+            key_ev(KeyCode::Char('m'), KeyModifiers::NONE),
+            120,
+            40,
+            &backend,
+        );
+        assert!(state.is_monitor_selected());
+        assert_eq!(state.active_pane_id, None);
+        assert_eq!(state.mode, MuxMode::Nav);
+
+        // Press `s` spawns L2 Sub-director scoped to `ws_1` and attaches.
+        state.handle_terminal_event(
+            key_ev(KeyCode::Char('s'), KeyModifiers::NONE),
+            120,
+            40,
+            &backend,
+        );
+        let subdir = state
+            .workspace_subdirector("ws_1")
+            .expect("sub-director spawned");
+        assert_eq!(subdir.effective_role(), TabRole::Subdirector);
+        assert_eq!(subdir.workspace_id.as_deref(), Some("ws_1"));
+        assert_eq!(state.mode, MuxMode::Attached);
+    }
+
+    #[test]
+    fn setup_wizard_saves_config_and_monitor_dashboard_click_starts_director() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.open_daemon_config_modal(true);
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::DaemonConfig(ref f)) if f.is_wizard
+        ));
+
+        // Step Director driver right (Hrn -> Claude) and press Enter to save.
+        state.handle_terminal_event(
+            key_ev(KeyCode::Right, KeyModifiers::NONE),
+            120,
+            40,
+            &backend,
+        );
+        state.handle_terminal_event(
+            key_ev(KeyCode::Enter, KeyModifiers::NONE),
+            120,
+            40,
+            &backend,
+        );
+        assert!(state.modal.is_none());
+        assert!(state.mux_config.configured);
+        assert_eq!(state.mux_config.director.driver, AgentDriverKind::Claude);
+        assert_eq!(backend.updated_configs.lock().expect("lock").len(), 1);
+
+        // Render Monitor Dashboard and click its Director Start/Attach button.
+        assert!(state.is_monitor_selected());
+        let mut term = Terminal::new(TestBackend::new(120, 40)).expect("term");
+        term.draw(|f| draw(f, &mut state)).expect("draw");
+        let director_btn = state
+            .hit_map
+            .monitor_hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, MonitorHitTarget::StartOrAttachDirector).then_some(*r))
+            .expect("monitor director hit rect");
+        state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: director_btn.x + 1,
+                row: director_btn.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            120,
+            40,
+            &backend,
+        );
+        let dir = state.director_tab().expect("director created");
+        assert_eq!(dir.driver, AgentDriverKind::Claude);
+        assert_eq!(state.mode, MuxMode::Attached);
     }
 
     #[test]
@@ -2208,6 +2624,7 @@ mod tests {
             &backend,
         );
         state.apply_update(MuxUiUpdate::TabsSnapshot(vec![t1]), &backend);
+        state.select_tab_by_id("tab_1", &backend);
         assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_1"));
 
         // Move down onto sub_01 -> detaches PTY and loads artifact.

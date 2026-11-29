@@ -2,6 +2,7 @@
 //! isolation, constant-time per-tab hook & subagent tokens, dual-channel hook/transcript updates,
 //! optional Tab `#0` Conductor (`HRN_HUB_ADMIN=1`), and flat (`depth = 1`) leaf subagents.
 
+use crate::mux::config_store::{detect_available_drivers, normalize_mux_config, save_mux_config};
 use crate::mux::drivers::{
     CleanupGuard, PASTE_ENTER_DELAY, TabLaunchContext, TabLaunchRole, build_launch_spec,
     graceful_exit_pane, spawn_claude_trust_watcher, submit_prompt_to_pane,
@@ -17,9 +18,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
-    MuxBackend, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
-    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabStatus, WorkspaceDto, generate_token,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
+    PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
+    TabRole, TabStatus, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
 use hrn_harness::AgentRuntime;
@@ -43,7 +45,15 @@ const GIT_BRANCH_CACHE_TTL: Duration = Duration::from_secs(2);
 
 struct WorkspaceEntry {
     dto: WorkspaceDto,
+    ws_token: String,
     git_checked_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceBinding {
+    id: String,
+    name: String,
+    ws_token: String,
 }
 
 struct SubagentEntry {
@@ -110,6 +120,8 @@ pub(crate) struct MuxManager {
     runtime: AgentRuntime,
     data_dir: PathBuf,
     admin_token: String,
+    config_path: Option<PathBuf>,
+    mux_config: Mutex<MuxConfigDto>,
     daemon_addr: Mutex<Option<SocketAddr>>,
     state: Mutex<MuxState>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
@@ -118,19 +130,161 @@ pub(crate) struct MuxManager {
 }
 
 impl MuxManager {
-    /// Create a new empty multiplexer manager backed by `runtime` for Tier A leaves.
-    pub(crate) fn new(runtime: AgentRuntime, data_dir: PathBuf, admin_token: String) -> Self {
+    /// Create a multiplexer manager initialized from daemon `[mux]` config and optional persistence
+    /// target path (`config.toml`).
+    pub(crate) fn new_with_config(
+        runtime: AgentRuntime,
+        data_dir: PathBuf,
+        admin_token: String,
+        mux_config: MuxConfigDto,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let mux_config = normalize_mux_config(mux_config);
         let (events_tx, _) = broadcast::channel(MUX_EVENT_CAPACITY);
         Self {
             runtime,
             data_dir,
             admin_token,
+            config_path,
+            mux_config: Mutex::new(mux_config),
             daemon_addr: Mutex::new(None),
             state: Mutex::new(MuxState::new()),
             events_tx,
             event_seq: AtomicU64::new(1),
             sub_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Synchronously restore persisted `[mux.workspaces]` directories before clients attach.
+    pub(crate) fn restore_saved_workspaces(&self) {
+        let saved = {
+            let guard = lock_unpoisoned(&self.mux_config);
+            guard.workspaces.clone()
+        };
+        for ws in saved {
+            let dir = PathBuf::from(&ws.cwd);
+            if !dir.is_dir() {
+                continue;
+            }
+            let key = normalize_cwd_key(&dir);
+            let branch = detect_git_branch(&dir);
+            let mut guard = lock_unpoisoned(&self.state);
+            let exists = guard
+                .workspaces
+                .values()
+                .any(|e| normalize_cwd_key(Path::new(&e.dto.cwd)) == key);
+            if exists {
+                continue;
+            }
+            let _ = allocate_workspace_locked(&mut guard, &dir, ws.name.as_deref(), branch);
+        }
+    }
+
+    /// Optionally auto-start the Global Director and/or per-workspace Sub-directors after daemon
+    /// boot when enabled in `[mux.director]` / `[mux.subdirector]`.
+    pub(crate) async fn auto_start_orchestrators(self: Arc<Self>, default_cwd: PathBuf) {
+        let cfg = { lock_unpoisoned(&self.mux_config).clone() };
+        if cfg.director.auto_start {
+            let _ = Arc::clone(&self)
+                .create_tab_inner(CreateTabRequest {
+                    driver: cfg.director.driver,
+                    cwd: default_cwd.to_string_lossy().into_owned(),
+                    workspace_id: None,
+                    title: Some("Director".to_owned()),
+                    model: cfg.director.model.clone(),
+                    initial_prompt: None,
+                    is_conductor: true,
+                    role: TabRole::Director,
+                    cols: None,
+                    rows: None,
+                })
+                .await;
+        }
+        if cfg.subdirector.auto_start {
+            let workspaces = self.list_workspaces_inner();
+            for ws in workspaces {
+                let ws_key = normalize_cwd_key(Path::new(&ws.cwd));
+                let saved = cfg
+                    .workspaces
+                    .iter()
+                    .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == ws_key);
+                let driver = saved
+                    .and_then(|s| s.subdirector_driver)
+                    .unwrap_or(cfg.subdirector.driver);
+                let model = saved
+                    .and_then(|s| s.subdirector_model.clone())
+                    .or_else(|| cfg.subdirector.model.clone());
+                let _ = Arc::clone(&self)
+                    .create_tab_inner(CreateTabRequest {
+                        driver,
+                        cwd: ws.cwd,
+                        workspace_id: Some(ws.id),
+                        title: Some("Sub-director".to_owned()),
+                        model,
+                        initial_prompt: None,
+                        is_conductor: false,
+                        role: TabRole::Subdirector,
+                        cols: None,
+                        rows: None,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    fn get_mux_config_inner(&self) -> MuxConfigDto {
+        let mut cfg = lock_unpoisoned(&self.mux_config).clone();
+        cfg.detected_drivers = detect_available_drivers();
+        cfg
+    }
+
+    fn update_mux_config_inner(&self, next: MuxConfigDto) -> Result<MuxConfigDto> {
+        let mut next = normalize_mux_config(next);
+        if next.persist_workspaces {
+            let live = self.live_workspaces_snapshot();
+            next.workspaces = merge_saved_workspaces(&live, &next.workspaces);
+        }
+        if let Some(path) = self.config_path.as_deref() {
+            save_mux_config(path, &next)?;
+        }
+        let mut snapshot = {
+            let mut guard = lock_unpoisoned(&self.mux_config);
+            *guard = next;
+            guard.clone()
+        };
+        snapshot.detected_drivers = detect_available_drivers();
+        self.emit(MuxEvent::ConfigUpdated {
+            config: Box::new(snapshot.clone()),
+        });
+        Ok(snapshot)
+    }
+
+    fn live_workspaces_snapshot(&self) -> Vec<WorkspaceDto> {
+        let guard = lock_unpoisoned(&self.state);
+        let mut list: Vec<WorkspaceDto> =
+            guard.workspaces.values().map(|e| e.dto.clone()).collect();
+        list.sort_by_key(|w| w.index);
+        list
+    }
+
+    fn sync_saved_workspaces(&self) {
+        let live = self.live_workspaces_snapshot();
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.mux_config);
+            if !guard.persist_workspaces {
+                return;
+            }
+            guard.workspaces = merge_saved_workspaces(&live, &guard.workspaces);
+            guard.clone()
+        };
+        if let Some(path) = self.config_path.as_deref() {
+            let _ = save_mux_config(path, &updated);
+        }
+        let mut snapshot = updated;
+        snapshot.detected_drivers = detect_available_drivers();
+        self.emit(MuxEvent::ConfigUpdated {
+            config: Box::new(snapshot),
+        });
     }
 
     /// Record the bound loopback HTTP daemon address so newly spawned tabs receive exact
@@ -220,11 +374,12 @@ impl MuxManager {
         let git_branch = detect_git_branch(&cwd);
         let dto = {
             let mut guard = lock_unpoisoned(&self.state);
-            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), git_branch)
+            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), git_branch)?
         };
         self.emit(MuxEvent::WorkspaceCreated {
             workspace: dto.clone(),
         });
+        self.sync_saved_workspaces();
         Ok(dto)
     }
 
@@ -259,6 +414,7 @@ impl MuxManager {
         self.emit(MuxEvent::WorkspaceUpdated {
             workspace: updated.clone(),
         });
+        self.sync_saved_workspaces();
         Ok(updated)
     }
 
@@ -292,6 +448,7 @@ impl MuxManager {
         };
         if removed {
             self.emit(MuxEvent::WorkspaceClosed { workspace_id });
+            self.sync_saved_workspaces();
         }
         Ok(())
     }
@@ -320,32 +477,33 @@ impl MuxManager {
     fn validate_requested_workspace(
         &self,
         requested: Option<&str>,
-        is_conductor: bool,
-    ) -> Result<Option<String>> {
-        if is_conductor {
+        is_director: bool,
+    ) -> Result<Option<WorkspaceBinding>> {
+        if is_director {
             return Ok(None);
         }
         let Some(ws_id) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
         let guard = lock_unpoisoned(&self.state);
-        if !guard.workspaces.contains_key(ws_id) {
-            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
-        }
-        Ok(Some(ws_id.to_owned()))
+        let entry = guard
+            .workspaces
+            .get(ws_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown workspace `{ws_id}`")))?;
+        Ok(Some(WorkspaceBinding {
+            id: entry.dto.id.clone(),
+            name: entry.dto.name.clone(),
+            ws_token: entry.ws_token.clone(),
+        }))
     }
 
-    fn resolve_or_create_workspace_for_tab(
+    fn resolve_or_create_workspace_binding(
         &self,
-        explicit_ws: Option<String>,
+        explicit_ws: Option<WorkspaceBinding>,
         cwd: &Path,
-        is_conductor: bool,
-    ) -> Option<String> {
-        if is_conductor {
-            return None;
-        }
-        if explicit_ws.is_some() {
-            return explicit_ws;
+    ) -> Result<WorkspaceBinding> {
+        if let Some(binding) = explicit_ws {
+            return Ok(binding);
         }
         let target_key = normalize_cwd_key(cwd);
         let existing = {
@@ -355,31 +513,78 @@ impl MuxManager {
                 .values()
                 .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
                 .min_by_key(|entry| entry.dto.index)
-                .map(|entry| entry.dto.id.clone())
+                .map(|entry| WorkspaceBinding {
+                    id: entry.dto.id.clone(),
+                    name: entry.dto.name.clone(),
+                    ws_token: entry.ws_token.clone(),
+                })
         };
-        if let Some(id) = existing {
-            return Some(id);
+        if let Some(binding) = existing {
+            return Ok(binding);
         }
         let git_branch = detect_git_branch(cwd);
-        let (ws_id, created) = {
+        let (binding, created) = {
             let mut guard = lock_unpoisoned(&self.state);
             let existing = guard
                 .workspaces
                 .values()
                 .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
                 .min_by_key(|entry| entry.dto.index)
-                .map(|entry| entry.dto.id.clone());
-            if let Some(id) = existing {
-                (id, None)
+                .map(|entry| WorkspaceBinding {
+                    id: entry.dto.id.clone(),
+                    name: entry.dto.name.clone(),
+                    ws_token: entry.ws_token.clone(),
+                });
+            if let Some(binding) = existing {
+                (binding, None)
             } else {
-                let dto = allocate_workspace_locked(&mut guard, cwd, None, git_branch);
-                (dto.id.clone(), Some(dto))
+                let dto = allocate_workspace_locked(&mut guard, cwd, None, git_branch)?;
+                let ws_token = guard
+                    .workspaces
+                    .get(&dto.id)
+                    .map(|e| e.ws_token.clone())
+                    .unwrap_or_default();
+                let binding = WorkspaceBinding {
+                    id: dto.id.clone(),
+                    name: dto.name.clone(),
+                    ws_token,
+                };
+                (binding, Some(dto))
             }
         };
         if let Some(workspace) = created {
             self.emit(MuxEvent::WorkspaceCreated { workspace });
+            self.sync_saved_workspaces();
         }
-        Some(ws_id)
+        Ok(binding)
+    }
+
+    async fn prepare_tab_creation(
+        self: &Arc<Self>,
+        req: &CreateTabRequest,
+        cwd: &Path,
+    ) -> Result<std::result::Result<Option<WorkspaceBinding>, TabDto>> {
+        let tab_role = req.effective_role();
+        let is_director = tab_role == TabRole::Director;
+        let explicit_ws =
+            self.validate_requested_workspace(req.workspace_id.as_deref(), is_director)?;
+        if is_director {
+            if let Some(dto) = self.existing_alive_director() {
+                return Ok(Err(dto));
+            }
+            let _ = self.close_tab_inner("tab_0".to_owned()).await;
+            return Ok(Ok(None));
+        }
+        let ws_binding = self.resolve_or_create_workspace_binding(explicit_ws, cwd)?;
+        if tab_role == TabRole::Subdirector {
+            if let Some(dto) = self.existing_alive_subdirector(&ws_binding.id) {
+                return Ok(Err(dto));
+            }
+            if let Some(dead_id) = self.existing_dead_subdirector_id(&ws_binding.id) {
+                let _ = self.close_tab_inner(dead_id).await;
+            }
+        }
+        Ok(Ok(Some(ws_binding)))
     }
 
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
@@ -390,23 +595,27 @@ impl MuxManager {
                 cwd.display()
             )));
         }
-        let explicit_ws =
-            self.validate_requested_workspace(req.workspace_id.as_deref(), req.is_conductor)?;
-        if req.is_conductor {
-            if let Some(dto) = self.existing_alive_conductor() {
-                return Ok(dto);
-            }
-            let _ = self.close_tab_inner("tab_0".to_owned()).await;
-        }
+        let tab_role = req.effective_role();
+        let is_director = tab_role == TabRole::Director;
+        let ws_binding = match self.prepare_tab_creation(&req, &cwd).await? {
+            Ok(binding) => binding,
+            Err(existing) => return Ok(existing),
+        };
 
         let base_url = self.base_url()?;
         let hook_token = generate_token()?;
         let tab_token = generate_token()?;
-        let (tab_id, index) = self.allocate_tab_slot(req.is_conductor);
+        let (tab_id, index) = self.allocate_tab_slot(is_director);
         let pane_id = format!("pane_{tab_id}");
         let cols = req.cols.unwrap_or(120).max(20);
         let rows = req.rows.unwrap_or(36).max(6);
-        let role = self.build_tab_role(req.is_conductor, &tab_id, &tab_token, &base_url);
+        let launch_role = self.build_tab_role(
+            tab_role,
+            ws_binding.as_ref(),
+            &tab_id,
+            &tab_token,
+            &base_url,
+        )?;
         let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: req.driver,
@@ -416,17 +625,16 @@ impl MuxManager {
             rows,
             base_url: &base_url,
             hook_token: &hook_token,
-            role,
+            role: launch_role,
         }) {
             Ok(spawned) => spawned,
             Err(err) => {
-                self.rollback_tab_slot(req.is_conductor, index);
+                self.rollback_tab_slot(is_director, index);
                 return Err(err);
             }
         };
 
-        let workspace_id =
-            self.resolve_or_create_workspace_for_tab(explicit_ws, &cwd, req.is_conductor);
+        let workspace_id = ws_binding.map(|w| w.id);
         let dto = build_initial_tab_dto(InitialTabDtoSpec {
             tab_id: &tab_id,
             index,
@@ -435,7 +643,7 @@ impl MuxManager {
             driver: req.driver,
             cwd: &cwd,
             pane_id: &pane_id,
-            is_conductor: req.is_conductor,
+            role: tab_role,
             model: req.model,
             cols,
             rows,
@@ -476,7 +684,7 @@ impl MuxManager {
         Ok(dto)
     }
 
-    fn existing_alive_conductor(&self) -> Option<TabDto> {
+    fn existing_alive_director(&self) -> Option<TabDto> {
         let guard = lock_unpoisoned(&self.state);
         guard
             .tabs
@@ -485,9 +693,35 @@ impl MuxManager {
             .map(TabEntry::snapshot_dto)
     }
 
-    fn allocate_tab_slot(&self, is_conductor: bool) -> (String, usize) {
+    fn existing_alive_subdirector(&self, workspace_id: &str) -> Option<TabDto> {
+        let guard = lock_unpoisoned(&self.state);
+        guard
+            .tabs
+            .values()
+            .find(|t| {
+                t.dto.workspace_id.as_deref() == Some(workspace_id)
+                    && t.dto.effective_role() == TabRole::Subdirector
+                    && t.pane.is_alive()
+            })
+            .map(TabEntry::snapshot_dto)
+    }
+
+    fn existing_dead_subdirector_id(&self, workspace_id: &str) -> Option<String> {
+        let guard = lock_unpoisoned(&self.state);
+        guard
+            .tabs
+            .values()
+            .find(|t| {
+                t.dto.workspace_id.as_deref() == Some(workspace_id)
+                    && t.dto.effective_role() == TabRole::Subdirector
+                    && !t.pane.is_alive()
+            })
+            .map(|t| t.dto.id.clone())
+    }
+
+    fn allocate_tab_slot(&self, is_director: bool) -> (String, usize) {
         let mut guard = lock_unpoisoned(&self.state);
-        if is_conductor {
+        if is_director {
             ("tab_0".to_owned(), 0)
         } else {
             let idx = guard.next_tab_index;
@@ -496,8 +730,8 @@ impl MuxManager {
         }
     }
 
-    fn rollback_tab_slot(&self, is_conductor: bool, index: usize) {
-        if !is_conductor {
+    fn rollback_tab_slot(&self, is_director: bool, index: usize) {
+        if !is_director {
             let mut guard = lock_unpoisoned(&self.state);
             if guard.next_tab_index == index.saturating_add(1) {
                 guard.next_tab_index = index;
@@ -507,24 +741,38 @@ impl MuxManager {
 
     fn build_tab_role(
         &self,
-        is_conductor: bool,
+        role: TabRole,
+        ws_binding: Option<&WorkspaceBinding>,
         tab_id: &str,
         tab_token: &str,
         base_url: &str,
-    ) -> TabLaunchRole {
-        if is_conductor {
-            TabLaunchRole::Conductor {
+    ) -> Result<TabLaunchRole> {
+        match role {
+            TabRole::Director => Ok(TabLaunchRole::Director {
                 tab_id: tab_id.to_owned(),
                 tab_token: tab_token.to_owned(),
                 mux_url: base_url.to_owned(),
                 admin_token: self.admin_token.clone(),
+            }),
+            TabRole::Subdirector => {
+                let ws = ws_binding.ok_or_else(|| {
+                    HrnError::Config("sub-director requires a target workspace".to_owned())
+                })?;
+                Ok(TabLaunchRole::Subdirector {
+                    tab_id: tab_id.to_owned(),
+                    tab_token: tab_token.to_owned(),
+                    workspace_id: ws.id.clone(),
+                    workspace_name: ws.name.clone(),
+                    ws_token: ws.ws_token.clone(),
+                    mux_url: base_url.to_owned(),
+                })
             }
-        } else {
-            TabLaunchRole::Main {
+            TabRole::Session => Ok(TabLaunchRole::Main {
                 tab_id: tab_id.to_owned(),
                 tab_token: tab_token.to_owned(),
+                workspace_id: ws_binding.map(|w| w.id.clone()),
                 mux_url: base_url.to_owned(),
-            }
+            }),
         }
     }
 
@@ -1044,6 +1292,73 @@ impl MuxManager {
             let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
+
+    fn ensure_tab_in_workspace(&self, workspace_id: &str, tab_id: &str) -> Result<()> {
+        let guard = lock_unpoisoned(&self.state);
+        if !guard.workspaces.contains_key(workspace_id) {
+            return Err(HrnError::Store(format!(
+                "unknown workspace `{workspace_id}`"
+            )));
+        }
+        let Some(tab) = guard.tabs.get(tab_id) else {
+            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+        };
+        if tab.dto.effective_role() == TabRole::Director
+            || tab.dto.workspace_id.as_deref() != Some(workspace_id)
+        {
+            return Err(HrnError::Auth(format!(
+                "tab `{tab_id}` is outside workspace `{workspace_id}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn workspace_pane_snapshot_inner(
+        &self,
+        workspace_id: &str,
+        pane_id: &str,
+    ) -> Result<PaneSnapshotDto> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.state);
+            if !guard.workspaces.contains_key(workspace_id) {
+                return Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )));
+            }
+            let owner = guard.tabs.values().find(|t| {
+                t.dto.pane_id == pane_id
+                    || t.subagents
+                        .values()
+                        .any(|s| s.dto.pane_id.as_deref() == Some(pane_id))
+            });
+            let Some(tab) = owner else {
+                return Err(HrnError::Store(format!("unknown pane `{pane_id}`")));
+            };
+            if tab.dto.effective_role() == TabRole::Director
+                || tab.dto.workspace_id.as_deref() != Some(workspace_id)
+            {
+                return Err(HrnError::Auth(format!(
+                    "pane `{pane_id}` is outside workspace `{workspace_id}`"
+                )));
+            }
+            guard.panes.get(pane_id).cloned()
+        };
+        pane.map(|pane| {
+            let (cols, rows) = pane.size();
+            let (cursor_row, cursor_col) = pane.cursor_position();
+            PaneSnapshotDto {
+                pane_id: pane_id.to_owned(),
+                cols,
+                rows,
+                cursor_row,
+                cursor_col,
+                alive: pane.is_alive(),
+                screen_text: pane.screen_text(),
+                state_ansi_base64: B64.encode(pane.screen_state_formatted()),
+            }
+        })
+        .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+    }
 }
 
 /// Thin newtype implementing [`MuxBackend`] for a shared [`Arc<MuxManager>`].
@@ -1340,6 +1655,143 @@ impl MuxBackend for MuxBackendHandle {
         };
         Box::pin(async move { res })
     }
+
+    fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
+        let cfg = self.0.get_mux_config_inner();
+        Box::pin(async move { Ok(cfg) })
+    }
+
+    fn update_mux_config(&self, config: MuxConfigDto) -> BoxFuture<Result<MuxConfigDto>> {
+        let res = self.0.update_mux_config_inner(config);
+        Box::pin(async move { res })
+    }
+
+    fn verify_workspace_token(&self, workspace_id: &str, token: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        guard
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|w| ct_eq(w.ws_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn list_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {
+        let res = {
+            let guard = lock_unpoisoned(&self.0.state);
+            if guard.workspaces.contains_key(&workspace_id) {
+                let mut list: Vec<TabDto> = guard
+                    .tabs
+                    .values()
+                    .filter(|t| t.dto.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                    .map(TabEntry::snapshot_dto)
+                    .collect();
+                list.sort_by_key(|t| t.index);
+                Ok(list)
+            } else {
+                Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )))
+            }
+        };
+        Box::pin(async move { res })
+    }
+
+    fn get_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<TabDto>> {
+        let res = self
+            .0
+            .ensure_tab_in_workspace(&workspace_id, &tab_id)
+            .and_then(|()| {
+                let guard = lock_unpoisoned(&self.0.state);
+                guard
+                    .tabs
+                    .get(&tab_id)
+                    .map(TabEntry::snapshot_dto)
+                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+            });
+        Box::pin(async move { res })
+    }
+
+    fn create_workspace_tab(
+        &self,
+        workspace_id: String,
+        mut req: CreateTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            if req.effective_role() != TabRole::Session {
+                return Err(HrnError::Auth(
+                    "workspace Sub-director can only spawn L1 sessions inside its workspace"
+                        .to_owned(),
+                ));
+            }
+            if let Some(explicit) = req.workspace_id.as_deref().filter(|s| !s.trim().is_empty())
+                && explicit != workspace_id
+            {
+                return Err(HrnError::Auth(format!(
+                    "workspace Sub-director for `{workspace_id}` cannot target `{explicit}`"
+                )));
+            }
+            let ws_cwd = {
+                let guard = lock_unpoisoned(&this.state);
+                guard
+                    .workspaces
+                    .get(&workspace_id)
+                    .map(|w| w.dto.cwd.clone())
+                    .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+            };
+            if req.cwd.trim().is_empty() {
+                req.cwd = ws_cwd;
+            }
+            req.workspace_id = Some(workspace_id);
+            req.is_conductor = false;
+            req.role = TabRole::Session;
+            this.create_tab_inner(req).await
+        })
+    }
+
+    fn send_workspace_prompt(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.send_prompt_inner(tab_id, req).await
+        })
+    }
+
+    fn rename_workspace_tab(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        title: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        let res = self
+            .0
+            .ensure_tab_in_workspace(&workspace_id, &tab_id)
+            .and_then(|()| self.0.rename_tab_inner(&tab_id, &title));
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.close_tab_inner(tab_id).await
+        })
+    }
+
+    fn workspace_pane_snapshot(
+        &self,
+        workspace_id: String,
+        pane_id: String,
+    ) -> BoxFuture<Result<PaneSnapshotDto>> {
+        let res = self
+            .0
+            .workspace_pane_snapshot_inner(&workspace_id, &pane_id);
+        Box::pin(async move { res })
+    }
 }
 
 struct TabSpawnSpec<'a> {
@@ -1427,7 +1879,7 @@ struct InitialTabDtoSpec<'a> {
     driver: AgentDriverKind,
     cwd: &'a Path,
     pane_id: &'a str,
-    is_conductor: bool,
+    role: TabRole,
     model: Option<String>,
     cols: u16,
     rows: u16,
@@ -1439,11 +1891,12 @@ fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
         id: spec.tab_id.to_owned(),
         index: spec.index,
         workspace_id: spec.workspace_id,
-        title: default_tab_title(spec.title, spec.driver, spec.is_conductor),
+        title: default_tab_title(spec.title, spec.driver, spec.role),
         driver: spec.driver,
         cwd: spec.cwd.to_string_lossy().into_owned(),
         pane_id: spec.pane_id.to_owned(),
-        is_conductor: spec.is_conductor,
+        is_conductor: spec.role == TabRole::Director,
+        role: spec.role,
         status: TabStatus::Starting,
         model: spec.model,
         cli_session_id: None,
@@ -1459,18 +1912,15 @@ fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
     }
 }
 
-fn default_tab_title(
-    explicit: Option<&str>,
-    driver: AgentDriverKind,
-    is_conductor: bool,
-) -> String {
+fn default_tab_title(explicit: Option<&str>, driver: AgentDriverKind, role: TabRole) -> String {
     if let Some(title) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return title.to_owned();
     }
-    if is_conductor {
-        return "Дирижёр".to_owned();
+    match role {
+        TabRole::Director => "Director".to_owned(),
+        TabRole::Subdirector => "Sub-director".to_owned(),
+        TabRole::Session => driver.as_str().to_owned(),
     }
-    driver.as_str().to_owned()
 }
 
 fn default_workspace_name(cwd: &Path) -> String {
@@ -1486,7 +1936,8 @@ fn allocate_workspace_locked(
     cwd: &Path,
     explicit_name: Option<&str>,
     git_branch: Option<String>,
-) -> WorkspaceDto {
+) -> Result<WorkspaceDto> {
+    let ws_token = generate_token()?;
     let index = state.next_workspace_index;
     state.next_workspace_index = index.saturating_add(1);
     let id = format!("ws_{index}");
@@ -1508,10 +1959,31 @@ fn allocate_workspace_locked(
         id,
         WorkspaceEntry {
             dto: dto.clone(),
+            ws_token,
             git_checked_at: Instant::now(),
         },
     );
-    dto
+    Ok(dto)
+}
+
+fn merge_saved_workspaces(
+    live: &[WorkspaceDto],
+    existing: &[SavedWorkspaceDto],
+) -> Vec<SavedWorkspaceDto> {
+    live.iter()
+        .map(|ws| {
+            let key = normalize_cwd_key(Path::new(&ws.cwd));
+            let prev = existing
+                .iter()
+                .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == key);
+            SavedWorkspaceDto {
+                name: Some(ws.name.clone()),
+                cwd: ws.cwd.clone(),
+                subdirector_driver: prev.and_then(|p| p.subdirector_driver),
+                subdirector_model: prev.and_then(|p| p.subdirector_model.clone()),
+            }
+        })
+        .collect()
 }
 
 fn normalize_cwd_key(path: &Path) -> String {

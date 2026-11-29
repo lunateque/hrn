@@ -12,7 +12,7 @@
 
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
-    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, TabStatus,
+    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, TabRole, TabStatus,
 };
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
@@ -135,7 +135,11 @@ impl BenchEnv {
             config_path.to_string_lossy().into_owned(),
         );
         env_vars.insert("HRN_PROFILE".to_owned(), id);
+        env_vars.insert("HRN_MUX_SKIP_WIZARD".to_owned(), "1".to_owned());
         for clear in [
+            "HRN_ROLE",
+            "HRN_WORKSPACE_ID",
+            "HRN_WS_TOKEN",
             "HRN_TAB_ID",
             "HRN_TAB_TOKEN",
             "HRN_SUB_LEAF",
@@ -238,6 +242,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             title: Some("sh1".to_owned()),
             model: None,
             initial_prompt: None,
+            role: TabRole::Session,
             is_conductor: false,
             cols: Some(120),
             rows: Some(36),
@@ -252,6 +257,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             title: Some("sh2".to_owned()),
             model: None,
             initial_prompt: None,
+            role: TabRole::Session,
             is_conductor: false,
             cols: Some(120),
             rows: Some(36),
@@ -496,11 +502,15 @@ async fn bench_live_conpty_cold_startup_and_typing() -> Result<(), String> {
 
         let frame_dur = wait_until(Duration::from_secs(20), || {
             let s = pane.screen_text();
-            (s.contains("SPACES") && s.contains("PTY")).then(|| t0.elapsed())
+            (s.contains("WORKSPACES") && s.contains("MONITOR")).then(|| t0.elapsed())
         })
         .await
-        .ok_or_else(|| "timed out waiting for first TUI frame".to_owned())?;
+        .ok_or_else(|| "timed out waiting for first TUI Monitor frame".to_owned())?;
         t_frame.push(frame_dur.as_nanos());
+
+        // Launch an `hrn` session from the Monitor Dashboard via `a`.
+        pane.write_input(b"a")
+            .map_err(|e| format!("send `a` to launch hrn session: {e}"))?;
 
         let prompt_dur = wait_until(Duration::from_secs(25), || {
             let s = pane.screen_text();
@@ -516,16 +526,13 @@ async fn bench_live_conpty_cold_startup_and_typing() -> Result<(), String> {
             measure_live_tui_typing(&env, &pane).await?;
         }
 
-        // Detach cleanly via Ctrl+b d so Drop's `mux stop` is fast.
-        let _ = pane.write_input(b"\x02d");
+        // Detach cleanly via Ctrl+b q so Drop's `mux stop` is fast.
+        let _ = pane.write_input(b"\x02q");
         let _ = tokio::time::timeout(Duration::from_secs(5), pane.wait()).await;
     }
 
     report_latency_ms("Cold bare `hrn` -> run.json (daemon boot)", &mut t_daemon);
-    report_latency_ms(
-        "Cold bare `hrn` -> 1st TUI frame (SPACES+PTY)",
-        &mut t_frame,
-    );
+    report_latency_ms("Cold bare `hrn` -> 1st TUI frame (MONITOR)", &mut t_frame);
     report_latency_ms("Cold bare `hrn` -> hrn prompt + [IDLE]", &mut t_prompt);
     Ok(())
 }

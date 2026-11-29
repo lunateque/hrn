@@ -321,26 +321,86 @@ pub(crate) enum MuxCommand {
         /// Tab index, id, `conductor`, or unique prefix.
         tab: String,
     },
-    /// Spawn or return the opt-in Tab `#0` Conductor (`HRN_HUB_ADMIN=1`).
-    Conductor {
-        /// Agent driver for Tab `#0` (`hrn`, `claude`, `codex`, `agy`).
-        #[arg(long, default_value = "hrn")]
-        driver: String,
-        /// Working directory for the Conductor (default: current directory).
+    /// Spawn or attach the L3 Global Director (Tab `#0`, `HRN_HUB_ADMIN=1`, all workspaces).
+    #[command(visible_alias = "conductor")]
+    Director {
+        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.director].driver`.
+        #[arg(long)]
+        driver: Option<String>,
+        /// Working directory for the Global Director (default: current directory).
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
-        /// Optional model alias or override.
+        /// Optional model alias or override (defaults to `[mux.director].model`).
         #[arg(long)]
         model: Option<String>,
-        /// Optional initial prompt for the Conductor.
+        /// Optional initial prompt for the Director.
         #[arg(long)]
         prompt: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
+    /// Spawn or return a workspace-scoped L2 Sub-director (`HRN_WS_TOKEN`, isolated to one workspace).
+    #[command(visible_aliases = ["sub-director", "sd"])]
+    Subdirector {
+        /// Target workspace id, index, or name (default: match/create by `--cwd` or current dir).
+        #[arg(long, value_name = "WS")]
+        workspace: Option<String>,
+        /// Working directory if creating/matching a workspace (default: workspace dir or cwd).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.subdirector].driver`.
+        #[arg(long)]
+        driver: Option<String>,
+        /// Optional model alias or override (defaults to `[mux.subdirector].model`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt for the Sub-director.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or update the persistent `[mux]` daemon configuration.
+    Config(Box<MuxConfigArgs>),
     /// Gracefully shut down the local `hrn` daemon and all active tabs.
     Stop,
+}
+
+/// Arguments of `hrn mux config`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxConfigArgs {
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Landing view on bare `hrn` (`monitor`, `director`, or `last_session`).
+    #[arg(long)]
+    pub(crate) startup: Option<String>,
+    /// Default agent driver for the Global Director (`hrn`, `claude`, `codex`, `agy`).
+    #[arg(long)]
+    pub(crate) director_driver: Option<String>,
+    /// Optional model override for the Global Director (pass `""` to clear).
+    #[arg(long)]
+    pub(crate) director_model: Option<String>,
+    /// Auto-start the Global Director when the daemon boots (`true`/`false`).
+    #[arg(long)]
+    pub(crate) director_auto_start: Option<bool>,
+    /// Default agent driver for workspace Sub-directors (`hrn`, `claude`, `codex`, `agy`).
+    #[arg(long)]
+    pub(crate) subdirector_driver: Option<String>,
+    /// Optional model override for workspace Sub-directors (pass `""` to clear).
+    #[arg(long)]
+    pub(crate) subdirector_model: Option<String>,
+    /// Auto-start a Sub-director for each workspace when the daemon boots (`true`/`false`).
+    #[arg(long)]
+    pub(crate) subdirector_auto_start: Option<bool>,
+    /// Default agent driver for new Main Agent sessions (`hrn`, `claude`, `codex`, `agy`, `shell`).
+    #[arg(long)]
+    pub(crate) default_driver: Option<String>,
+    /// Persist workspace definitions across daemon restarts (`true`/`false`).
+    #[arg(long)]
+    pub(crate) persist_workspaces: Option<bool>,
 }
 
 /// `hrn mux ws <command>`: create, list, rename, and close project workspaces.

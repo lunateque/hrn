@@ -7,9 +7,9 @@ use crate::http_util::{
     json_error, json_ok, read_json, sse_stream_response, upgrade_websocket,
 };
 use crate::mux_protocol::{
-    CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxPtyAttachment,
-    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
+    CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxConfigDto,
+    MuxPtyAttachment, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
+    RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -169,6 +169,158 @@ pub(crate) async fn handle_tab_sub_request(
     }
 }
 
+/// Handle L2 workspace-scoped `/v1/ws/{ws_id}/*` routes for Workspace Sub-directors.
+///
+/// Accepts EITHER the daemon admin token OR `ws_id`'s exact `HRN_WS_TOKEN`. Any token for a
+/// different workspace (or a tab token) is rejected with `403 Forbidden`, enforcing strict
+/// per-workspace isolation.
+pub(crate) async fn handle_workspace_scoped_request(
+    mux: &Arc<dyn MuxBackend>,
+    admin_token: &str,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let Some(&ws_id) = segs.get(2) else {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::NOT_FOUND,
+            "missing workspace id",
+        );
+    };
+    let Some(token) = extract_bearer(req.headers().get(header::AUTHORIZATION)) else {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::UNAUTHORIZED,
+            "missing workspace bearer token",
+        );
+    };
+    let authorized =
+        ct_eq(token.as_bytes(), admin_token.as_bytes()) || mux.verify_workspace_token(ws_id, token);
+    if !authorized {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::FORBIDDEN,
+            "workspace token is not authorized for this workspace",
+        );
+    }
+    route_workspace_scoped(mux, ws_id, method, segs, req).await
+}
+
+async fn route_workspace_scoped(
+    mux: &Arc<dyn MuxBackend>,
+    ws_id: &str,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match (method, segs) {
+        (&Method::GET, ["v1", "ws", _, "tabs"]) => {
+            match mux.list_workspace_tabs(ws_id.to_owned()).await {
+                Ok(tabs) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tabs),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        (&Method::GET, ["v1", "ws", _, "tabs", tid]) => {
+            match mux
+                .get_workspace_tab(ws_id.to_owned(), (*tid).to_owned())
+                .await
+            {
+                Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        (&Method::POST, ["v1", "ws", _, "tabs"]) => {
+            match read_json::<CreateTabRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.create_workspace_tab(ws_id.to_owned(), body).await {
+                    Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::CREATED, &tab),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "ws", _, "tabs", tid, "prompt"]) => {
+            match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux
+                    .send_workspace_prompt(ws_id.to_owned(), (*tid).to_owned(), body)
+                    .await
+                {
+                    Ok(()) => json_ok(
+                        LOOPBACK_PROFILE,
+                        StatusCode::ACCEPTED,
+                        &OkResponse { ok: true },
+                    ),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "ws", _, "tabs", tid, "rename"]) => {
+            match read_json::<RenameTabRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux
+                    .rename_workspace_tab(ws_id.to_owned(), (*tid).to_owned(), body.title)
+                    .await
+                {
+                    Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "ws", _, "tabs", tid, "close"])
+        | (&Method::DELETE, ["v1", "ws", _, "tabs", tid]) => {
+            match mux
+                .close_workspace_tab(ws_id.to_owned(), (*tid).to_owned())
+                .await
+            {
+                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        (&Method::GET, ["v1", "ws", _, "panes", pane_id, "snapshot"]) => {
+            match mux
+                .workspace_pane_snapshot(ws_id.to_owned(), (*pane_id).to_owned())
+                .await
+            {
+                Ok(snap) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &snap),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        _ => json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::NOT_FOUND,
+            "unknown workspace-scoped mux route",
+        ),
+    }
+}
+
+async fn handle_mux_config_request(
+    mux: &Arc<dyn MuxBackend>,
+    method: &Method,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match *method {
+        Method::GET => match mux.get_mux_config().await {
+            Ok(cfg) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &cfg),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Method::PUT | Method::POST => {
+            match read_json::<MuxConfigDto>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.update_mux_config(body).await {
+                    Ok(saved) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &saved),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        _ => json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "use GET or PUT on /v1/mux/config",
+        ),
+    }
+}
+
 async fn handle_mux_workspace_request(
     mux: &Arc<dyn MuxBackend>,
     method: &Method,
@@ -276,6 +428,9 @@ pub(crate) async fn handle_mux_admin_request(
     segs: &[&str],
     req: Request<Incoming>,
 ) -> Response<RespBody> {
+    if matches!(segs, ["v1", "mux", "config"]) {
+        return handle_mux_config_request(mux, method, req).await;
+    }
     if matches!(segs, ["v1", "mux", "workspaces", ..]) {
         return handle_mux_workspace_request(mux, method, segs, req).await;
     }

@@ -106,9 +106,10 @@ pub(crate) async fn worktree_command(command: WorktreeCommand) -> Result {
 pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand) -> Result {
     match command {
         RemoteCommand::Serve { listen } => {
-            let (cfg, ..) = wiring::load_config_with_discovery(overlays).await?;
+            let (cfg, _, _, global, _) = wiring::load_config_with_discovery(overlays).await?;
             remote::serve(
                 &cfg,
+                Some(global),
                 &database_location()?,
                 &run_file_location()?,
                 &host_key_location()?,

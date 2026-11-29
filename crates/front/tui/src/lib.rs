@@ -45,7 +45,9 @@ mod modelhub_ops;
 mod mux;
 mod mux_draw;
 mod mux_draw_modals;
+mod mux_draw_monitor;
 mod mux_keys;
+mod mux_modals_state;
 #[cfg(test)]
 mod mux_perf_bench;
 mod mux_state;

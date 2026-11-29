@@ -8,17 +8,26 @@ use hrn_edge_ipc::{
     read_run_file,
 };
 use hrn_kernel::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `hrn remote serve [--listen 127.0.0.1:PORT]`: start the loopback daemon for SSH tunneling.
 pub(crate) async fn serve(
     cfg: &Config,
+    config_path: Option<PathBuf>,
     db_path: &Path,
     run_file_path: &Path,
     host_key_path: &Path,
     listen: &str,
 ) -> Result<()> {
-    daemon::run_daemon(cfg, db_path, run_file_path, host_key_path, listen).await
+    daemon::run_daemon(
+        cfg,
+        config_path,
+        db_path,
+        run_file_path,
+        host_key_path,
+        listen,
+    )
+    .await
 }
 
 /// `hrn remote host-key`: print this host's persistent `SHA256:<hex>` daemon fingerprint.

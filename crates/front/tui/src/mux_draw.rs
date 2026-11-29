@@ -3,9 +3,10 @@
 //! mouse hit-test map, and slim footer.
 
 use crate::mux_draw_modals::draw_modal;
+use crate::mux_draw_monitor::{MonitorHitTarget, draw_monitor_dashboard};
 use crate::mux_state::{MuxAppState, MuxMode, NavEntry, SIDEBAR_COMPACT_WIDTH, SidebarView};
 use crate::mux_theme::{MuxPalette, clip_chars, driver_tag, tab_status_label};
-use hrn_edge_ipc::{SubagentPaneDto, SubagentTier, TabDto, TabStatus, WorkspaceDto};
+use hrn_edge_ipc::{SubagentPaneDto, SubagentTier, TabDto, TabRole, TabStatus, WorkspaceDto};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,13 +17,13 @@ use std::borrow::Cow;
 const SPACES_BUF: &str = "                                                                                                                                ";
 const HLINE_BUF: &str = "────────────────────────────────────────────────────────────────";
 
-fn pad_spaces(count: usize) -> Cow<'static, str> {
+pub(crate) fn pad_spaces(count: usize) -> Cow<'static, str> {
     SPACES_BUF
         .get(..count)
         .map_or_else(|| Cow::Owned(" ".repeat(count)), Cow::Borrowed)
 }
 
-fn hline_rule(count: usize) -> Cow<'static, str> {
+pub(crate) fn hline_rule(count: usize) -> Cow<'static, str> {
     HLINE_BUF
         .get(..count.saturating_mul(3))
         .map_or_else(|| Cow::Owned("─".repeat(count)), Cow::Borrowed)
@@ -31,25 +32,39 @@ fn hline_rule(count: usize) -> Cow<'static, str> {
 /// Interactive hit-test rectangles recorded during [`draw`] for mouse click navigation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MuxHitMap {
+    pub(crate) monitor_rect: Option<Rect>,
+    pub(crate) director_rect: Option<Rect>,
+    pub(crate) subdirector_rect: Option<(Rect, String)>,
     pub(crate) spaces_add_rect: Option<Rect>,
     pub(crate) workspace_rects: Vec<(Rect, String)>,
     pub(crate) tab_sidebar_rects: Vec<(Rect, NavEntry)>,
-    pub(crate) conductor_rect: Option<Rect>,
+    pub(crate) config_btn_rect: Option<Rect>,
+    pub(crate) help_btn_rect: Option<Rect>,
+    pub(crate) quit_btn_rect: Option<Rect>,
+    pub(crate) monitor_pill_rect: Option<Rect>,
     pub(crate) tab_bar_rects: Vec<(Rect, String)>,
     pub(crate) tab_bar_add_rect: Option<Rect>,
     pub(crate) mode_pill_rect: Option<Rect>,
+    pub(crate) monitor_hits: Vec<(Rect, MonitorHitTarget)>,
     pub(crate) main_pane_rect: Rect,
 }
 
 impl MuxHitMap {
     pub(crate) fn clear(&mut self) {
+        self.monitor_rect = None;
+        self.director_rect = None;
+        self.subdirector_rect = None;
         self.spaces_add_rect = None;
         self.workspace_rects.clear();
         self.tab_sidebar_rects.clear();
-        self.conductor_rect = None;
+        self.config_btn_rect = None;
+        self.help_btn_rect = None;
+        self.quit_btn_rect = None;
+        self.monitor_pill_rect = None;
         self.tab_bar_rects.clear();
         self.tab_bar_add_rect = None;
         self.mode_pill_rect = None;
+        self.monitor_hits.clear();
         self.main_pane_rect = Rect::default();
     }
 }
@@ -105,7 +120,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
     hit_map.main_pane_rect = main_area;
 
     draw_tab_bar(frame, tab_bar_area, state, &mut hit_map, pal);
-    draw_main_pane(frame, main_area, state, pal);
+    draw_main_pane(frame, main_area, state, &mut hit_map, pal);
     draw_footer(frame, footer_area, state, pal);
 
     if let Some(modal) = &state.modal {
@@ -143,17 +158,17 @@ fn draw_full_sidebar(
         return;
     }
 
-    // Reserve bottom 2 rows for divider + pinned Tab #0 Conductor.
+    // Reserve bottom 2 rows for divider + pinned utility bar (`[c]Cfg [?]Help [q]Quit`).
     let top_h = inner.height.saturating_sub(2);
     let top_area = Rect::new(inner.x, inner.y, inner.width, top_h);
     let bottom_area = Rect::new(inner.x, inner.y.saturating_add(top_h), inner.width, 2);
 
-    let y = draw_sidebar_brand_and_spaces(frame, top_area, state, hit_map, pal);
+    let y = draw_sidebar_control_and_spaces(frame, top_area, state, hit_map, pal);
     draw_sidebar_sessions(frame, top_area, y, state, hit_map, pal);
-    draw_conductor_pin(frame, bottom_area, state, hit_map, pal);
+    draw_sidebar_utility_bar(frame, bottom_area, hit_map, pal);
 }
 
-fn draw_sidebar_brand_and_spaces(
+fn draw_sidebar_control_and_spaces(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &MuxAppState,
@@ -193,17 +208,56 @@ fn draw_sidebar_brand_and_spaces(
         pal.panel_bg,
     );
     y = y.saturating_add(1);
+    if y < y_end {
+        let mon_rect = Rect::new(area.x, y, area.width, 1);
+        draw_sidebar_monitor_row(frame, mon_rect, state, pal);
+        hit_map.monitor_rect = Some(mon_rect);
+        y = y.saturating_add(1);
+    }
+    if y < y_end {
+        let dir_rect = Rect::new(area.x, y, area.width, 1);
+        draw_sidebar_director_row(frame, dir_rect, state, pal);
+        hit_map.director_rect = Some(dir_rect);
+        y = y.saturating_add(1);
+    }
+    if y < y_end {
+        render_row(
+            frame,
+            Rect::new(area.x, y, area.width, 1),
+            Line::from(vec![
+                Span::styled(" ", Style::default().bg(pal.panel_bg)),
+                Span::styled(
+                    hline_rule(w.saturating_sub(2)),
+                    Style::default().fg(pal.border).bg(pal.panel_bg),
+                ),
+            ]),
+            pal.panel_bg,
+        );
+        y = y.saturating_add(1);
+    }
+    draw_sidebar_workspaces_block(frame, area, y, state, hit_map, pal)
+}
+
+fn draw_sidebar_workspaces_block(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut y: u16,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
+    pal: &MuxPalette,
+) -> u16 {
+    let y_end = area.y.saturating_add(area.height);
     if y >= y_end {
         return y;
     }
-
-    let spaces_pad = w.saturating_sub(11);
+    let w = usize::from(area.width);
+    let spaces_pad = w.saturating_sub(15);
     render_row(
         frame,
         Rect::new(area.x, y, area.width, 1),
         Line::from(vec![
             Span::styled(
-                " SPACES",
+                " WORKSPACES",
                 Style::default()
                     .fg(pal.muted)
                     .bg(pal.panel_bg)
@@ -251,6 +305,112 @@ fn draw_sidebar_brand_and_spaces(
         y = y.saturating_add(2);
     }
     y
+}
+
+fn draw_sidebar_monitor_row(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    state: &MuxAppState,
+    pal: &MuxPalette,
+) {
+    let is_selected = state.is_monitor_selected();
+    let bg = if is_selected {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
+    let bar = if is_selected {
+        Span::styled("▎", Style::default().fg(pal.accent).bg(bg))
+    } else {
+        Span::styled(" ", Style::default().bg(bg))
+    };
+    let label = "◉ Monitor";
+    let key = "[m]";
+    let pad = usize::from(rect.width).saturating_sub(2 + label.chars().count() + key.len() + 1);
+    render_row(
+        frame,
+        rect,
+        Line::from(vec![
+            bar,
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if is_selected { pal.text } else { pal.subtext })
+                    .bg(bg)
+                    .add_modifier(if is_selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
+            Span::styled(key, Style::default().fg(pal.muted).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+        ]),
+        bg,
+    );
+}
+
+fn draw_sidebar_director_row(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    state: &MuxAppState,
+    pal: &MuxPalette,
+) {
+    let director = state.director_tab();
+    let is_displayed =
+        director.is_some_and(|d| state.displayed_tab().is_some_and(|cur| cur.id == d.id));
+    let is_cursor =
+        state.mode == MuxMode::Nav && matches!(state.selected_entry(), Some(NavEntry::Director));
+    let bg = if is_cursor || is_displayed {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
+    let bar = if is_displayed {
+        Span::styled("▎", Style::default().fg(pal.warning).bg(bg))
+    } else if is_cursor {
+        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
+    } else {
+        Span::styled(" ", Style::default().bg(bg))
+    };
+    let (dot, dot_color, suffix) = match director {
+        Some(tab) => {
+            let (g, c) = pal.tab_status_style(tab.status);
+            (g, c, driver_tag(tab.driver))
+        }
+        None => ("○", pal.muted, "[d]"),
+    };
+    let label = "★ Director";
+    let pad = usize::from(rect.width).saturating_sub(3 + label.chars().count() + suffix.len() + 1);
+    render_row(
+        frame,
+        rect,
+        Line::from(vec![
+            bar,
+            Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if director.is_some() || is_cursor {
+                        pal.warning
+                    } else {
+                        pal.muted
+                    })
+                    .bg(bg)
+                    .add_modifier(if is_displayed || is_cursor {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
+            Span::styled(suffix, Style::default().fg(pal.muted).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+        ]),
+        bg,
+    );
 }
 
 fn draw_sidebar_sessions(
@@ -304,14 +464,23 @@ fn draw_sidebar_sessions(
         y = y.saturating_add(1);
     }
 
-    let ws_tabs = state.active_workspace_tabs();
+    if let Some(ws_id) = state.active_workspace_id.as_deref()
+        && y < y_end
+    {
+        let sd_rect = Rect::new(area.x, y, area.width, 1);
+        draw_sidebar_subdirector_row(frame, sd_rect, ws_id, state, pal);
+        hit_map.subdirector_rect = Some((sd_rect, ws_id.to_owned()));
+        y = y.saturating_add(1);
+    }
+
+    let ws_tabs = state.active_workspace_sessions();
     if ws_tabs.is_empty() {
         if y < y_end {
             render_row(
                 frame,
                 Rect::new(area.x, y, area.width, 1),
                 Line::styled(
-                    "  [a] hrn  [t] shell",
+                    "  [a] session  [t] shell",
                     Style::default().fg(pal.muted).bg(pal.panel_bg),
                 ),
                 pal.panel_bg,
@@ -353,6 +522,71 @@ fn draw_sidebar_sessions(
     }
 }
 
+fn draw_sidebar_subdirector_row(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    ws_id: &str,
+    state: &MuxAppState,
+    pal: &MuxPalette,
+) {
+    let subdirector = state.workspace_subdirector(ws_id);
+    let is_displayed =
+        subdirector.is_some_and(|sd| state.displayed_tab().is_some_and(|cur| cur.id == sd.id));
+    let is_cursor = state.mode == MuxMode::Nav
+        && matches!(
+            state.selected_entry(),
+            Some(NavEntry::Subdirector { workspace_id }) if workspace_id == ws_id
+        );
+    let bg = if is_cursor || is_displayed {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
+    let bar = if is_displayed {
+        Span::styled("▎", Style::default().fg(pal.info).bg(bg))
+    } else if is_cursor {
+        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
+    } else {
+        Span::styled(" ", Style::default().bg(bg))
+    };
+    let (dot, dot_color, suffix) = match subdirector {
+        Some(tab) => {
+            let (g, c) = pal.tab_status_style(tab.status);
+            (g, c, driver_tag(tab.driver))
+        }
+        None => ("○", pal.muted, "[s]"),
+    };
+    let label = "◆ Sub-dir";
+    let pad = usize::from(rect.width).saturating_sub(3 + label.chars().count() + suffix.len() + 1);
+    render_row(
+        frame,
+        rect,
+        Line::from(vec![
+            bar,
+            Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if subdirector.is_some() || is_cursor {
+                        pal.info
+                    } else {
+                        pal.muted
+                    })
+                    .bg(bg)
+                    .add_modifier(if is_displayed || is_cursor {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
+            Span::styled(suffix, Style::default().fg(pal.muted).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+        ]),
+        bg,
+    );
+}
+
 fn draw_workspace_item(
     frame: &mut Frame<'_>,
     rect: Rect,
@@ -360,7 +594,8 @@ fn draw_workspace_item(
     state: &MuxAppState,
     pal: &MuxPalette,
 ) {
-    let ws_tabs = state.workspace_tabs(&ws.id);
+    let ws_tabs = state.workspace_all_tabs(&ws.id);
+    let sess_count = state.workspace_sessions(&ws.id).len();
     let is_active = state.active_workspace_id.as_deref() == Some(ws.id.as_str());
     let is_cursor = state.mode == MuxMode::Nav
         && matches!(
@@ -381,7 +616,7 @@ fn draw_workspace_item(
     };
 
     let (glyph, dot_color) = pal.workspace_rollup(&ws_tabs);
-    let count_str = format!("{}", ws_tabs.len());
+    let count_str = format!("{sess_count}");
     let w = usize::from(rect.width);
     let max_name = w.saturating_sub(5 + count_str.len());
     let name = clip_chars(&ws.name, max_name);
@@ -542,10 +777,9 @@ fn draw_sidebar_sub_row(
     );
 }
 
-fn draw_conductor_pin(
+fn draw_sidebar_utility_bar(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &MuxAppState,
     hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) {
@@ -566,62 +800,25 @@ fn draw_conductor_pin(
         pal.panel_bg,
     );
 
-    let row_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-    hit_map.conductor_rect = Some(row_rect);
-
-    let conductor = state.conductor_tab();
-    let is_displayed =
-        conductor.is_some_and(|c| state.displayed_tab().is_some_and(|d| d.id == c.id));
-    let is_cursor =
-        state.mode == MuxMode::Nav && matches!(state.selected_entry(), Some(NavEntry::Conductor));
-    let bg = if is_cursor || is_displayed {
-        pal.active_bg
-    } else {
-        pal.panel_bg
-    };
-    let bar = if is_displayed {
-        Span::styled("▎", Style::default().fg(pal.warning).bg(bg))
-    } else if is_cursor {
-        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
-    } else {
-        Span::styled(" ", Style::default().bg(bg))
-    };
-    let (dot, dot_color, suffix) = match conductor {
-        Some(tab) => {
-            let (g, c) = pal.tab_status_style(tab.status);
-            (g, c, driver_tag(tab.driver))
-        }
-        None => ("○", pal.muted, "0"),
-    };
-    let label = "★ #0 Дирижёр";
-    let pad = w.saturating_sub(3 + label.chars().count() + suffix.len() + 1);
+    let y = area.y.saturating_add(1);
+    let row_rect = Rect::new(area.x, y, area.width, 1);
     render_row(
         frame,
         row_rect,
         Line::from(vec![
-            bar,
-            Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(if conductor.is_some() || is_cursor {
-                        pal.warning
-                    } else {
-                        pal.muted
-                    })
-                    .bg(bg)
-                    .add_modifier(if is_displayed || is_cursor {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ),
-            Span::styled(pad_spaces(pad), Style::default().bg(bg)),
-            Span::styled(suffix, Style::default().fg(pal.muted).bg(bg)),
-            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(" ", Style::default().bg(pal.panel_bg)),
+            Span::styled("[c]", Style::default().fg(pal.accent).bg(pal.panel_bg)),
+            Span::styled("Cfg ", Style::default().fg(pal.muted).bg(pal.panel_bg)),
+            Span::styled("[?]", Style::default().fg(pal.accent).bg(pal.panel_bg)),
+            Span::styled("Help ", Style::default().fg(pal.muted).bg(pal.panel_bg)),
+            Span::styled("[q]", Style::default().fg(pal.accent).bg(pal.panel_bg)),
+            Span::styled("Quit", Style::default().fg(pal.muted).bg(pal.panel_bg)),
         ]),
-        bg,
+        pal.panel_bg,
     );
+    hit_map.config_btn_rect = Some(Rect::new(area.x.saturating_add(1), y, 6, 1));
+    hit_map.help_btn_rect = Some(Rect::new(area.x.saturating_add(8), y, 7, 1));
+    hit_map.quit_btn_rect = Some(Rect::new(area.x.saturating_add(16), y, 7, 1));
 }
 
 fn draw_compact_sidebar(
@@ -641,24 +838,40 @@ fn draw_compact_sidebar(
         .style(Style::default().bg(pal.panel_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.width < 2 || inner.height < 3 {
+    if inner.width < 2 || inner.height < 4 {
         return;
     }
 
+    let mon_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    hit_map.monitor_rect = Some(mon_rect);
+    let mon_bg = if state.is_monitor_selected() {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
     render_row(
         frame,
-        Rect::new(inner.x, inner.y, inner.width, 1),
+        mon_rect,
         Line::styled(
-            " ◈",
+            " ◉",
             Style::default()
                 .fg(pal.text)
-                .bg(pal.panel_bg)
+                .bg(mon_bg)
                 .add_modifier(Modifier::BOLD),
         ),
+        mon_bg,
+    );
+
+    let dir_rect = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1);
+    hit_map.director_rect = Some(dir_rect);
+    render_row(
+        frame,
+        dir_rect,
+        Line::styled(" ★", Style::default().fg(pal.warning).bg(pal.panel_bg)),
         pal.panel_bg,
     );
 
-    let mut y = inner.y.saturating_add(2);
+    let mut y = inner.y.saturating_add(3);
     let y_limit = inner.y.saturating_add(inner.height.saturating_sub(1));
     for (idx, ws) in state.workspaces.iter().enumerate() {
         if y >= y_limit {
@@ -670,7 +883,7 @@ fn draw_compact_sidebar(
         } else {
             pal.panel_bg
         };
-        let (dot, color) = pal.workspace_rollup(&state.workspace_tabs(&ws.id));
+        let (dot, color) = pal.workspace_rollup(&state.workspace_all_tabs(&ws.id));
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
         render_row(
             frame,
@@ -689,12 +902,12 @@ fn draw_compact_sidebar(
         y = y.saturating_add(1);
     }
 
-    let cond_rect = Rect::new(inner.x, y_limit, inner.width, 1);
-    hit_map.conductor_rect = Some(cond_rect);
+    let cfg_rect = Rect::new(inner.x, y_limit, inner.width, 1);
+    hit_map.config_btn_rect = Some(cfg_rect);
     render_row(
         frame,
-        cond_rect,
-        Line::styled(" ★", Style::default().fg(pal.warning).bg(pal.panel_bg)),
+        cfg_rect,
+        Line::styled(" c", Style::default().fg(pal.muted).bg(pal.panel_bg)),
         pal.panel_bg,
     );
 }
@@ -714,62 +927,78 @@ fn draw_tab_bar(
     let right_x = draw_tab_bar_status_and_pill(frame, area, state, hit_map, pal);
     let mut x = area.x;
     let max_x = right_x.saturating_sub(1);
-    let displayed_id = state.displayed_tab().map(|t| t.id.as_str());
 
-    let mut chips: Vec<&TabDto> = state.active_workspace_tabs();
-    if let Some(cond) = state.conductor_tab()
-        && displayed_id == Some(cond.id.as_str())
-    {
-        chips.insert(0, cond);
-    }
-
-    for (pos, tab) in chips.iter().enumerate() {
-        let is_active = displayed_id == Some(tab.id.as_str());
-        let (dot, dot_color) = pal.tab_status_style(tab.status);
-        let title = clip_chars(&tab.title, 16);
-        let badge = tab.driver.badge();
-        let num: Cow<'static, str> = if tab.is_conductor {
-            Cow::Borrowed("★#0")
-        } else {
-            Cow::Owned(format!("{}", pos + 1))
-        };
-        let bg = if is_active {
-            pal.active_bg
-        } else {
-            pal.panel_bg
-        };
-        let fg = if is_active { pal.text } else { pal.muted };
-        let chip_chars = 3 + num.chars().count() + 1 + title.chars().count() + 2 + badge.len() + 2;
-        let chip_w = u16::try_from(chip_chars).unwrap_or(20);
-        if x.saturating_add(chip_w) > max_x {
-            break;
-        }
-        let chip_rect = Rect::new(x, area.y, chip_w, 1);
+    if state.is_monitor_selected() {
+        let banner = " ◉ Monitor  ·  Director (L3) → Sub-director (L2) → Session (L1) → Task (L0)";
+        let avail = usize::from(max_x.saturating_sub(x));
         render_row(
             frame,
-            chip_rect,
-            Line::from(vec![
-                Span::styled(
-                    if is_active { "▎" } else { " " },
-                    Style::default().fg(pal.accent).bg(bg),
-                ),
-                Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
-                Span::styled(
-                    format!("{num} {title} "),
-                    Style::default().fg(fg).bg(bg).add_modifier(if is_active {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ),
-                Span::styled(
-                    format!("[{badge}] "),
-                    Style::default().fg(pal.driver_color(tab.driver)).bg(bg),
-                ),
-            ]),
-            bg,
+            Rect::new(x, area.y, max_x.saturating_sub(x), 1),
+            Line::styled(
+                clip_chars(banner, avail),
+                Style::default().fg(pal.muted).bg(pal.panel_bg),
+            ),
+            pal.panel_bg,
         );
-        hit_map.tab_bar_rects.push((chip_rect, tab.id.clone()));
+        return;
+    }
+
+    // Leftmost clickable breadcrumb returning to the Daemon Monitor Dashboard.
+    let mon_label = if area.width >= 76 {
+        " [m] Monitor "
+    } else {
+        " [m] "
+    };
+    let mon_w = u16::try_from(mon_label.chars().count()).unwrap_or(5);
+    if x.saturating_add(mon_w) <= max_x {
+        let mon_rect = Rect::new(x, area.y, mon_w, 1);
+        render_row(
+            frame,
+            mon_rect,
+            Line::styled(
+                mon_label,
+                Style::default()
+                    .fg(pal.muted)
+                    .bg(pal.panel_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            pal.panel_bg,
+        );
+        hit_map.monitor_pill_rect = Some(mon_rect);
+        x = x.saturating_add(mon_w);
+    }
+
+    let displayed_id = state.displayed_tab().map(|t| t.id.as_str());
+    let mut chips: Vec<(Cow<'static, str>, &TabDto)> = Vec::new();
+    if let Some(dir) = state.director_tab()
+        && displayed_id == Some(dir.id.as_str())
+    {
+        chips.push((Cow::Borrowed("★"), dir));
+    } else {
+        if let Some(ws_id) = state.active_workspace_id.as_deref()
+            && let Some(sd) = state.workspace_subdirector(ws_id)
+        {
+            chips.push((Cow::Borrowed("◆"), sd));
+        }
+        for (pos, tab) in state.active_workspace_sessions().into_iter().enumerate() {
+            chips.push((Cow::Owned(format!("{}", pos + 1)), tab));
+        }
+    }
+
+    for (num, tab) in chips {
+        let Some(chip_w) = draw_tab_bar_chip(
+            frame,
+            x,
+            area.y,
+            max_x,
+            &num,
+            tab,
+            displayed_id == Some(tab.id.as_str()),
+            hit_map,
+            pal,
+        ) else {
+            break;
+        };
         x = x.saturating_add(chip_w);
     }
 
@@ -791,6 +1020,66 @@ fn draw_tab_bar(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal tab-bar chip renderer")]
+fn draw_tab_bar_chip(
+    frame: &mut Frame<'_>,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    num: &str,
+    tab: &TabDto,
+    is_active: bool,
+    hit_map: &mut MuxHitMap,
+    pal: &MuxPalette,
+) -> Option<u16> {
+    let (dot, dot_color) = pal.tab_status_style(tab.status);
+    let title = clip_chars(&tab.title, 16);
+    let badge = tab.driver.badge();
+    let bg = if is_active {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
+    let fg = match tab.effective_role() {
+        TabRole::Director if is_active => pal.warning,
+        TabRole::Subdirector if is_active => pal.info,
+        _ if is_active => pal.text,
+        _ => pal.muted,
+    };
+    let chip_chars = 3 + num.chars().count() + 1 + title.chars().count() + 2 + badge.len() + 2;
+    let chip_w = u16::try_from(chip_chars).unwrap_or(20);
+    if x.saturating_add(chip_w) > max_x {
+        return None;
+    }
+    let chip_rect = Rect::new(x, y, chip_w, 1);
+    render_row(
+        frame,
+        chip_rect,
+        Line::from(vec![
+            Span::styled(
+                if is_active { "▎" } else { " " },
+                Style::default().fg(pal.accent).bg(bg),
+            ),
+            Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
+            Span::styled(
+                format!("{num} {title} "),
+                Style::default().fg(fg).bg(bg).add_modifier(if is_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ),
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(pal.driver_color(tab.driver)).bg(bg),
+            ),
+        ]),
+        bg,
+    );
+    hit_map.tab_bar_rects.push((chip_rect, tab.id.clone()));
+    Some(chip_w)
+}
+
 fn draw_tab_bar_status_and_pill(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -798,12 +1087,28 @@ fn draw_tab_bar_status_and_pill(
     hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) -> u16 {
-    let status_chip = state.displayed_tab().map(|t| {
-        let label = tab_status_label(t.status, t.exit_code);
-        let (_, color) = pal.tab_status_style(t.status);
-        (format!(" [{label}] "), color)
+    let wide = area.width >= 78;
+    let status_chip = (!state.is_monitor_selected()).then(|| {
+        state.displayed_tab().map(|t| {
+            let label = tab_status_label(t.status, t.exit_code);
+            let (_, color) = pal.tab_status_style(t.status);
+            (format!(" [{label}] "), color)
+        })
     });
-    let (pill_spans, pill_w) = if state.mode == MuxMode::Attached && state.prefix_active {
+    let status_chip = status_chip.flatten();
+    let (pill_spans, pill_w) = if state.is_monitor_selected() {
+        let label = " ◉ MONITOR ";
+        (
+            vec![Span::styled(
+                label,
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            label.chars().count(),
+        )
+    } else if state.mode == MuxMode::Attached && state.prefix_active {
         let label = " ^B PREFIX ";
         (
             vec![Span::styled(
@@ -816,21 +1121,26 @@ fn draw_tab_bar_status_and_pill(
             label.chars().count(),
         )
     } else if state.mode == MuxMode::Attached {
+        let txt = if wide { "PTY · F12→Nav " } else { "PTY " };
         (
             vec![
                 Span::styled(" ● ", Style::default().fg(pal.success).bg(pal.active_bg)),
                 Span::styled(
-                    "PTY ",
+                    txt,
                     Style::default()
-                        .fg(pal.subtext)
+                        .fg(pal.text)
                         .bg(pal.active_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
-            7,
+            3 + txt.chars().count(),
         )
     } else {
-        let label = " NAV ";
+        let label = if wide && state.active_pane_id.is_some() {
+            " NAV · Enter→PTY "
+        } else {
+            " NAV "
+        };
         (
             vec![Span::styled(
                 label,
@@ -871,7 +1181,17 @@ fn draw_tab_bar_status_and_pill(
     right_x
 }
 
-fn draw_main_pane(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
+fn draw_main_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
+    pal: &MuxPalette,
+) {
+    if state.is_monitor_selected() {
+        draw_monitor_dashboard(frame, area, state, hit_map, pal);
+        return;
+    }
     if state.active_pane_id.is_some() {
         render_vt100_screen(
             frame,
@@ -1056,6 +1376,11 @@ fn draw_subagent_detail(
 }
 
 fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
+    let heading = match state.selected_entry() {
+        Some(NavEntry::Director) => "Global Director (L3) is not running",
+        Some(NavEntry::Subdirector { .. }) => "Workspace Sub-director (L2) is not running",
+        _ => "No open sessions in this workspace",
+    };
     let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
@@ -1063,10 +1388,7 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
                 "  ◈ hrn",
                 Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "  ·  No open sessions in this workspace",
-                Style::default().fg(pal.muted),
-            ),
+            Span::styled(format!("  ·  {heading}"), Style::default().fg(pal.muted)),
         ]),
     ];
 
@@ -1077,7 +1399,7 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
             .map_or_else(String::new, |b| format!("  ⎇ {b}"));
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled("  Space  ", Style::default().fg(pal.muted)),
+            Span::styled("  Workspace  ", Style::default().fg(pal.muted)),
             Span::styled(
                 ws.name.clone(),
                 Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
@@ -1085,7 +1407,7 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
             Span::styled(branch, Style::default().fg(pal.info)),
         ]));
         lines.push(Line::styled(
-            format!("         {}", ws.cwd),
+            format!("             {}", ws.cwd),
             Style::default().fg(pal.muted),
         ));
     }
@@ -1104,19 +1426,24 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
             Span::styled(format!("  {desc}"), Style::default().fg(pal.subtext)),
         ])
     };
-    lines.push(hint("a", "Start a new hrn session in this workspace"));
+    lines.push(hint("m", "Open Daemon Monitor Dashboard"));
+    lines.push(hint(
+        "d",
+        "Start or attach L3 Global Director (all workspaces)",
+    ));
+    lines.push(hint(
+        "s",
+        "Start or attach L2 Workspace Sub-director (scoped)",
+    ));
+    lines.push(hint("a", "Start a new default session in this workspace"));
     lines.push(hint("t", "Open a Shell terminal in this workspace"));
     lines.push(hint(
         "n",
         "Choose session driver (hrn / shell / claude / codex / agy)",
     ));
+    lines.push(hint("c", "Configure daemon drivers, models & auto-start"));
     lines.push(hint("W", "Create a new workspace"));
-    lines.push(hint(
-        "0",
-        "Start Tab #0 Conductor (Дирижёр, HRN_HUB_ADMIN=1)",
-    ));
     lines.push(hint("?", "Show all shortcuts & Ctrl+b prefix commands"));
-    lines.push(hint("q", "Detach TUI (keeps daemon & all sessions alive)"));
 
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(pal.panel_bg)),
@@ -1145,14 +1472,14 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
 
     let pairs: &[(&str, &str)] = if state.mode == MuxMode::Attached && state.prefix_active {
         &[
-            ("a", "hrn"),
+            ("m", "monitor"),
+            ("0/D", "director"),
+            ("s", "sub-dir"),
+            ("a", "session"),
             ("t", "shell"),
             ("c", "new"),
             ("W", "space"),
-            ("1-9", "tab"),
-            ("[/]", "cycle"),
-            ("r", "rename"),
-            ("x", "close"),
+            ("C", "config"),
             ("b", "sidebar"),
             ("d", "detach"),
             ("?", "help"),
@@ -1160,11 +1487,24 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
     } else if state.mode == MuxMode::Attached {
         &[
             ("^B", "prefix"),
-            ("^B a", "hrn"),
+            ("^B m", "monitor"),
+            ("^B a", "session"),
             ("^B t", "shell"),
-            ("^B b", "sidebar"),
             ("F12", "nav"),
             ("^B d", "detach"),
+        ]
+    } else if state.is_monitor_selected() {
+        &[
+            ("d", "director"),
+            ("s", "sub-dir"),
+            ("W", "+space"),
+            ("a", "+session"),
+            ("t", "shell"),
+            ("n", "pick"),
+            ("c", "config"),
+            ("?", "help"),
+            ("q", "detach"),
+            ("Q", "stop"),
         ]
     } else {
         let sidebar_label = match state.sidebar_view {
@@ -1176,17 +1516,18 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
             frame,
             area,
             &[
-                ("a", "hrn"),
-                ("t", "shell"),
-                ("n", "new"),
-                ("W", "space"),
-                ("Enter", "attach"),
-                ("r", "rename"),
+                ("m", "monitor"),
+                ("Enter", "pty"),
+                ("d", "dir"),
+                ("s", "sub"),
+                ("a", "+sess"),
+                ("t", "sh"),
+                ("c", "cfg"),
+                ("r", "ren"),
                 ("x", "close"),
                 ("b", sidebar_label),
                 ("?", "help"),
                 ("q", "detach"),
-                ("Q", "stop"),
             ],
             pal,
         );
@@ -1223,7 +1564,7 @@ fn render_footer_pairs(
     render_row(frame, area, Line::from(spans), pal.panel_bg);
 }
 
-fn render_row(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, bg: Color) {
+pub(crate) fn render_row(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, bg: Color) {
     frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
 }
 

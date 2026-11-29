@@ -8,8 +8,9 @@ use crate::mux::{MuxUiBackend, MuxUiUpdate};
 use crate::mux_draw::{draw, render_vt100_screen};
 use crate::mux_state::MuxAppState;
 use hrn_edge_ipc::{
-    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, SubResultDto,
-    SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabStatus, WorkspaceDto,
+    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto,
+    SubResultDto, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
+    WorkspaceDto,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -20,6 +21,12 @@ use std::time::{Duration, Instant};
 struct NoopBackend;
 
 impl MuxUiBackend for NoopBackend {
+    fn get_config(&self) -> Result<MuxConfigDto, String> {
+        Ok(MuxConfigDto::default())
+    }
+    fn update_config(&self, config: MuxConfigDto) -> Result<MuxConfigDto, String> {
+        Ok(config)
+    }
     fn list_workspaces(&self) -> Result<Vec<WorkspaceDto>, String> {
         Ok(Vec::new())
     }
@@ -150,6 +157,7 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
             },
             cwd: format!("C:/work/project-{}", ((i - 1) % 4) + 1),
             pane_id: format!("pane_tab_{i}"),
+            role: TabRole::Session,
             is_conductor: false,
             status: if i == 1 {
                 TabStatus::Working
@@ -176,7 +184,7 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
 
     state.apply_update(MuxUiUpdate::WorkspacesSnapshot(workspaces), &backend);
     state.apply_update(MuxUiUpdate::TabsSnapshot(tabs), &backend);
-    state.attach_initial_tab();
+    state.attach_most_recent_session(&backend);
 
     let payload = if dense_screen {
         make_dense_ansi_screen(state.pane_cols, state.pane_rows)

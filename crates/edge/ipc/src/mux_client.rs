@@ -4,10 +4,10 @@
 use crate::auth::ct_eq;
 use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
-    CreateTabRequest, CreateWorkspaceRequest, MuxEventEnvelope, PaneSnapshotDto, PtyInputRequest,
-    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, SendPromptRequest,
-    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto,
-    WorkspaceDto,
+    CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto,
+    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SubagentPaneDto, TabDto, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -119,6 +119,110 @@ impl IpcClient {
             .request_json(Method::POST, "/v1/shutdown", Option::<&()>::None)
             .await?;
         Ok(())
+    }
+
+    /// Fetch live daemon `[mux]` configuration (`GET /v1/mux/config`).
+    pub async fn get_mux_config(&self) -> Result<MuxConfigDto> {
+        self.request_json(Method::GET, "/v1/mux/config", Option::<&()>::None)
+            .await
+    }
+
+    /// Persist and apply updated daemon `[mux]` configuration (`PUT /v1/mux/config`).
+    pub async fn update_mux_config(&self, cfg: &MuxConfigDto) -> Result<MuxConfigDto> {
+        self.request_json(Method::PUT, "/v1/mux/config", Some(cfg))
+            .await
+    }
+
+    /// List tabs strictly inside `workspace_id` (`GET /v1/ws/{ws_id}/tabs`).
+    pub async fn ws_list_tabs(&self, workspace_id: &str) -> Result<Vec<TabDto>> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/ws/{workspace_id}/tabs"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Fetch one tab strictly inside `workspace_id` (`GET /v1/ws/{ws_id}/tabs/{tab_id}`).
+    pub async fn ws_get_tab(&self, workspace_id: &str, tab_id: &str) -> Result<TabDto> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/ws/{workspace_id}/tabs/{tab_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Spawn a new L1 session strictly inside `workspace_id` (`POST /v1/ws/{ws_id}/tabs`).
+    pub async fn ws_create_tab(
+        &self,
+        workspace_id: &str,
+        req: &CreateTabRequest,
+    ) -> Result<TabDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Send a prompt to a tab strictly inside `workspace_id`.
+    pub async fn ws_send_tab_prompt(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+        prompt: String,
+    ) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/prompt"),
+                Some(&SendPromptRequest { prompt }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Rename a tab strictly inside `workspace_id`.
+    pub async fn ws_rename_tab(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+        title: String,
+    ) -> Result<TabDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/rename"),
+            Some(&RenameTabRequest { title }),
+        )
+        .await
+    }
+
+    /// Close a tab strictly inside `workspace_id`.
+    pub async fn ws_close_tab(&self, workspace_id: &str, tab_id: &str) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/close"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Capture a snapshot of a pane strictly inside `workspace_id`.
+    pub async fn ws_pane_snapshot(
+        &self,
+        workspace_id: &str,
+        pane_id: &str,
+    ) -> Result<PaneSnapshotDto> {
+        self.request_json(
+            Method::GET,
+            &format!("/v1/ws/{workspace_id}/panes/{pane_id}/snapshot"),
+            Option::<&()>::None,
+        )
+        .await
     }
 
     /// List all `hrn-mux` workspaces (`GET /v1/mux/workspaces`).

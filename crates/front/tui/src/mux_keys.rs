@@ -20,10 +20,18 @@ pub(crate) enum AttachedShortcut {
 /// One-shot action dispatched on the key immediately following `Ctrl+b` in Attached mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefixAction {
+    /// Return to the live Daemon Monitor Dashboard (`m`).
+    Monitor,
+    /// Focus or launch the L3 Global Director (`0` / `D`).
+    Director,
+    /// Focus or launch the active workspace's L2 Sub-director (`s`).
+    Subdirector,
+    /// Open the live Daemon Config modal (`C`).
+    Config,
     /// Open New Session modal (`c` / `n`).
     NewTab,
-    /// Instantly open an `hrn` AI session in the active workspace (`a`).
-    QuickHrn,
+    /// Instantly open a session with the configured default driver (`a`).
+    QuickDefaultAgent,
     /// Instantly open a Shell terminal in the active workspace (`t`).
     QuickShell,
     /// Open New Workspace modal (`W`).
@@ -38,8 +46,6 @@ pub(crate) enum PrefixAction {
     PrevTab,
     /// Switch directly to the 1-based tab within the active workspace (`1`..`9`).
     SwitchWorkspaceTab(usize),
-    /// Focus or launch Tab `#0` Conductor (`0`).
-    Conductor,
     /// Open inline Rename modal for the active tab (`r`).
     RenameActive,
     /// Close the active tab (`x`).
@@ -106,8 +112,12 @@ pub(crate) fn classify_prefix_key(key: KeyEvent) -> PrefixAction {
         return PrefixAction::Cancel;
     }
     match key.code {
+        KeyCode::Char('m' | 'M' | 'ь' | 'Ь') => PrefixAction::Monitor,
+        KeyCode::Char('0' | 'D' | 'В') => PrefixAction::Director,
+        KeyCode::Char('s' | 'ы') => PrefixAction::Subdirector,
+        KeyCode::Char('C' | 'С') => PrefixAction::Config,
         KeyCode::Char('c' | 'n' | 'с' | 'т') => PrefixAction::NewTab,
-        KeyCode::Char('a' | 'ф') => PrefixAction::QuickHrn,
+        KeyCode::Char('a' | 'ф') => PrefixAction::QuickDefaultAgent,
         KeyCode::Char('t' | 'е') => PrefixAction::QuickShell,
         KeyCode::Char('W' | 'Ц') => PrefixAction::NewWorkspace,
         KeyCode::Char('w' | 'ц') => PrefixAction::FocusSpaces,
@@ -115,7 +125,6 @@ pub(crate) fn classify_prefix_key(key: KeyEvent) -> PrefixAction {
         KeyCode::Char('[' | 'h' | 'p' | 'х' | 'р' | 'з') | KeyCode::Left => {
             PrefixAction::PrevTab
         }
-        KeyCode::Char('0') => PrefixAction::Conductor,
         KeyCode::Char(ch @ '1'..='9') => {
             let idx = usize::from(u8::try_from(ch as u32 - '0' as u32).unwrap_or(1));
             PrefixAction::SwitchWorkspaceTab(idx)
@@ -330,12 +339,24 @@ mod tests {
     #[test]
     fn prefix_keys_map_tmux_and_herdr_actions() {
         assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('m'), KeyModifiers::NONE)),
+            PrefixAction::Monitor
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('s'), KeyModifiers::NONE)),
+            PrefixAction::Subdirector
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT)),
+            PrefixAction::Config
+        );
+        assert_eq!(
             classify_prefix_key(key(KeyCode::Char('a'), KeyModifiers::NONE)),
-            PrefixAction::QuickHrn
+            PrefixAction::QuickDefaultAgent
         );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('ф'), KeyModifiers::NONE)),
-            PrefixAction::QuickHrn
+            PrefixAction::QuickDefaultAgent
         );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('t'), KeyModifiers::NONE)),
@@ -367,7 +388,11 @@ mod tests {
         );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('0'), KeyModifiers::NONE)),
-            PrefixAction::Conductor
+            PrefixAction::Director
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT)),
+            PrefixAction::Director
         );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('r'), KeyModifiers::NONE)),
