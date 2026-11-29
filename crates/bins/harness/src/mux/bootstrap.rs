@@ -123,6 +123,13 @@ fn spawn_detached_daemon(log_path: &Path) -> Result<()> {
         if let Some(profile) = active_profile {
             cmd.env("HRN_PROFILE", profile);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // Detach into its own process group so parent PTY/TUI teardown (SIGHUP or
+            // ProcessJob group cleanup) never terminates the background daemon.
+            cmd.process_group(0);
+        }
         cmd.spawn()
             .map_err(|e| HrnError::Io(format!("spawn detached `hrn daemon`: {e}")))?;
         Ok(())

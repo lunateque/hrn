@@ -162,6 +162,8 @@ pub(crate) async fn run_daemon(
     let listen_addr: SocketAddr = listen
         .parse()
         .map_err(|e| HrnError::Config(format!("invalid --listen address `{listen}`: {e}")))?;
+    #[cfg(unix)]
+    let sighup_task = spawn_sighup_ignore();
     let identity = ensure_host_identity(host_key_path)?;
     let token = generate_token()?;
     let store = open_store(db_path, false)?;
@@ -241,6 +243,10 @@ pub(crate) async fn run_daemon(
         _ = shutdown_rx.changed() => {}
     }
     out("\nshutting down hrn daemon...\n");
+    #[cfg(unix)]
+    if let Some(task) = sighup_task {
+        task.abort();
+    }
     autostart_task.abort();
     mcp_task.abort();
     mux.shutdown_all().await;
@@ -250,6 +256,15 @@ pub(crate) async fn run_daemon(
     }
     remove_run_file_if_owned(run_file_path, pid);
     Ok(())
+}
+
+/// Ignore `SIGHUP` on Unix so a detached daemon survives its launching PTY or terminal closing.
+#[cfg(unix)]
+fn spawn_sighup_ignore() -> Option<tokio::task::JoinHandle<()>> {
+    let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok()?;
+    Some(tokio::spawn(
+        async move { while sig.recv().await.is_some() {} },
+    ))
 }
 
 fn spawn_daemon_mcp_warmup(

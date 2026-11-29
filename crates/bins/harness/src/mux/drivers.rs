@@ -526,8 +526,13 @@ pub(crate) fn resolve_native_codex_binary() -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(resolve_on_path("codex")
-            .map_or_else(|| "codex".to_owned(), |p| p.to_string_lossy().into_owned()))
+        if let Some(found) = resolve_on_path("codex") {
+            return Ok(found.to_string_lossy().into_owned());
+        }
+        Err(HrnError::Config(
+            "`codex` binary not found on PATH; install `@openai/codex` or set `HRN_CODEX_BIN`."
+                .to_owned(),
+        ))
     }
 }
 
