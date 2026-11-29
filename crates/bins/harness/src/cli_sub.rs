@@ -251,3 +251,268 @@ pub(crate) enum CompletionShell {
     /// PowerShell (`pwsh` / Windows PowerShell).
     Powershell,
 }
+
+/// `hrn mux <command>`: control the multi-agent `ConPTY` multiplexer daemon.
+#[derive(Debug, Subcommand)]
+pub(crate) enum MuxCommand {
+    /// Manage project workspaces that group terminals and agent tabs.
+    #[command(visible_alias = "workspace")]
+    Ws {
+        #[command(subcommand)]
+        command: MuxWorkspaceCommand,
+    },
+    /// List active top-level mux tabs and their subagent counts.
+    Ls {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a new top-level tab (`claude`, `codex`, `agy`, `hrn`, or `shell`).
+    New {
+        /// Optional positional driver alias (`claude`, `codex`, `agy`, `hrn`, `shell`).
+        #[arg(value_name = "DRIVER")]
+        driver_pos: Option<String>,
+        /// Driver (`claude`, `codex`, `agy`, `hrn`, `shell`).
+        #[arg(long)]
+        driver: Option<String>,
+        /// Working directory for the tab (default: workspace dir or current directory).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Target workspace id, index, or name (default: match/create by `cwd`).
+        #[arg(long, value_name = "WS")]
+        workspace: Option<String>,
+        /// Optional tab title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional model alias or override passed to the agent CLI.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt submitted once the tab is ready.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an existing tab (`1`, `tab_1`, or title).
+    Rename {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// New tab title.
+        title: String,
+    },
+    /// Send a prompt to an existing tab (`#0`/`conductor`, `1`, `tab_1`, or title).
+    Send {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// Prompt text to submit.
+        prompt: String,
+    },
+    /// Capture the current virtual terminal screen of a tab.
+    Screen {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// Emit ANSI SGR escape sequences instead of plain text.
+        #[arg(long)]
+        ansi: bool,
+    },
+    /// Close a tab and terminate its entire `ProcessJob` tree.
+    Close {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+    },
+    /// Spawn or attach the L3 Global Director (Tab `#0`, `HRN_HUB_ADMIN=1`, all workspaces).
+    #[command(visible_alias = "conductor")]
+    Director {
+        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.director].driver`.
+        #[arg(long)]
+        driver: Option<String>,
+        /// Working directory for the Global Director (default: current directory).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Optional model alias or override (defaults to `[mux.director].model`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt for the Director.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn or return a workspace-scoped L2 Sub-director (`HRN_WS_TOKEN`, isolated to one workspace).
+    #[command(visible_aliases = ["sub-director", "sd"])]
+    Subdirector {
+        /// Target workspace id, index, or name (default: match/create by `--cwd` or current dir).
+        #[arg(long, value_name = "WS")]
+        workspace: Option<String>,
+        /// Working directory if creating/matching a workspace (default: workspace dir or cwd).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.subdirector].driver`.
+        #[arg(long)]
+        driver: Option<String>,
+        /// Optional model alias or override (defaults to `[mux.subdirector].model`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional initial prompt for the Sub-director.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or update the persistent `[mux]` daemon configuration.
+    Config(Box<MuxConfigArgs>),
+    /// Gracefully shut down the local `hrn` daemon and all active tabs.
+    Stop,
+}
+
+/// Arguments of `hrn mux config`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxConfigArgs {
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Landing view on bare `hrn` (`monitor`, `director`, or `last_session`).
+    #[arg(long)]
+    pub(crate) startup: Option<String>,
+    /// Default agent driver for the Global Director (`hrn`, `claude`, `codex`, `agy`).
+    #[arg(long)]
+    pub(crate) director_driver: Option<String>,
+    /// Optional model override for the Global Director (pass `""` to clear).
+    #[arg(long)]
+    pub(crate) director_model: Option<String>,
+    /// Auto-start the Global Director when the daemon boots (`true`/`false`).
+    #[arg(long)]
+    pub(crate) director_auto_start: Option<bool>,
+    /// Default agent driver for workspace Sub-directors (`hrn`, `claude`, `codex`, `agy`).
+    #[arg(long)]
+    pub(crate) subdirector_driver: Option<String>,
+    /// Optional model override for workspace Sub-directors (pass `""` to clear).
+    #[arg(long)]
+    pub(crate) subdirector_model: Option<String>,
+    /// Auto-start a Sub-director for each workspace when the daemon boots (`true`/`false`).
+    #[arg(long)]
+    pub(crate) subdirector_auto_start: Option<bool>,
+    /// Default agent driver for new Main Agent sessions (`hrn`, `claude`, `codex`, `agy`, `shell`).
+    #[arg(long)]
+    pub(crate) default_driver: Option<String>,
+    /// Persist workspace definitions across daemon restarts (`true`/`false`).
+    #[arg(long)]
+    pub(crate) persist_workspaces: Option<bool>,
+}
+
+/// `hrn mux ws <command>`: create, list, rename, and close project workspaces.
+#[derive(Debug, Subcommand)]
+pub(crate) enum MuxWorkspaceCommand {
+    /// List workspaces, their git branch, and active tab counts.
+    Ls {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new workspace bound to a directory (default: current directory).
+    New {
+        /// Directory for the workspace (default: current directory).
+        #[arg(value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Display name for the workspace (default: directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an existing workspace.
+    Rename {
+        /// Workspace index, id (`ws_1`), or unique name.
+        workspace: String,
+        /// New display name.
+        name: String,
+    },
+    /// Close a workspace and terminate all of its tabs.
+    Close {
+        /// Workspace index, id (`ws_1`), or unique name.
+        workspace: String,
+    },
+}
+
+/// `hrn sub <command>`: flat (`depth = 1`) leaf subagents scoped horizontally to the calling tab.
+#[derive(Debug, Subcommand)]
+pub(crate) enum SubCommand {
+    /// List leaf subagents owned by the current tab.
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a single flat leaf subagent (Tier A `hrn` in-process or Tier C cross-family `ConPTY`).
+    Spawn {
+        /// Role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+        #[arg(long)]
+        role: String,
+        /// Task prompt for the leaf subagent.
+        #[arg(long)]
+        prompt: String,
+        /// Explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Optional model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
+        #[arg(long)]
+        worktree: bool,
+        /// Restrict Tier A leaf to read-only tools.
+        #[arg(long)]
+        read_only: bool,
+        /// Block until the spawned leaf completes.
+        #[arg(long)]
+        wait: bool,
+        /// Wait timeout in seconds (when `--wait` is set).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn a parallel batch of leaf subagents from a JSON array.
+    Batch {
+        /// Inline JSON array of subagent items (`[{"role":"scout","prompt":"..."}]`).
+        #[arg(long = "json", value_name = "JSON", conflicts_with = "file")]
+        json_spec: Option<String>,
+        /// Path to a JSON file containing the batch array.
+        #[arg(long, value_name = "PATH", conflicts_with = "json_spec")]
+        file: Option<PathBuf>,
+        /// Wait for all items in the batch to finish before returning.
+        #[arg(long)]
+        wait: bool,
+        /// Wait timeout in seconds (when `--wait` is set).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON results.
+        #[arg(long = "output-json")]
+        json: bool,
+    },
+    /// Block until the specified (or all) leaf subagents in this tab finish.
+    Wait {
+        /// Optional subagent ids to wait for (omit to wait for all in this tab).
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+        /// Wait timeout in seconds.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch the final summary and markdown artifact of one leaf subagent.
+    Result {
+        /// Leaf subagent identifier (e.g. `sub_01`).
+        id: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}

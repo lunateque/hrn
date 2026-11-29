@@ -259,6 +259,50 @@ details.card-det>summary::-webkit-details-marker{display:none}
   border-radius:999px;font-size:13px;font-weight:600;box-shadow:var(--shadow);z-index:60;max-width:90vw;
 }
 .toast.err{border-color:var(--err);color:var(--err);background:var(--surface)}
+
+.mode-toggle{
+  display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:9px;
+  background:var(--card-alt);padding:2px;flex-shrink:0;
+}
+.mode-btn{
+  padding:4px 9px;border-radius:7px;font-size:12px;font-weight:650;color:var(--fg-dim);
+}
+.mode-btn.active{background:var(--accent);color:#061221}
+.term-wrap{
+  flex:1;min-height:0;display:flex;flex-direction:column;background:#090c12;color:#e6edf3;
+}
+.term-screen{
+  flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:10px 12px;margin:0;
+  font:12.5px/1.38 var(--mono);white-space:pre-wrap;word-break:break-all;
+}
+.term-line{min-height:1.38em}
+.term-bar{
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  padding:8px 10px max(8px,env(safe-area-inset-bottom));
+  background:var(--surface);border-top:1px solid var(--line);flex-shrink:0;
+}
+.term-key{
+  min-height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--line);
+  background:var(--card-alt);color:var(--fg);font:12px var(--mono);font-weight:650;flex-shrink:0;
+}
+.term-key:active{transform:scale(.95)}
+.term-in{flex:1;min-width:120px;min-height:36px;padding:6px 10px}
+.term-send{height:36px;padding:0 12px;font-size:13px}
+.drawer-sec{
+  padding:8px 10px 4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--fg-dim);display:flex;align-items:center;justify-content:space-between;gap:8px;
+}
+.tab-badge{
+  font-family:var(--mono);font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:6px;
+  background:var(--card-alt);border:1px solid var(--line);color:var(--accent);flex-shrink:0;
+}
+.tab-badge.cond{color:var(--warn);border-color:rgba(210,153,34,.45);background:var(--warn-bg)}
+.sub-item{
+  margin-left:14px;width:calc(100% - 14px);padding:7px 10px;border-radius:9px;
+  border:1px solid var(--line);background:var(--bg);text-align:left;display:flex;flex-direction:column;gap:2px;
+}
+.sub-item.active{border-color:var(--accent);background:var(--accent-bg)}
+select.field-in{appearance:auto}
 </style>
 </head>
 <body>
@@ -271,6 +315,10 @@ details.card-det>summary::-webkit-details-marker{display:none}
         <span class="pill" id="rolePill"></span>
       </div>
       <div class="subtitle" id="subEl">Pocket supervision</div>
+    </div>
+    <div class="mode-toggle hidden" id="modeToggle">
+      <button class="mode-btn active" id="modeChatBtn" type="button">Chat</button>
+      <button class="mode-btn" id="modeTermBtn" type="button">Terminal</button>
     </div>
     <span class="pill" id="statusPill"><span class="dot"></span><span id="statusTxt">Idle</span></span>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">◐</button>
@@ -293,6 +341,20 @@ details.card-det>summary::-webkit-details-marker{display:none}
     <button class="jump-btn hidden" id="jumpBtn" type="button">↓ Latest</button>
   </div>
 
+  <div class="term-wrap hidden" id="termWrap">
+    <div class="term-screen" id="termScreen"></div>
+    <div class="term-bar" id="termBar">
+      <button class="term-key" data-seq="esc" type="button">Esc</button>
+      <button class="term-key" data-seq="tab" type="button">Tab</button>
+      <button class="term-key" data-seq="ctrlc" type="button">^C</button>
+      <button class="term-key" data-seq="up" type="button">↑</button>
+      <button class="term-key" data-seq="down" type="button">↓</button>
+      <button class="term-key" data-seq="enter" type="button">↵</button>
+      <input class="field-in term-in" id="termInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Raw terminal input…">
+      <button class="send-btn term-send" id="termSendBtn" type="button">Send</button>
+    </div>
+  </div>
+
   <section class="sheet hidden" id="approvalSheet"></section>
   <section class="sheet ask hidden" id="askSheet"></section>
 
@@ -310,8 +372,20 @@ details.card-det>summary::-webkit-details-marker{display:none}
       <button class="icon-btn" id="drawerCloseBtn" type="button" aria-label="Close">✕</button>
     </div>
     <div class="drawer-search">
-      <input class="field-in" id="sessSearch" type="search" placeholder="Search sessions…">
-      <button class="btn accent hidden" id="newSessToggleBtn" type="button">+ New Session</button>
+      <input class="field-in" id="sessSearch" type="search" placeholder="Search tabs & sessions…">
+      <button class="btn accent hidden" id="newTabToggleBtn" type="button">+ New Mux Tab</button>
+      <button class="btn ghost hidden" id="newSessToggleBtn" type="button">+ New Session</button>
+    </div>
+    <div class="new-form hidden" id="newTabForm">
+      <select class="field-in" id="newTabDriverIn">
+        <option value="claude">claude (Claude Code)</option>
+        <option value="codex">codex (Codex CLI)</option>
+        <option value="agy">agy (Antigravity)</option>
+        <option value="hrn">hrn (Harness)</option>
+      </select>
+      <input class="field-in" id="newTabTitleIn" type="text" placeholder="Tab title (optional)">
+      <input class="field-in" id="newTabCwdIn" type="text" placeholder="Working directory (e.g. .)">
+      <button class="btn ok" id="newTabCreateBtn" type="button">Launch Tab</button>
     </div>
     <div class="new-form hidden" id="newSessForm">
       <input class="field-in" id="newTitleIn" type="text" placeholder="Session title">
@@ -335,13 +409,17 @@ const THEME_KEY = "hrn_mobile_theme";
 const $ = (id) => document.getElementById(id);
 const menuBtn = $("menuBtn"), titleEl = $("titleEl"), rolePill = $("rolePill"), subEl = $("subEl");
 const statusPill = $("statusPill"), statusTxt = $("statusTxt"), themeBtn = $("themeBtn");
+const modeToggle = $("modeToggle"), modeChatBtn = $("modeChatBtn"), modeTermBtn = $("modeTermBtn");
 const bannerEl = $("bannerEl"), pairScreen = $("pairScreen"), pairInput = $("pairInput");
 const pairSubmitBtn = $("pairSubmitBtn"), pairErr = $("pairErr");
 const mainWrap = $("mainWrap"), feed = $("feed"), jumpBtn = $("jumpBtn");
+const termWrap = $("termWrap"), termScreen = $("termScreen"), termBar = $("termBar"), termInput = $("termInput"), termSendBtn = $("termSendBtn");
 const approvalSheet = $("approvalSheet"), askSheet = $("askSheet");
 const composer = $("composer"), promptInput = $("promptInput"), stopBtn = $("stopBtn"), sendBtn = $("sendBtn");
 const drawerBackdrop = $("drawerBackdrop"), drawerCloseBtn = $("drawerCloseBtn");
 const sessSearch = $("sessSearch"), sessList = $("sessList");
+const newTabToggleBtn = $("newTabToggleBtn"), newTabForm = $("newTabForm");
+const newTabDriverIn = $("newTabDriverIn"), newTabTitleIn = $("newTabTitleIn"), newTabCwdIn = $("newTabCwdIn"), newTabCreateBtn = $("newTabCreateBtn");
 const newSessToggleBtn = $("newSessToggleBtn"), newSessForm = $("newSessForm");
 const newTitleIn = $("newTitleIn"), newCwdIn = $("newCwdIn"), newModelIn = $("newModelIn"), newSessCreateBtn = $("newSessCreateBtn");
 const toastEl = $("toastEl");
@@ -367,6 +445,23 @@ const state = {
   seenNodeIds: new Set(),
   stream: { thinkingEl: null, thinkingPre: null, thinkingDet: null, textBox: null, textMd: null, textRaw: "", rafPending: false },
   lastOptimisticUser: null,
+  muxAvailable: false,
+  muxTabs: [],
+  muxSseAbort: null,
+  muxSseDelay: 1000,
+  activeView: "session", // "session" | "mux_tab" | "mux_sub"
+  activeTabId: null,
+  activeSubId: null,
+  muxMode: "chat", // "chat" | "terminal"
+  ptyWs: null,
+  ptyPaneId: null,
+  ptyDecoder: null,
+  ansiLines: [[]],
+  ansiRow: 0,
+  ansiCol: 0,
+  ansiStyle: { fg: null, bg: null, bold: false, dim: false },
+  ansiEsc: "",
+  ansiRaf: false,
 };
 
 function el(tag, cls, text) {
@@ -406,6 +501,32 @@ function initTheme() {
   });
 }
 
+function currentMuxTab() {
+  return state.muxTabs.find((t) => t.id === state.activeTabId) || null;
+}
+
+function currentMuxSub() {
+  const tab = currentMuxTab();
+  if (!tab || !Array.isArray(tab.subagents)) return null;
+  return tab.subagents.find((s) => s.id === state.activeSubId) || null;
+}
+
+function activePaneIdForView() {
+  if (state.activeView === "mux_tab") {
+    const tab = currentMuxTab();
+    return tab ? tab.pane_id : null;
+  }
+  if (state.activeView === "mux_sub") {
+    const sub = currentMuxSub();
+    return sub && sub.pane_id ? sub.pane_id : null;
+  }
+  return null;
+}
+
+function isTerminalView() {
+  return state.muxMode === "terminal" && Boolean(activePaneIdForView());
+}
+
 function updateHeader() {
   const isCtrl = state.role === "control";
   rolePill.textContent = isCtrl ? "Control" : "View";
@@ -413,15 +534,26 @@ function updateHeader() {
   const hasDrawer = state.transport === "direct" && state.host && state.host.mode === "daemon";
   menuBtn.classList.toggle("hidden", !hasDrawer);
   newSessToggleBtn.classList.toggle("hidden", !isCtrl);
+  newTabToggleBtn.classList.toggle("hidden", !isCtrl || !state.muxAvailable);
+
+  const canTerm = Boolean(activePaneIdForView());
+  modeToggle.classList.toggle("hidden", !canTerm || !state.transport);
+  modeChatBtn.classList.toggle("active", !isTerminalView());
+  modeTermBtn.classList.toggle("active", isTerminalView());
+  if (state.transport) {
+    const showTerm = isTerminalView();
+    termWrap.classList.toggle("hidden", !showTerm);
+    mainWrap.classList.toggle("hidden", showTerm);
+  }
 
   let cls = "pill";
   let txt = "Idle";
   if (!state.connected) { cls += " blocked pulse"; txt = "Reconnecting"; }
-  else if (state.pendingApprovals.length > 0 || state.pendingAsks.length > 0 || state.agentStatus === "blocked") {
+  else if (state.pendingApprovals.length > 0 || state.pendingAsks.length > 0 || state.agentStatus === "blocked" || state.agentStatus === "waiting_input") {
     cls += " blocked pulse"; txt = "Needs input";
-  } else if (state.busy || state.agentStatus === "working") {
+  } else if (state.busy || state.agentStatus === "working" || state.agentStatus === "starting" || state.agentStatus === "running") {
     cls += " working pulse"; txt = "Working";
-  } else if (state.agentStatus === "error") {
+  } else if (state.agentStatus === "error" || state.agentStatus === "failed") {
     cls += " err"; txt = "Error";
   } else {
     cls += " live"; txt = "Live";
@@ -436,10 +568,27 @@ function updateHeader() {
   subEl.textContent = parts.join(" · ") || "Pocket supervision";
 
   updateComposer();
+  updateTermBar();
+}
+
+function updateTermBar() {
+  const isCtrl = state.role === "control";
+  const ro = termBar.querySelector(".readonly-bar");
+  const controls = termBar.querySelectorAll(".term-key, .term-in, .term-send");
+  if (!isCtrl) {
+    controls.forEach((n) => n.classList.add("hidden"));
+    if (!ro) termBar.appendChild(el("div", "readonly-bar", "View-only terminal stream"));
+  } else {
+    if (ro) ro.remove();
+    controls.forEach((n) => n.classList.remove("hidden"));
+  }
 }
 
 function updateComposer() {
-  if (!state.transport) { composer.classList.add("hidden"); return; }
+  if (!state.transport || isTerminalView() || state.activeView === "mux_sub") {
+    composer.classList.add("hidden");
+    return;
+  }
   composer.classList.remove("hidden");
   const isCtrl = state.role === "control";
   const ro = composer.querySelector(".readonly-bar");
@@ -453,6 +602,12 @@ function updateComposer() {
   if (ro) ro.remove();
   promptInput.classList.remove("hidden");
   sendBtn.classList.remove("hidden");
+  if (state.activeView === "mux_tab") {
+    stopBtn.classList.add("hidden");
+    promptInput.placeholder = "Send prompt to tab…";
+    sendBtn.textContent = "Send";
+    return;
+  }
   stopBtn.classList.toggle("hidden", !state.busy);
   promptInput.placeholder = state.busy ? "Steer running agent…" : "Message agent…";
   sendBtn.textContent = state.busy ? "Steer" : "Send";
@@ -1146,6 +1301,13 @@ async function sendPromptOrSteer() {
   if (!text || state.role !== "control") return;
   promptInput.value = "";
   autoGrowInput();
+  if (state.activeView === "mux_tab" && state.activeTabId) {
+    try {
+      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/prompt", { prompt: text });
+      showToast("Prompt sent", false);
+    } catch (err) { showToast(err.message || "Send failed", true); }
+    return;
+  }
   const wasBusy = state.busy;
   if (!wasBusy) {
     state.lastOptimisticUser = text;
@@ -1262,12 +1424,17 @@ async function startDirectApp() {
   mainWrap.classList.remove("hidden");
   setBanner("", "");
 
-  await refreshSessions();
+  await Promise.all([refreshSessions(), refreshMuxTabs()]);
+  if (state.muxAvailable) openMuxSse();
+
   const target = (info.active_session_id && state.sessions.some((s) => s.id === info.active_session_id))
     ? info.active_session_id
     : (state.sessions[0] && state.sessions[0].id);
-  if (target) await selectSession(target);
-  else {
+  if (state.muxTabs.length > 0 && !info.active_session_id) {
+    selectMuxTab(state.muxTabs[0].id);
+  } else if (target) {
+    await selectSession(target);
+  } else {
     titleEl.textContent = info.host_name || "hrn remote";
     state.connected = true;
     ensureEmptyState();
@@ -1280,14 +1447,86 @@ async function refreshSessions() {
   renderSessionDrawer();
 }
 
+async function refreshMuxTabs() {
+  try {
+    const tabs = await apiJson("GET", "/api/mux/tabs");
+    state.muxAvailable = true;
+    state.muxTabs = Array.isArray(tabs) ? tabs.slice().sort((a, b) => (a.index || 0) - (b.index || 0)) : [];
+    renderSessionDrawer();
+    updateHeader();
+  } catch (_) {
+    state.muxAvailable = false;
+    state.muxTabs = [];
+  }
+}
+
 function renderSessionDrawer() {
   clearEl(sessList);
   const q = sessSearch.value.trim().toLowerCase();
+
+  if (state.muxAvailable || state.muxTabs.length > 0) {
+    const sec = el("div", "drawer-sec");
+    sec.appendChild(el("span", "", "Mux Tabs (" + state.muxTabs.length + ")"));
+    sessList.appendChild(sec);
+    const tabs = state.muxTabs.filter((t) =>
+      !q || (t.title || "").toLowerCase().includes(q) || (t.cwd || "").toLowerCase().includes(q) || String(t.driver || "").toLowerCase().includes(q)
+    );
+    if (tabs.length === 0) {
+      sessList.appendChild(el("div", "sess-meta", "  No active mux tabs"));
+    }
+    for (const t of tabs) {
+      const isAct = state.activeView === "mux_tab" && state.activeTabId === t.id;
+      const btn = el("button", "sess-item" + (isAct ? " active" : ""));
+      btn.type = "button";
+      const top = el("div", "sess-top");
+      const badge = el("span", "tab-badge" + (t.is_conductor ? " cond" : ""), "#" + t.index + " " + String(t.driver || "hrn").toUpperCase());
+      top.appendChild(badge);
+      if (t.status === "working" || t.status === "starting") {
+        const p = el("span", "pill working pulse"); p.appendChild(el("span", "dot")); top.appendChild(p);
+      } else if (t.status === "waiting_input") {
+        const p = el("span", "pill blocked pulse"); p.appendChild(el("span", "dot")); top.appendChild(p);
+      }
+      top.appendChild(el("span", "", t.title || t.id));
+      btn.appendChild(top);
+      btn.appendChild(el("div", "sess-meta", (t.status || "idle") + " · " + (t.cwd || "")));
+      btn.addEventListener("click", () => {
+        drawerBackdrop.classList.add("hidden");
+        selectMuxTab(t.id);
+      });
+      sessList.appendChild(btn);
+
+      if (Array.isArray(t.subagents)) {
+        for (const sub of t.subagents) {
+          const isSubAct = state.activeView === "mux_sub" && state.activeTabId === t.id && state.activeSubId === sub.id;
+          const sbtn = el("button", "sub-item" + (isSubAct ? " active" : ""));
+          sbtn.type = "button";
+          const stop = el("div", "sess-top");
+          const tierLbl = sub.tier === "tier_c" ? "C PTY" : (sub.tier === "tier_b" ? "B" : "A");
+          stop.appendChild(el("span", "tab-badge", tierLbl));
+          stop.appendChild(el("span", "", (sub.role || sub.id) + " (" + (sub.status || "queued") + ")"));
+          sbtn.appendChild(stop);
+          if (sub.summary || sub.prompt_preview) {
+            sbtn.appendChild(el("div", "sess-meta", sub.summary || sub.prompt_preview));
+          }
+          sbtn.addEventListener("click", () => {
+            drawerBackdrop.classList.add("hidden");
+            selectMuxSubagent(t.id, sub.id);
+          });
+          sessList.appendChild(sbtn);
+        }
+      }
+    }
+  }
+
+  const sSec = el("div", "drawer-sec");
+  sSec.appendChild(el("span", "", "Sessions (" + state.sessions.length + ")"));
+  sessList.appendChild(sSec);
   const filtered = state.sessions.filter((s) =>
     !q || (s.title || "").toLowerCase().includes(q) || (s.cwd || "").toLowerCase().includes(q)
   );
   for (const s of filtered) {
-    const btn = el("button", "sess-item" + (s.id === state.sessionId ? " active" : ""));
+    const isAct = state.activeView === "session" && s.id === state.sessionId;
+    const btn = el("button", "sess-item" + (isAct ? " active" : ""));
     btn.type = "button";
     const top = el("div", "sess-top");
     if (s.active_turn || s.status === "working") {
@@ -1304,8 +1543,386 @@ function renderSessionDrawer() {
   }
 }
 
+function selectMuxTab(tabId) {
+  if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  state.activeView = "mux_tab";
+  state.activeTabId = tabId;
+  state.activeSubId = null;
+  state.pendingApprovals = [];
+  state.pendingAsks = [];
+  renderApprovalSheet();
+  renderAskSheet();
+  renderCurrentMuxView();
+  renderSessionDrawer();
+  updateHeader();
+  if (isTerminalView()) openPtyWs(activePaneIdForView());
+  else closePtyWs();
+}
+
+function selectMuxSubagent(tabId, subId) {
+  if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  state.activeView = "mux_sub";
+  state.activeTabId = tabId;
+  state.activeSubId = subId;
+  state.pendingApprovals = [];
+  state.pendingAsks = [];
+  renderApprovalSheet();
+  renderAskSheet();
+  const sub = currentMuxSub();
+  if (!sub || !sub.pane_id) state.muxMode = "chat";
+  renderCurrentMuxView();
+  renderSessionDrawer();
+  updateHeader();
+  if (isTerminalView()) openPtyWs(activePaneIdForView());
+  else closePtyWs();
+}
+
+function renderCurrentMuxView() {
+  if (state.activeView === "mux_tab") {
+    const tab = currentMuxTab();
+    if (!tab) return;
+    titleEl.textContent = "#" + tab.index + " " + (tab.title || tab.id);
+    state.model = String(tab.driver || "").toUpperCase() + (tab.model ? " (" + tab.model + ")" : "");
+    state.agentStatus = tab.status || "idle";
+    state.busy = tab.status === "working" || tab.status === "starting";
+    clearEl(feed);
+    const hist = Array.isArray(tab.chat_history) ? tab.chat_history : [];
+    for (const entry of hist) {
+      if (entry.role === "user") appendUserBubble(entry.text || "");
+      else if (entry.role === "assistant") appendAssistantBubble(entry.text || "");
+      else feed.appendChild(el("div", "note-pill", entry.text || ""));
+    }
+    if (hist.length === 0 && tab.last_message) {
+      appendAssistantBubble(tab.last_message);
+    }
+    if (feed.children.length === 0) {
+      const box = el("div", "empty-state");
+      box.appendChild(el("h2", "", "#" + tab.index + " · " + String(tab.driver || "hrn").toUpperCase()));
+      box.appendChild(el("p", "", "Send a prompt below or tap Terminal for live PTY output."));
+      feed.appendChild(box);
+    }
+    scrollToBottom(true);
+  } else if (state.activeView === "mux_sub") {
+    const sub = currentMuxSub();
+    if (!sub) return;
+    titleEl.textContent = "Sub: " + (sub.role || sub.id);
+    state.model = (sub.runtime || "hrn") + (sub.model ? " · " + sub.model : "");
+    state.agentStatus = sub.status || "queued";
+    state.busy = sub.status === "running" || sub.status === "queued";
+    clearEl(feed);
+    appendUserBubble(sub.prompt_preview || "(subagent prompt)");
+    if (sub.summary) appendAssistantBubble(sub.summary);
+    if (sub.error) feed.appendChild(el("div", "note-pill err", "Error: " + sub.error));
+    if (sub.artifact_path) feed.appendChild(el("div", "note-pill", "Artifact: " + sub.artifact_path));
+    scrollToBottom(true);
+  }
+}
+
+async function openMuxSse() {
+  if (state.muxSseAbort) state.muxSseAbort.abort();
+  const ctrl = new AbortController();
+  state.muxSseAbort = ctrl;
+  try {
+    const resp = await fetch("/api/mux/events", {
+      headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
+      cache: "no-store", signal: ctrl.signal,
+    });
+    if (!resp.ok || !resp.body) throw new Error("Mux SSE HTTP " + resp.status);
+    state.muxSseDelay = 1000;
+    if (state.activeView !== "session") { state.connected = true; updateHeader(); }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        processMuxSseBlock(block);
+      }
+    }
+  } catch (_) {
+    if (ctrl.signal.aborted) return;
+  }
+  if (ctrl.signal.aborted || !state.token) return;
+  const wait = state.muxSseDelay;
+  state.muxSseDelay = Math.min(state.muxSseDelay * 2, 8000);
+  setTimeout(() => { if (state.token && state.muxAvailable) openMuxSse(); }, wait);
+}
+
+function processMuxSseBlock(block) {
+  const dataLines = [];
+  for (const line of block.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  }
+  if (dataLines.length === 0) return;
+  try {
+    const env = JSON.parse(dataLines.join("\n"));
+    if (env && env.event) handleMuxEvent(env.event);
+  } catch (_) {}
+}
+
+function handleMuxEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.type === "tab_created" || ev.type === "tab_updated") {
+    const tab = ev.tab;
+    if (!tab) return;
+    const idx = state.muxTabs.findIndex((t) => t.id === tab.id);
+    if (idx >= 0) state.muxTabs[idx] = tab; else state.muxTabs.push(tab);
+    state.muxTabs.sort((a, b) => (a.index || 0) - (b.index || 0));
+    renderSessionDrawer();
+    if (state.activeView === "mux_tab" && state.activeTabId === tab.id) {
+      renderCurrentMuxView();
+      updateHeader();
+    }
+  } else if (ev.type === "tab_closed") {
+    state.muxTabs = state.muxTabs.filter((t) => t.id !== ev.tab_id);
+    renderSessionDrawer();
+    if (state.activeTabId === ev.tab_id) {
+      closePtyWs();
+      state.activeTabId = null;
+      state.activeSubId = null;
+      if (state.muxTabs.length > 0) selectMuxTab(state.muxTabs[0].id);
+      else if (state.sessions.length > 0) selectSession(state.sessions[0].id);
+    }
+  } else if (ev.type === "subagent_updated") {
+    const tab = state.muxTabs.find((t) => t.id === ev.tab_id);
+    if (tab && ev.subagent) {
+      if (!Array.isArray(tab.subagents)) tab.subagents = [];
+      const i = tab.subagents.findIndex((s) => s.id === ev.subagent.id);
+      if (i >= 0) tab.subagents[i] = ev.subagent; else tab.subagents.push(ev.subagent);
+      renderSessionDrawer();
+      if (state.activeView === "mux_sub" && state.activeTabId === ev.tab_id && state.activeSubId === ev.subagent.id) {
+        renderCurrentMuxView();
+        updateHeader();
+      }
+    }
+  } else if (ev.type === "chat_message") {
+    const tab = state.muxTabs.find((t) => t.id === ev.tab_id);
+    if (tab && ev.entry) {
+      if (!Array.isArray(tab.chat_history)) tab.chat_history = [];
+      tab.chat_history.push(ev.entry);
+      if (state.activeView === "mux_tab" && state.activeTabId === ev.tab_id) {
+        if (ev.entry.role === "user") appendUserBubble(ev.entry.text || "");
+        else if (ev.entry.role === "assistant") appendAssistantBubble(ev.entry.text || "");
+        else feed.appendChild(el("div", "note-pill", ev.entry.text || ""));
+        scrollToBottom(false);
+      }
+    }
+  }
+}
+
+// ---- Live Binary PTY WebSocket & Safe DOM ANSI Renderer ----
+const ANSI_16 = [
+  "#1c2128","#f85149","#3fb950","#d29922","#58a6ff","#bc8cff","#39c5cf","#b1bac4",
+  "#6e7681","#ff7b72","#56d364","#e3b341","#79c0ff","#d2a8ff","#56d4dd","#f0f6fc",
+];
+
+function resetAnsiBuffer() {
+  state.ansiLines = [[]];
+  state.ansiRow = 0;
+  state.ansiCol = 0;
+  state.ansiStyle = { fg: null, bg: null, bold: false, dim: false };
+  state.ansiEsc = "";
+  clearEl(termScreen);
+}
+
+function applySgrParams(raw) {
+  const nums = raw === "" ? [0] : raw.split(";").map((s) => parseInt(s, 10) || 0);
+  for (let i = 0; i < nums.length; i++) {
+    const n = nums[i];
+    if (n === 0) state.ansiStyle = { fg: null, bg: null, bold: false, dim: false };
+    else if (n === 1) state.ansiStyle.bold = true;
+    else if (n === 2) state.ansiStyle.dim = true;
+    else if (n === 22) { state.ansiStyle.bold = false; state.ansiStyle.dim = false; }
+    else if (n >= 30 && n <= 37) state.ansiStyle.fg = ANSI_16[n - 30];
+    else if (n === 39) state.ansiStyle.fg = null;
+    else if (n >= 40 && n <= 47) state.ansiStyle.bg = ANSI_16[n - 40];
+    else if (n === 49) state.ansiStyle.bg = null;
+    else if (n >= 90 && n <= 97) state.ansiStyle.fg = ANSI_16[n - 90 + 8];
+    else if (n >= 100 && n <= 107) state.ansiStyle.bg = ANSI_16[n - 100 + 8];
+    else if ((n === 38 || n === 48) && nums[i + 1] === 2 && i + 4 < nums.length) {
+      const col = "rgb(" + nums[i + 2] + "," + nums[i + 3] + "," + nums[i + 4] + ")";
+      if (n === 38) state.ansiStyle.fg = col; else state.ansiStyle.bg = col;
+      i += 4;
+    } else if ((n === 38 || n === 48) && nums[i + 1] === 5 && i + 2 < nums.length) {
+      const idx = nums[i + 2];
+      const col = idx < 16 ? ANSI_16[idx] : null;
+      if (n === 38) state.ansiStyle.fg = col; else state.ansiStyle.bg = col;
+      i += 2;
+    }
+  }
+}
+
+function ensureAnsiLine(r) {
+  while (state.ansiLines.length <= r) state.ansiLines.push([]);
+  if (state.ansiLines.length > 400) {
+    const drop = state.ansiLines.length - 400;
+    state.ansiLines.splice(0, drop);
+    state.ansiRow = Math.max(0, state.ansiRow - drop);
+  }
+}
+
+function appendAnsiChunk(chunk) {
+  const s = state.ansiEsc + chunk;
+  state.ansiEsc = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\x1b") {
+      if (i + 1 >= s.length) { state.ansiEsc = s.slice(i); break; }
+      const next = s[i + 1];
+      if (next === "[") {
+        let j = i + 2;
+        while (j < s.length && !((s.charCodeAt(j) >= 0x40 && s.charCodeAt(j) <= 0x7e))) j++;
+        if (j >= s.length) { state.ansiEsc = s.slice(i); break; }
+        const params = s.slice(i + 2, j);
+        const cmd = s[j];
+        if (cmd === "m") applySgrParams(params);
+        else if (cmd === "J" && (params === "2" || params === "3")) { state.ansiLines = [[]]; state.ansiRow = 0; state.ansiCol = 0; }
+        else if (cmd === "H" || cmd === "f") {
+          const pts = params.split(";");
+          const rr = Math.max(0, (parseInt(pts[0], 10) || 1) - 1);
+          const cc = Math.max(0, (parseInt(pts[1], 10) || 1) - 1);
+          state.ansiRow = Math.min(rr, 200);
+          state.ansiCol = cc;
+          ensureAnsiLine(state.ansiRow);
+        } else if (cmd === "K") {
+          ensureAnsiLine(state.ansiRow);
+          state.ansiLines[state.ansiRow] = state.ansiLines[state.ansiRow].slice(0, state.ansiCol);
+        }
+        i = j + 1;
+        continue;
+      } else if (next === "]") {
+        let j = i + 2;
+        while (j < s.length && s[j] !== "\x07" && !(s[j] === "\x1b" && s[j + 1] === "\\")) j++;
+        if (j >= s.length) { state.ansiEsc = s.slice(i); break; }
+        i = s[j] === "\x07" ? j + 1 : j + 2;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "\r") { state.ansiCol = 0; i++; continue; }
+    if (ch === "\n") { state.ansiRow++; state.ansiCol = 0; ensureAnsiLine(state.ansiRow); i++; continue; }
+    if (ch === "\x08") { state.ansiCol = Math.max(0, state.ansiCol - 1); i++; continue; }
+    if (ch.charCodeAt(0) < 0x20 && ch !== "\t") { i++; continue; }
+    ensureAnsiLine(state.ansiRow);
+    const line = state.ansiLines[state.ansiRow];
+    while (line.length < state.ansiCol) line.push({ ch: " ", fg: null, bg: null, bold: false, dim: false });
+    line[state.ansiCol] = {
+      ch: ch === "\t" ? "  " : ch,
+      fg: state.ansiStyle.fg, bg: state.ansiStyle.bg,
+      bold: state.ansiStyle.bold, dim: state.ansiStyle.dim,
+    };
+    state.ansiCol++;
+    i++;
+  }
+  if (!state.ansiRaf) {
+    state.ansiRaf = true;
+    requestAnimationFrame(() => { state.ansiRaf = false; renderTermScreen(); });
+  }
+}
+
+function renderTermScreen() {
+  clearEl(termScreen);
+  const frag = document.createDocumentFragment();
+  for (const line of state.ansiLines) {
+    const div = el("div", "term-line");
+    let runText = "";
+    let runStyle = null;
+    const flush = () => {
+      if (!runText) return;
+      if (!runStyle || (!runStyle.fg && !runStyle.bg && !runStyle.bold && !runStyle.dim)) {
+        div.appendChild(document.createTextNode(runText));
+      } else {
+        const sp = document.createElement("span");
+        sp.textContent = runText;
+        if (runStyle.fg) sp.style.color = runStyle.fg;
+        if (runStyle.bg) sp.style.backgroundColor = runStyle.bg;
+        if (runStyle.bold) sp.style.fontWeight = "700";
+        if (runStyle.dim) sp.style.opacity = "0.65";
+        div.appendChild(sp);
+      }
+      runText = "";
+    };
+    for (const cell of line) {
+      const same = runStyle && runStyle.fg === cell.fg && runStyle.bg === cell.bg && runStyle.bold === cell.bold && runStyle.dim === cell.dim;
+      if (!same) { flush(); runStyle = cell; }
+      runText += cell.ch;
+    }
+    flush();
+    frag.appendChild(div);
+  }
+  termScreen.appendChild(frag);
+  termScreen.scrollTop = termScreen.scrollHeight;
+}
+
+function closePtyWs() {
+  if (state.ptyWs) {
+    try { state.ptyWs.close(); } catch (_) {}
+    state.ptyWs = null;
+  }
+  state.ptyPaneId = null;
+}
+
+function sendPtyResize() {
+  if (!state.ptyWs || state.ptyWs.readyState !== WebSocket.OPEN || state.role !== "control") return;
+  const cols = Math.max(40, Math.min(200, Math.floor((termScreen.clientWidth - 24) / 7.6) || 80));
+  const rows = Math.max(12, Math.min(80, Math.floor((termScreen.clientHeight - 20) / 18) || 28));
+  try { state.ptyWs.send(JSON.stringify({ type: "resize", cols, rows })); } catch (_) {}
+}
+
+function sendPtyText(str) {
+  if (!state.ptyWs || state.ptyWs.readyState !== WebSocket.OPEN || state.role !== "control") return;
+  const bytes = new TextEncoder().encode(str);
+  try { state.ptyWs.send(bytes); } catch (_) {}
+}
+
+function openPtyWs(paneId) {
+  if (!paneId || !state.token) return;
+  if (state.ptyWs && state.ptyPaneId === paneId && state.ptyWs.readyState <= WebSocket.OPEN) return;
+  closePtyWs();
+  resetAnsiBuffer();
+  state.ptyPaneId = paneId;
+  state.ptyDecoder = new TextDecoder("utf-8");
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = proto + "//" + location.host + "/ws/pty/" + encodeURIComponent(paneId) + "?token=" + encodeURIComponent(state.token);
+  const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  state.ptyWs = ws;
+  ws.addEventListener("open", () => {
+    state.connected = true;
+    updateHeader();
+    sendPtyResize();
+  });
+  ws.addEventListener("message", (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      const txt = state.ptyDecoder.decode(new Uint8Array(ev.data), { stream: true });
+      if (txt) appendAnsiChunk(txt);
+    } else if (typeof ev.data === "string") {
+      appendAnsiChunk(ev.data);
+    }
+  });
+  ws.addEventListener("close", () => {
+    if (state.ptyWs === ws) {
+      state.ptyWs = null;
+      appendAnsiChunk("\r\n[PTY stream closed]\r\n");
+    }
+  });
+}
+
 async function selectSession(sessionId) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  closePtyWs();
+  state.activeView = "session";
+  state.activeTabId = null;
+  state.activeSubId = null;
+  state.muxMode = "chat";
   state.sessionId = sessionId;
   state.seenNodeIds.clear();
   state.toolCards.clear();
@@ -1564,8 +2181,11 @@ function handleRelayHostFrame(f) {
 // ---- Manual Pairing Screen & UI Wiring ----
 function showPairScreen(errMsg) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  if (state.muxSseAbort) { state.muxSseAbort.abort(); state.muxSseAbort = null; }
+  closePtyWs();
   state.transport = null;
   mainWrap.classList.add("hidden");
+  termWrap.classList.add("hidden");
   composer.classList.add("hidden");
   approvalSheet.classList.add("hidden");
   askSheet.classList.add("hidden");
@@ -1592,10 +2212,56 @@ stopBtn.addEventListener("click", sendInterrupt);
 menuBtn.addEventListener("click", () => {
   drawerBackdrop.classList.remove("hidden");
   refreshSessions().catch(() => {});
+  refreshMuxTabs().catch(() => {});
 });
 drawerCloseBtn.addEventListener("click", () => drawerBackdrop.classList.add("hidden"));
 drawerBackdrop.addEventListener("click", (e) => { if (e.target === drawerBackdrop) drawerBackdrop.classList.add("hidden"); });
 sessSearch.addEventListener("input", renderSessionDrawer);
+modeChatBtn.addEventListener("click", () => {
+  state.muxMode = "chat";
+  closePtyWs();
+  renderCurrentMuxView();
+  updateHeader();
+});
+modeTermBtn.addEventListener("click", () => {
+  const pane = activePaneIdForView();
+  if (!pane) return;
+  state.muxMode = "terminal";
+  updateHeader();
+  openPtyWs(pane);
+});
+window.addEventListener("resize", () => { if (isTerminalView()) sendPtyResize(); });
+const TERM_SEQS = { esc: "\x1b", tab: "\t", ctrlc: "\x03", up: "\x1b[A", down: "\x1b[B", enter: "\r" };
+termBar.querySelectorAll(".term-key").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const seq = TERM_SEQS[btn.dataset.seq];
+    if (seq) sendPtyText(seq);
+  });
+});
+const submitTermInput = () => {
+  const txt = termInput.value;
+  if (!txt) { sendPtyText("\r"); return; }
+  termInput.value = "";
+  sendPtyText(txt + "\r");
+};
+termSendBtn.addEventListener("click", submitTermInput);
+termInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submitTermInput(); }
+});
+newTabToggleBtn.addEventListener("click", () => newTabForm.classList.toggle("hidden"));
+newTabCreateBtn.addEventListener("click", async () => {
+  const driver = newTabDriverIn.value || "claude";
+  const title = newTabTitleIn.value.trim() || null;
+  const cwd = newTabCwdIn.value.trim() || ".";
+  try {
+    const created = await apiJson("POST", "/api/mux/tabs", { driver, cwd, title });
+    newTabForm.classList.add("hidden");
+    newTabTitleIn.value = ""; newTabCwdIn.value = "";
+    drawerBackdrop.classList.add("hidden");
+    await refreshMuxTabs();
+    selectMuxTab(created.id);
+  } catch (err) { showToast(err.message || "Launch failed", true); }
+});
 newSessToggleBtn.addEventListener("click", () => newSessForm.classList.toggle("hidden"));
 newSessCreateBtn.addEventListener("click", async () => {
   const title = newTitleIn.value.trim() || "Mobile session";

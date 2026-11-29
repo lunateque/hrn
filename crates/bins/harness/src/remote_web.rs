@@ -218,7 +218,12 @@ fn print_pairing_qr(
 }
 
 /// Run `hrn remote pair` (alias `hrn remote web`) until `q` or `Ctrl+C`.
-pub(crate) async fn run_pair(cfg: &Config, db_path: &Path, opts: &PairOptions) -> Result<()> {
+pub(crate) async fn run_pair(
+    cfg: &Config,
+    db_path: &Path,
+    run_file_path: &Path,
+    opts: &PairOptions,
+) -> Result<()> {
     let listen_addr = resolve_bind_addr(&opts.bind, opts.port)?;
     let store = open_store(db_path, false)?;
     let cwd = std::env::current_dir()?;
@@ -234,7 +239,13 @@ pub(crate) async fn run_pair(cfg: &Config, db_path: &Path, opts: &PairOptions) -
         .into_iter()
         .map(|(alias, _)| alias.to_owned())
         .collect();
-    let backend = Arc::new(RuntimeMobileBackend::new(runtime, store, cwd, models));
+    let backend = Arc::new(RuntimeMobileBackend::new(
+        runtime,
+        store,
+        cwd,
+        models,
+        Some(run_file_path.to_path_buf()),
+    ));
     let handle = MobileWebServer::bind(listen_addr, backend).await?;
     let ttl = Duration::from_mins(opts.ttl_mins.max(1));
     let mut current_role = opts.role;

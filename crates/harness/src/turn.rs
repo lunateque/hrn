@@ -552,6 +552,18 @@ use crate::rules::Rulebook;
 use hrn_kernel::HookEvent;
 
 impl AgentRuntime {
+    /// Notify extra lifecycle hooks (such as `hrn-mux`'s native HTTP sink) that an interactive
+    /// session UI has started and is ready for input. Strictly fail-open.
+    pub async fn notify_session_start(&self, session_id: &str, cwd: &Path) {
+        let event = HookEvent::SessionStart {
+            session_id: session_id.to_owned(),
+            cwd: cwd.to_path_buf(),
+        };
+        for hook in &self.extra_hooks {
+            let _ = hook.on_event(&event).await;
+        }
+    }
+
     /// Fire one lifecycle event at every extra (module/builtin) hook. A returned context block is
     /// the first one the hooks asked for; a failing hook reports itself to the user through the
     /// event sink rather than failing the turn.

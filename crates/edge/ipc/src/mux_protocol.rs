@@ -1,0 +1,1021 @@
+//! Wire DTOs, events, and backend trait for `hrn-mux` dual-channel `ConPTY` tabs and scoped
+//! flat (`depth = 1`) leaf subagents.
+
+use hrn_kernel::{BoxFuture, Result};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use tokio::sync::broadcast;
+
+/// Supported native CLI drivers managed by `hrn-mux` (AI coding agents + plain interactive shell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentDriverKind {
+    /// Anthropic Claude Code interactive CLI (`claude.exe`).
+    Claude,
+    /// OpenAI Codex native interactive CLI (`codex.exe`).
+    Codex,
+    /// Antigravity CLI (`agy.exe`).
+    Agy,
+    /// `hrn` interactive TUI (`hrn chat`) or in-process `NativeLoop`.
+    Hrn,
+    /// Plain interactive OS shell (`pwsh` / `powershell` / `$SHELL`) inside a workspace.
+    Shell,
+}
+
+impl AgentDriverKind {
+    /// Lowercase canonical identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Hrn => "hrn",
+            Self::Shell => "shell",
+        }
+    }
+
+    /// Short display badge for TUI/Web sidebars.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE",
+            Self::Codex => "CODEX",
+            Self::Agy => "AGY",
+            Self::Hrn => "HRN",
+            Self::Shell => "SH",
+        }
+    }
+
+    /// All supported drivers in standard picker order.
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [Self::Claude, Self::Codex, Self::Agy, Self::Hrn, Self::Shell]
+    }
+}
+
+impl fmt::Display for AgentDriverKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentDriverKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" | "antigravity" => Ok(Self::Agy),
+            "hrn" | "harness" | "local" | "native" => Ok(Self::Hrn),
+            "shell" | "sh" | "term" | "terminal" | "pwsh" | "powershell" | "bash" => {
+                Ok(Self::Shell)
+            }
+            other => Err(format!(
+                "unknown driver `{other}` (expected one of: claude, codex, agy, hrn, shell)"
+            )),
+        }
+    }
+}
+
+/// Orchestration role tier of a top-level `hrn-mux` tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabRole {
+    /// L1 Main Agent session inside a workspace (can spawn L0 leaf tasks via `hrn sub`).
+    #[default]
+    Session,
+    /// L2 Workspace Sub-director managing Main Agent sessions strictly inside one workspace.
+    Subdirector,
+    /// L3 Global Director managing all workspaces, Sub-directors, and daemon settings.
+    Director,
+}
+
+impl TabRole {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Subdirector => "subdirector",
+            Self::Director => "director",
+        }
+    }
+
+    /// Human-readable short role label for TUI and CLI headers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Subdirector => "Sub-director",
+            Self::Director => "Director",
+        }
+    }
+
+    /// Whether this tab is the L3 Global Director.
+    #[must_use]
+    pub const fn is_director(self) -> bool {
+        matches!(self, Self::Director)
+    }
+
+    /// Whether this tab is an L2 Workspace Sub-director.
+    #[must_use]
+    pub const fn is_subdirector(self) -> bool {
+        matches!(self, Self::Subdirector)
+    }
+}
+
+/// Default landing view when opening the bare `hrn` daemon TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MuxStartupView {
+    /// Live Daemon Monitor Dashboard showing Director, Workspaces, Sub-directors, Sessions & Tasks.
+    #[default]
+    Monitor,
+    /// Start or attach directly to the Global Director PTY.
+    Director,
+    /// Reattach the most recent session (falling back to Monitor when none exist).
+    LastSession,
+}
+
+impl MuxStartupView {
+    /// Canonical config identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Monitor => "monitor",
+            Self::Director => "director",
+            Self::LastSession => "last_session",
+        }
+    }
+
+    /// Human-readable label shown in the setup wizard and config modal.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Monitor => "Monitor Dashboard",
+            Self::Director => "Global Director",
+            Self::LastSession => "Last Session",
+        }
+    }
+
+    /// All startup view choices in selector order.
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Monitor, Self::Director, Self::LastSession]
+    }
+}
+
+impl fmt::Display for MuxStartupView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MuxStartupView {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monitor" | "dashboard" | "overview" => Ok(Self::Monitor),
+            "director" | "conductor" => Ok(Self::Director),
+            "last_session" | "last-session" | "last" | "session" => Ok(Self::LastSession),
+            other => Err(format!(
+                "unknown startup view `{other}` (expected one of: monitor, director, last_session)"
+            )),
+        }
+    }
+}
+
+/// Driver, model override, and auto-start policy for Director or Sub-director roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleAgentConfigDto {
+    /// CLI driver powering this orchestrator role.
+    pub driver: AgentDriverKind,
+    /// Optional model alias or override passed to the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the daemon automatically launches this role on boot / workspace creation.
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+impl RoleAgentConfigDto {
+    /// Default configuration for the L3 Global Director (`hrn`, on-demand).
+    #[must_use]
+    pub const fn default_director() -> Self {
+        Self {
+            driver: AgentDriverKind::Hrn,
+            model: None,
+            auto_start: false,
+        }
+    }
+
+    /// Default configuration for L2 Workspace Sub-directors (`hrn`, on-demand).
+    #[must_use]
+    pub const fn default_subdirector() -> Self {
+        Self {
+            driver: AgentDriverKind::Hrn,
+            model: None,
+            auto_start: false,
+        }
+    }
+}
+
+/// Persisted workspace definition stored under `[[mux.workspaces]]` in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspaceDto {
+    /// Optional explicit workspace name (defaults to directory basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Root working directory of the workspace.
+    pub cwd: String,
+    /// Optional per-workspace Sub-director driver override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdirector_driver: Option<AgentDriverKind>,
+    /// Optional per-workspace Sub-director model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdirector_model: Option<String>,
+}
+
+/// Runtime installation probe for one [`AgentDriverKind`], surfaced in the Setup Wizard & Config UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverAvailabilityDto {
+    /// Driver identifier.
+    pub driver: AgentDriverKind,
+    /// Whether the executable was detected on `PATH` (or built-in).
+    pub available: bool,
+    /// Short human-readable probe detail (e.g. `"built-in"`, `"found on PATH"`, `"not installed"`).
+    pub detail: String,
+}
+
+const fn default_session_driver() -> AgentDriverKind {
+    AgentDriverKind::Hrn
+}
+
+const fn default_persist_workspaces() -> bool {
+    true
+}
+
+/// Live daemon `[mux]` configuration exchanged over `GET/PUT /v1/mux/config`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxConfigDto {
+    /// Whether the user has saved or completed the first-run daemon setup wizard.
+    #[serde(default)]
+    pub configured: bool,
+    /// Default landing screen when bare `hrn` opens.
+    #[serde(default)]
+    pub startup: MuxStartupView,
+    /// L3 Global Director settings.
+    #[serde(default = "RoleAgentConfigDto::default_director")]
+    pub director: RoleAgentConfigDto,
+    /// L2 Workspace Sub-director default settings.
+    #[serde(default = "RoleAgentConfigDto::default_subdirector")]
+    pub subdirector: RoleAgentConfigDto,
+    /// Default driver pre-selected for new L1 Main Agent sessions.
+    #[serde(default = "default_session_driver")]
+    pub default_session_driver: AgentDriverKind,
+    /// Whether workspace create/rename/close updates `[[mux.workspaces]]` in `config.toml`.
+    #[serde(default = "default_persist_workspaces")]
+    pub persist_workspaces: bool,
+    /// Persisted workspaces restored when `hrn daemon` starts.
+    #[serde(default)]
+    pub workspaces: Vec<SavedWorkspaceDto>,
+    /// Detected local driver binaries (read-only metadata populated by the daemon).
+    #[serde(default)]
+    pub detected_drivers: Vec<DriverAvailabilityDto>,
+}
+
+impl Default for MuxConfigDto {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            startup: MuxStartupView::Monitor,
+            director: RoleAgentConfigDto::default_director(),
+            subdirector: RoleAgentConfigDto::default_subdirector(),
+            default_session_driver: default_session_driver(),
+            persist_workspaces: default_persist_workspaces(),
+            workspaces: Vec::new(),
+            detected_drivers: Vec::new(),
+        }
+    }
+}
+
+/// Top-level Herdr-style workspace grouping project terminals and AI agent tabs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDto {
+    /// Stable workspace identifier (`ws_1`, `ws_2`, ...).
+    pub id: String,
+    /// Numeric display index (`1..`).
+    pub index: usize,
+    /// Human-readable workspace name (defaults to directory basename).
+    pub name: String,
+    /// Root working directory of the workspace.
+    pub cwd: String,
+    /// Detected git branch name if `cwd` resides inside a git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Last update timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+}
+
+/// Request body for `POST /v1/mux/workspaces`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    /// Working directory path for the new workspace.
+    pub cwd: String,
+    /// Optional explicit workspace name (defaults to directory basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Request body for `POST /v1/mux/workspaces/{id}/rename`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameWorkspaceRequest {
+    /// New workspace display name.
+    pub name: String,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/rename`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameTabRequest {
+    /// New tab display title.
+    pub title: String,
+}
+
+/// Lifecycle state of a top-level `hrn-mux` tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabStatus {
+    /// Process just spawned; awaiting `SessionStart` or initial ready state.
+    Starting,
+    /// Agent is idle and ready for the next user prompt.
+    Idle,
+    /// Agent is actively executing a turn.
+    Working,
+    /// Agent emitted a notification or permission/input prompt.
+    WaitingInput,
+    /// Child process exited cleanly.
+    Exited,
+    /// Child process exited with an error or failed to initialize.
+    Error,
+}
+
+/// Execution tier of a flat (`depth = 1`) leaf subagent inside a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTier {
+    /// In-daemon `hrn NativeLoop` (`local-aigw` / API, 0 PTY).
+    TierA,
+    /// Passively observed native same-family subagent (e.g. Claude `Task`).
+    TierB,
+    /// Cross-family child `ConPTY` pane nested inside the parent tab's `ProcessJob`.
+    TierC,
+}
+
+/// Lifecycle state of a leaf subagent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    /// Accepted and queued to start.
+    Queued,
+    /// Actively executing.
+    Running,
+    /// Finished successfully; summary and artifact are available.
+    Completed,
+    /// Failed with an error.
+    Failed,
+    /// Cancelled / terminated before completion.
+    Cancelled,
+}
+
+impl SubagentStatus {
+    /// Whether this subagent has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Structured chat turn entry surfaced in the Mobile PWA `Chat` view and tab summaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnEntry {
+    /// Speaker role (`"user"`, `"assistant"`, or `"system"`).
+    pub role: String,
+    /// Message text captured from prompts, hooks, or transcript tailing.
+    pub text: String,
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+}
+
+/// Snapshot of a single leaf subagent belonging to a parent tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentPaneDto {
+    /// Unique subagent identifier within its parent tab (e.g. `sub_01`).
+    pub id: String,
+    /// Owning top-level tab identifier.
+    pub tab_id: String,
+    /// Live PTY pane identifier if this is a Tier C inspectable child `ConPTY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    /// Role profile name (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+    pub role: String,
+    /// Resolved runtime label (`hrn`, `claude`, `codex`, `agy`, `native`).
+    pub runtime: String,
+    /// Optional model alias or override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Execution tier (Tier A in-process, Tier B native passive, Tier C child `ConPTY`).
+    pub tier: SubagentTier,
+    /// Current execution state.
+    pub status: SubagentStatus,
+    /// Concise preview of the delegated task prompt.
+    pub prompt_preview: String,
+    /// Concise final summary once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Path to the full markdown artifact inside the tab's private artifacts directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    /// Isolated git worktree directory if spawned with `worktree = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Start timestamp in Unix milliseconds.
+    pub started_at_ms: u64,
+    /// Completion timestamp in Unix milliseconds, if finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// Error message when `status == SubagentStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Wire snapshot of a top-level `hrn-mux` tab and its flat leaf subagents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDto {
+    /// Stable tab identifier (`tab_0` for Conductor, `tab_1`, `tab_2`, ...).
+    pub id: String,
+    /// Numeric display slot (`0` for Conductor, `1..` for isolated project tabs).
+    pub index: usize,
+    /// Owning workspace identifier (`ws_1`, ...) for project tabs (`None` for Conductor `#0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Human-readable tab title.
+    pub title: String,
+    /// CLI driver backing this tab's main `ConPTY`.
+    pub driver: AgentDriverKind,
+    /// Working directory of the tab.
+    pub cwd: String,
+    /// Main PTY pane identifier (used with `/v1/mux/panes/{pane_id}/ws`).
+    pub pane_id: String,
+    /// Whether this is the privileged Tab `#0` Global Director (`HRN_HUB_ADMIN=1`).
+    #[serde(default)]
+    pub is_conductor: bool,
+    /// Orchestration role tier (`director`, `subdirector`, or `session`).
+    #[serde(default)]
+    pub role: TabRole,
+    /// Current busy/idle lifecycle state.
+    pub status: TabStatus,
+    /// Optional model override passed to the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Vendor CLI session/thread UUID captured via `SessionStart` hook (e.g. for `codex queue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_id: Option<String>,
+    /// Path to the CLI's native JSONL transcript if reported by hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    /// Latest assistant message or status note extracted from hooks/transcripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// Structured chat history entries for Mobile PWA `Chat` view.
+    #[serde(default)]
+    pub chat_history: Vec<ChatTurnEntry>,
+    /// Current PTY column count.
+    pub cols: u16,
+    /// Current PTY row count.
+    pub rows: u16,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Last update timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+    /// OS process exit code if the main pane has exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Flat (`depth = 1`) leaf subagents belonging exclusively to this tab.
+    #[serde(default)]
+    pub subagents: Vec<SubagentPaneDto>,
+}
+
+impl TabDto {
+    /// Effective orchestration role, reconciling legacy `is_conductor` wire messages.
+    #[must_use]
+    pub const fn effective_role(&self) -> TabRole {
+        if self.is_conductor {
+            TabRole::Director
+        } else {
+            self.role
+        }
+    }
+}
+
+/// Request body for `POST /v1/mux/tabs`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTabRequest {
+    /// Driver to launch inside the tab's `ConPTY`.
+    pub driver: AgentDriverKind,
+    /// Working directory path.
+    pub cwd: String,
+    /// Optional target workspace identifier (auto-matched/created from `cwd` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional explicit tab title (defaults to directory basename, `"Director"`, or `"Sub-director"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Legacy alias for `role = TabRole::Director` (granted `HRN_HUB_ADMIN=1`).
+    #[serde(default)]
+    pub is_conductor: bool,
+    /// Requested orchestration tier (`session`, `subdirector`, or `director`).
+    #[serde(default)]
+    pub role: TabRole,
+    /// Initial terminal width in columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Initial terminal height in rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Optional initial prompt submitted once the driver is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+}
+
+impl CreateTabRequest {
+    /// Effective requested role, honoring both `role` and legacy `is_conductor`.
+    #[must_use]
+    pub const fn effective_role(&self) -> TabRole {
+        if self.is_conductor {
+            TabRole::Director
+        } else {
+            self.role
+        }
+    }
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/prompt`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    /// Prompt text to inject using the driver's verified submit protocol.
+    pub prompt: String,
+}
+
+/// Request body for `POST /v1/mux/panes/{pane_id}/input`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PtyInputRequest {
+    /// Optional base64-encoded raw bytes to write directly to the PTY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Optional UTF-8 text payload to write (wrapped in bracketed paste when requested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Wrap `text` in `\x1b[200~` ... `\x1b[201~`.
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    /// Send a trailing `\r` after a short paste-commit delay.
+    #[serde(default)]
+    pub submit_enter: bool,
+}
+
+/// Request body for `POST /v1/mux/panes/{pane_id}/resize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyResizeRequest {
+    /// New width in columns.
+    pub cols: u16,
+    /// New height in rows.
+    pub rows: u16,
+}
+
+/// Text + ANSI state snapshot returned by `GET /v1/mux/panes/{pane_id}/snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSnapshotDto {
+    /// Pane identifier.
+    pub pane_id: String,
+    /// Width in columns.
+    pub cols: u16,
+    /// Height in rows.
+    pub rows: u16,
+    /// 0-based cursor row.
+    pub cursor_row: u16,
+    /// 0-based cursor column.
+    pub cursor_col: u16,
+    /// Whether the backing PTY child process is still running.
+    pub alive: bool,
+    /// Plain text contents of the current visible `vt100` screen.
+    pub screen_text: String,
+    /// Base64-encoded `vt100::Screen::state_formatted()` ANSI snapshot.
+    pub state_ansi_base64: String,
+}
+
+/// Normalized hook envelope posted by `hrn hook-sink` to `/api/hooks/{tab_id}[/{sub_id}]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookIngestBody {
+    /// Reporting driver (`claude`, `codex`, `agy`, `hrn`).
+    pub driver: String,
+    /// Hook event name (`SessionStart`, `UserPromptSubmit`, `Stop`, `turn_end`, ...).
+    pub event: String,
+    /// Original JSON payload read from the hook's stdin.
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/spawn`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubSpawnRequest {
+    /// Subagent role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+    pub role: String,
+    /// Task instructions for the leaf subagent.
+    pub prompt: String,
+    /// Optional explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Optional explicit model alias override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional explicit read-only override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Single entry inside a [`SubBatchRequest`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubBatchItem {
+    /// Subagent role profile.
+    pub role: String,
+    /// Task instructions for the leaf subagent.
+    pub prompt: String,
+    /// Optional explicit runtime override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Optional explicit model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Spawn inside an isolated git worktree.
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional explicit read-only override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/batch`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubBatchRequest {
+    /// Parallel leaf subagent definitions to fan out inside this tab.
+    pub items: Vec<SubBatchItem>,
+    /// Block until all spawned subagents finish (or `timeout_secs` elapses).
+    #[serde(default)]
+    pub wait: bool,
+    /// Optional wait timeout in seconds (defaults to 600s when `wait = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Request body for `POST /v1/tabs/{tab_id}/sub/wait`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubWaitRequest {
+    /// Subagent IDs belonging to this tab to wait for (empty = all running subagents in tab).
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Optional wait timeout in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Full result returned by `GET /v1/tabs/{tab_id}/sub/{sub_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubResultDto {
+    /// Subagent metadata and concise summary.
+    pub subagent: SubagentPaneDto,
+    /// Full markdown artifact contents if available on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_content: Option<String>,
+}
+
+/// JSON control message accepted on text frames of `/v1/mux/panes/{pane_id}/ws` and
+/// `/ws/pty/{pane_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PtyWsControl {
+    /// Resize the target PTY pane.
+    Resize {
+        /// New width in columns.
+        cols: u16,
+        /// New height in rows.
+        rows: u16,
+    },
+    /// Send UTF-8 text input to the target PTY pane (alternative to binary frames).
+    Input {
+        /// UTF-8 input string to write verbatim.
+        data: String,
+    },
+}
+
+/// Live multiplexer state-change event streamed over `GET /v1/mux/events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MuxEvent {
+    /// A new workspace was created.
+    WorkspaceCreated {
+        /// Full snapshot of the created workspace.
+        workspace: WorkspaceDto,
+    },
+    /// An existing workspace was renamed or updated.
+    WorkspaceUpdated {
+        /// Updated workspace snapshot.
+        workspace: WorkspaceDto,
+    },
+    /// A workspace and its owned tabs were closed.
+    WorkspaceClosed {
+        /// Identifier of the closed workspace.
+        workspace_id: String,
+    },
+    /// A new top-level tab was created.
+    TabCreated {
+        /// Full snapshot of the created tab.
+        tab: TabDto,
+    },
+    /// An existing tab changed state, title, metadata, or chat history.
+    TabUpdated {
+        /// Updated tab snapshot.
+        tab: TabDto,
+    },
+    /// A tab was closed and its `ProcessJob` terminated.
+    TabClosed {
+        /// Identifier of the closed tab.
+        tab_id: String,
+    },
+    /// A leaf subagent was created or changed state.
+    SubagentUpdated {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Updated subagent snapshot.
+        subagent: SubagentPaneDto,
+    },
+    /// A structured chat turn was recorded for a tab.
+    ChatMessage {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Recorded chat turn.
+        entry: ChatTurnEntry,
+    },
+    /// A native CLI hook arrived for a tab or child subagent.
+    HookReceived {
+        /// Owning tab identifier.
+        tab_id: String,
+        /// Child subagent identifier if sent by a Tier C leaf.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_id: Option<String>,
+        /// Driver name.
+        driver: String,
+        /// Hook event name.
+        event: String,
+    },
+    /// Daemon `[mux]` configuration was updated live.
+    ConfigUpdated {
+        /// Updated daemon configuration snapshot.
+        config: Box<MuxConfigDto>,
+    },
+}
+
+/// Monotonically sequenced SSE envelope emitted by `GET /v1/mux/events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MuxEventEnvelope {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Event payload.
+    pub event: MuxEvent,
+}
+
+/// Initial ANSI screen state + live raw output subscription returned when attaching a WebSocket
+/// client to a PTY pane.
+pub struct MuxPtyAttachment {
+    /// Current terminal width in columns.
+    pub cols: u16,
+    /// Current terminal height in rows.
+    pub rows: u16,
+    /// `vt100::Screen::state_formatted()` initial frame sent immediately on WebSocket connect.
+    pub initial_state: Vec<u8>,
+    /// Live raw PTY output byte stream.
+    pub output_rx: broadcast::Receiver<Vec<u8>>,
+}
+
+/// Backend port implemented by the `hrn` daemon's `MuxManager` to power `hrn-mux` HTTP, SSE,
+/// WebSocket PTY, hook ingestion, and horizontally-isolated subagent endpoints.
+pub trait MuxBackend: Send + Sync + 'static {
+    /// List all workspaces ordered by `index`.
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Create a new workspace rooted at `req.cwd`.
+    fn create_workspace(&self, _req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename an existing workspace.
+    fn rename_workspace(
+        &self,
+        _workspace_id: String,
+        _name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Close an existing workspace and all tabs belonging to it.
+    fn close_workspace(&self, _workspace_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename an existing top-level tab.
+    fn rename_tab(&self, _tab_id: String, _title: String) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "tab rename is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// List all active tabs ordered by `index` (Conductor `#0` first, then `1..N`).
+    fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>>;
+    /// Fetch a single tab snapshot by `tab_id`.
+    fn get_tab(&self, tab_id: String) -> BoxFuture<Result<TabDto>>;
+    /// Spawn a new isolated top-level tab (or opt-in Conductor `#0`) with its own `ProcessJob`.
+    fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>>;
+    /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
+    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>>;
+    /// Gracefully close `tab_id`, terminate its `ProcessJob`, and clean up ephemeral resources.
+    fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>>;
+    /// Capture a text + formatted ANSI snapshot of any live PTY pane (`pane_id`).
+    fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>>;
+    /// Write raw input or bracketed-paste text into `pane_id`.
+    fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>>;
+    /// Write raw bytes directly into `pane_id` without JSON/base64 encoding overhead.
+    fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
+        use base64::Engine as _;
+        let req = PtyInputRequest {
+            data_base64: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
+            text: None,
+            bracketed_paste: false,
+            submit_enter: false,
+        };
+        self.pane_input(pane_id, req)
+    }
+    /// Resize `pane_id` to `(cols, rows)`.
+    fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>>;
+    /// Attach a bidirectional PTY WebSocket stream to `pane_id`.
+    fn attach_pane_pty(&self, pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>>;
+    /// Subscribe to live multiplexer SSE events across all tabs.
+    fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>>;
+    /// Verify a per-tab `hrn hook-sink` bearer token in constant time.
+    fn verify_hook_token(&self, tab_id: &str, token: &str) -> bool;
+    /// Process an authenticated native CLI hook event for `tab_id` (and optional child `sub_id`).
+    fn ingest_hook(
+        &self,
+        tab_id: String,
+        sub_id: Option<String>,
+        body: HookIngestBody,
+    ) -> BoxFuture<Result<()>>;
+    /// Verify a horizontally-isolated `HRN_TAB_TOKEN` scoped strictly to `tab_id`.
+    fn verify_tab_token(&self, tab_id: &str, token: &str) -> bool;
+    /// List all leaf subagents belonging to `tab_id`.
+    fn sub_list(&self, tab_id: String) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Spawn one flat (`depth = 1`) leaf subagent inside `tab_id`.
+    fn sub_spawn(&self, tab_id: String, req: SubSpawnRequest)
+    -> BoxFuture<Result<SubagentPaneDto>>;
+    /// Spawn a parallel batch of flat (`depth = 1`) leaf subagents inside `tab_id`.
+    fn sub_batch(
+        &self,
+        tab_id: String,
+        req: SubBatchRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Wait for one or more leaf subagents inside `tab_id` to reach terminal status.
+    fn sub_wait(
+        &self,
+        tab_id: String,
+        req: SubWaitRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>>;
+    /// Fetch full metadata and markdown artifact content for `sub_id` inside `tab_id`.
+    fn sub_result(&self, tab_id: String, sub_id: String) -> BoxFuture<Result<SubResultDto>>;
+    /// Fetch the live daemon `[mux]` configuration and detected driver availability.
+    fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
+        Box::pin(async { Ok(MuxConfigDto::default()) })
+    }
+    /// Persist and apply updated daemon `[mux]` configuration.
+    fn update_mux_config(&self, _cfg: MuxConfigDto) -> BoxFuture<Result<MuxConfigDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "mux config updates are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Verify an L2 workspace-scoped `HRN_WS_TOKEN` strictly bound to `workspace_id`.
+    fn verify_workspace_token(&self, _workspace_id: &str, _token: &str) -> bool {
+        false
+    }
+    /// List all tabs belonging strictly to `workspace_id`.
+    fn list_workspace_tabs(&self, _workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Fetch one tab strictly belonging to `workspace_id`.
+    fn get_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Spawn a new L1 Main Agent session strictly inside `workspace_id`.
+    fn create_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _req: CreateTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Submit a prompt to a tab strictly belonging to `workspace_id`.
+    fn send_workspace_prompt(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _req: SendPromptRequest,
+    ) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename a tab strictly belonging to `workspace_id`.
+    fn rename_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _title: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Close a tab strictly belonging to `workspace_id`.
+    fn close_workspace_tab(&self, _workspace_id: String, _tab_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Capture a snapshot of a pane strictly belonging to `workspace_id`.
+    fn workspace_pane_snapshot(
+        &self,
+        _workspace_id: String,
+        _pane_id: String,
+    ) -> BoxFuture<Result<PaneSnapshotDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+}

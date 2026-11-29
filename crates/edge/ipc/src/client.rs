@@ -19,8 +19,10 @@ use serde::de::DeserializeOwned;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
@@ -73,12 +75,23 @@ impl DaemonEventStream {
     }
 }
 
+/// Reusable loopback HTTP/1.1 keep-alive connection slot shared across clones of [`IpcClient`].
+#[derive(Clone, Default)]
+struct ConnPool(Arc<AsyncMutex<Option<http1::SendRequest<Full<Bytes>>>>>);
+
+impl std::fmt::Debug for ConnPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnPool(..)")
+    }
+}
+
 /// Authenticated loopback client for a local or SSH-tunneled `hrn daemon`.
 #[derive(Clone, Debug)]
 pub struct IpcClient {
     addr: SocketAddr,
     token: String,
     expected_host_key: Option<String>,
+    pool: ConnPool,
 }
 
 impl IpcClient {
@@ -94,6 +107,7 @@ impl IpcClient {
             addr,
             token,
             expected_host_key,
+            pool: ConnPool::default(),
         })
     }
 
@@ -107,6 +121,16 @@ impl IpcClient {
     pub fn from_run_file_struct(rf: &RunFile) -> Result<Self> {
         let addr = rf.loopback_addr()?;
         Self::new(addr, rf.token.clone(), Some(rf.host_key.clone()))
+    }
+
+    /// Loopback socket address targeted by this client.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn token_str(&self) -> &str {
+        &self.token
     }
 
     /// Query `GET /v1/health` and verify the pinned `host_key` if configured.
@@ -217,7 +241,7 @@ impl IpcClient {
         })
     }
 
-    async fn request_json<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) async fn request_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -227,32 +251,80 @@ impl IpcClient {
             Some(payload) => Bytes::from(serde_json::to_vec(payload)?),
             None => Bytes::new(),
         };
-        let resp = self.send_raw(method, path, bytes).await?;
+        let cached = self.pool.0.lock().await.take();
+        let (mut sender, reused) = if let Some(mut s) = cached
+            && !s.is_closed()
+            && s.ready().await.is_ok()
+        {
+            (s, true)
+        } else {
+            (self.open_http1_sender().await?, false)
+        };
+        let req = self.build_request(method.clone(), path, bytes.clone())?;
+        let resp = match tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) if reused && (err.is_closed() || err.is_canceled()) => {
+                // Idle keep-alive socket was closed by the daemon before request transmission.
+                sender = self.open_http1_sender().await?;
+                let retry_req = self.build_request(method, path, bytes)?;
+                tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(retry_req))
+                    .await
+                    .map_err(|_| HrnError::Io("daemon HTTP request timed out".to_owned()))?
+                    .map_err(|e| HrnError::Io(format!("daemon HTTP request failed: {e}")))?
+            }
+            Ok(Err(e)) => {
+                return Err(HrnError::Io(format!("daemon HTTP request failed: {e}")));
+            }
+            Err(_) => {
+                return Err(HrnError::Io("daemon HTTP request timed out".to_owned()));
+            }
+        };
         if !resp.status().is_success() {
             return Err(parse_error_response(resp).await);
         }
         let raw = collect_body(resp.into_body(), MAX_RESPONSE_BODY).await?;
+        if !sender.is_closed() {
+            *self.pool.0.lock().await = Some(sender);
+        }
         serde_json::from_slice(&raw)
             .map_err(|e| HrnError::Internal(format!("decode daemon JSON response: {e}")))
     }
 
-    async fn send_raw(
+    pub(crate) async fn send_raw(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
     ) -> Result<http::Response<Incoming>> {
+        let mut sender = self.open_http1_sender().await?;
+        let req = self.build_request(method, path, body)?;
+        tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(req))
+            .await
+            .map_err(|_| HrnError::Io("daemon HTTP request timed out".to_owned()))?
+            .map_err(|e| HrnError::Io(format!("daemon HTTP request failed: {e}")))
+    }
+
+    async fn open_http1_sender(&self) -> Result<http1::SendRequest<Full<Bytes>>> {
         let stream = tokio::time::timeout(DEFAULT_TIMEOUT, TcpStream::connect(self.addr))
             .await
             .map_err(|_| HrnError::Io(format!("connect to daemon `{}` timed out", self.addr)))?
             .map_err(|e| HrnError::Io(format!("connect to daemon `{}` failed: {e}", self.addr)))?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        let _ = stream.set_nodelay(true);
+        let (sender, conn) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| HrnError::Io(format!("daemon HTTP/1 handshake failed: {e}")))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        Ok(sender)
+    }
 
+    fn build_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<Request<Full<Bytes>>> {
         let host_header = self.addr.to_string();
         let mut builder = Request::builder()
             .method(method)
@@ -262,13 +334,9 @@ impl IpcClient {
         if !body.is_empty() {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
         }
-        let req = builder
+        builder
             .body(Full::new(body))
-            .map_err(|e| HrnError::Internal(format!("build IPC request: {e}")))?;
-        tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(req))
-            .await
-            .map_err(|_| HrnError::Io("daemon HTTP request timed out".to_owned()))?
-            .map_err(|e| HrnError::Io(format!("daemon HTTP request failed: {e}")))
+            .map_err(|e| HrnError::Internal(format!("build IPC request: {e}")))
     }
 }
 
@@ -286,7 +354,7 @@ async fn collect_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn parse_error_response(resp: http::Response<Incoming>) -> HrnError {
+pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnError {
     let status = resp.status();
     let raw = collect_body(resp.into_body(), 64 * 1024)
         .await

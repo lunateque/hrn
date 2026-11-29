@@ -42,6 +42,16 @@ mod modelhub;
 mod modelhub_draw;
 mod modelhub_draw_rows;
 mod modelhub_ops;
+mod mux;
+mod mux_draw;
+mod mux_draw_modals;
+mod mux_draw_monitor;
+mod mux_keys;
+mod mux_modals_state;
+#[cfg(test)]
+mod mux_perf_bench;
+mod mux_state;
+mod mux_theme;
 mod notify;
 mod picker;
 mod pinned;
@@ -90,6 +100,10 @@ pub use git_ui::{
     BoxCommitMsgGenerator, CommitMsgGenerator, GitUiAction, GitWorkbench, run_git_workbench,
 };
 pub use git_ui_ops::{GitFileEntry, find_repo_root, validate_revision};
+pub use mux::{
+    MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiReceiver, MuxUiSender, MuxUiUpdate,
+    mux_channel, run_mux_tui,
+};
 pub use port::{
     AgentActivityItem, AgentActivityKind, AgentCounts, AgentDefRow, AgentHubEntry,
     AgentHubSnapshot, AgentHubStatus, ApprovalAsk, AskPrompt, Backend, CommitPreview,

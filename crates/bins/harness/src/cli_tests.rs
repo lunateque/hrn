@@ -528,3 +528,102 @@ fn commit_git_and_update_cli_parse() {
         "--canary and --stable must conflict"
     );
 }
+
+#[test]
+fn mux_and_sub_cli_parse_and_bare_hrn_routes_to_mux() {
+    // Bare `hrn` routes to `Command::Mux { command: None }`, while `hrn -c` / `hrn --no-session`
+    // keep routing to standalone `Command::Chat`.
+    let bare = Cli::try_parse_from(["hrn"]).expect("bare");
+    assert!(matches!(
+        crate::apply_no_session(bare.command, bare.no_session).expect("bare default"),
+        Command::Mux { command: None }
+    ));
+
+    let cont = Cli::try_parse_from(["hrn", "-c"]).expect("continue");
+    let was_bare = cont.command.is_none();
+    let cmd = crate::apply_no_session(cont.command, cont.no_session).expect("cont");
+    let cmd = crate::apply_continue_flag(cmd, cont.continue_session, was_bare).expect("cont");
+    assert!(matches!(
+        cmd,
+        Command::Chat(ChatArgs {
+            continue_session: true,
+            ..
+        })
+    ));
+
+    let nosess = Cli::try_parse_from(["hrn", "--no-session"]).expect("no-session");
+    assert!(matches!(
+        crate::apply_no_session(nosess.command, nosess.no_session).expect("nosess"),
+        Command::Chat(ChatArgs {
+            no_session: true,
+            ..
+        })
+    ));
+
+    // Explicit `hrn -c mux` is rejected as misplaced.
+    let bad_cont = Cli::try_parse_from(["hrn", "-c", "mux"]).expect("parse bad cont");
+    let was_bare = bad_cont.command.is_none();
+    let cmd = crate::apply_no_session(bad_cont.command, bad_cont.no_session).expect("no-sess");
+    assert!(crate::apply_continue_flag(cmd, bad_cont.continue_session, was_bare).is_err());
+
+    // Bare `hrn` inside an existing `hrn-mux` shell tab opens standalone chat directly,
+    // while explicit `hrn mux ls` still dispatches to `Command::Mux` (enforcing admin guards).
+    let nested_bare = Cli::try_parse_from(["hrn"]).expect("nested bare");
+    assert!(matches!(
+        crate::apply_no_session_in(nested_bare.command, nested_bare.no_session, true)
+            .expect("nested bare default"),
+        Command::Chat(_)
+    ));
+    let nested_mux = Cli::try_parse_from(["hrn", "mux", "ls"]).expect("nested mux ls");
+    assert!(matches!(
+        crate::apply_no_session_in(nested_mux.command, nested_mux.no_session, true)
+            .expect("nested explicit mux"),
+        Command::Mux { command: Some(_) }
+    ));
+
+    // `hrn mux` subcommands
+    assert!(Cli::try_parse_from(["hrn", "mux"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "mux", "ls", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "hrn", "mux", "new", "--driver", "codex", "--title", "api", "--prompt", "hi"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "mux", "send", "1", "run tests"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "mux", "screen", "#0", "--ansi"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "mux", "close", "tab_1"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "mux", "conductor", "--driver", "claude"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "mux", "stop"]).is_ok());
+
+    // `hrn sub` subcommands
+    assert!(Cli::try_parse_from(["hrn", "sub", "list", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "sub",
+            "spawn",
+            "--role",
+            "scout",
+            "--prompt",
+            "map codebase",
+            "--read-only",
+            "--wait",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "sub",
+            "batch",
+            "--json",
+            "[{\"role\":\"scout\",\"prompt\":\"hi\"}]",
+            "--wait",
+            "--output-json",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "sub", "wait", "sub_01", "--timeout-secs", "30"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "sub", "result", "sub_01", "--json"]).is_ok());
+}

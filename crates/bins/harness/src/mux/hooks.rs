@@ -1,0 +1,356 @@
+//! Normalized hook-event parsing and read-only JSONL transcript fallback for `claude`, `codex`,
+//! `agy`, and `hrn` tabs and Tier C child panes.
+
+use hrn_edge_ipc::{HookIngestBody, TabStatus};
+use hrn_edge_store::{JsonlTailer, TailEventKind, TailSource, TranscriptTailParser};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// Passively observed native subagent reported by Claude Code (`SubagentStart` hook).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassiveSubagentInfo {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    pub(crate) prompt_preview: String,
+}
+
+/// Normalized state updates extracted from one authenticated [`HookIngestBody`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedHookAction {
+    pub(crate) status: Option<TabStatus>,
+    pub(crate) cli_session_id: Option<String>,
+    pub(crate) transcript_path: Option<String>,
+    pub(crate) user_prompt: Option<String>,
+    pub(crate) assistant_text: Option<String>,
+    pub(crate) system_note: Option<String>,
+    pub(crate) passive_subagent_start: Option<PassiveSubagentInfo>,
+    pub(crate) passive_subagent_stop: Option<(String, Option<String>)>,
+    pub(crate) turn_finished: bool,
+}
+
+/// Normalize one incoming `claude`, `codex`, `agy`, or `hrn` hook payload into tab state updates.
+pub(crate) fn parse_hook_event(body: &HookIngestBody) -> ParsedHookAction {
+    let driver = body.driver.trim().to_ascii_lowercase();
+    let event = body.event.trim();
+    let payload = &body.payload;
+
+    match driver.as_str() {
+        "claude" | "claude-code" => parse_claude_hook(event, payload),
+        "codex" => parse_codex_hook(event, payload),
+        "agy" | "antigravity" => parse_agy_hook(event, payload),
+        _ => parse_hrn_hook(event, payload),
+    }
+}
+
+fn parse_claude_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let mut act = ParsedHookAction {
+        cli_session_id: str_field(payload, &["session_id", "sessionId"]),
+        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        ..ParsedHookAction::default()
+    };
+    match event {
+        "SessionStart" => act.status = Some(TabStatus::Idle),
+        "UserPromptSubmit" => {
+            act.status = Some(TabStatus::Working);
+            act.user_prompt = str_field(payload, &["prompt", "user_prompt", "message"]);
+        }
+        "Stop" => {
+            act.status = Some(TabStatus::Idle);
+            act.turn_finished = true;
+            act.assistant_text = str_field(
+                payload,
+                &[
+                    "last_assistant_message",
+                    "final_text",
+                    "message",
+                    "response",
+                ],
+            );
+        }
+        "Notification" => {
+            act.status = Some(TabStatus::WaitingInput);
+            act.system_note = str_field(payload, &["message", "title", "notification_type"]);
+        }
+        "SubagentStart" => {
+            let id = str_field(payload, &["agent_id", "subagent_id", "id"])
+                .unwrap_or_else(|| "claude_sub".to_owned());
+            let role = str_field(payload, &["agent_type", "subagent_type", "role"])
+                .unwrap_or_else(|| "task".to_owned());
+            let prompt_preview = str_field(payload, &["description", "prompt"])
+                .unwrap_or_else(|| format!("Claude {role}"));
+            act.passive_subagent_start = Some(PassiveSubagentInfo {
+                id,
+                role,
+                prompt_preview,
+            });
+        }
+        "SubagentStop" => {
+            if let Some(id) = str_field(payload, &["agent_id", "subagent_id", "id"]) {
+                let msg = str_field(
+                    payload,
+                    &["last_assistant_message", "summary", "result", "message"],
+                );
+                act.passive_subagent_stop = Some((id, msg));
+            }
+        }
+        _ => {}
+    }
+    act
+}
+
+fn parse_codex_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let mut act = ParsedHookAction {
+        cli_session_id: str_field(payload, &["session_id", "thread_id", "sessionId"]),
+        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        ..ParsedHookAction::default()
+    };
+    match event {
+        "SessionStart" => act.status = Some(TabStatus::Idle),
+        "UserPromptSubmit" => {
+            act.status = Some(TabStatus::Working);
+            act.user_prompt = str_field(payload, &["prompt", "message"]);
+        }
+        "Stop" => {
+            act.status = Some(TabStatus::Idle);
+            act.turn_finished = true;
+            act.assistant_text = str_field(
+                payload,
+                &["last_assistant_message", "final_text", "message"],
+            );
+        }
+        _ => {}
+    }
+    act
+}
+
+fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let mut act = ParsedHookAction {
+        cli_session_id: str_field(
+            payload,
+            &[
+                "session_id",
+                "conversation_id",
+                "conversationId",
+                "sessionId",
+            ],
+        ),
+        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        ..ParsedHookAction::default()
+    };
+    match event {
+        "SessionStart" => act.status = Some(TabStatus::Idle),
+        "PreInvocation" => {
+            act.status = Some(TabStatus::Working);
+            act.user_prompt = str_field(
+                payload,
+                &["lastUserInput", "prompt", "user_prompt", "message"],
+            );
+        }
+        "PostInvocation" => {
+            act.status = Some(TabStatus::Working);
+        }
+        "Stop" => {
+            let fully_idle = payload
+                .get("fullyIdle")
+                .or_else(|| payload.get("fully_idle"))
+                .and_then(Value::as_bool);
+            if fully_idle == Some(false) {
+                act.status = Some(TabStatus::Working);
+                act.turn_finished = false;
+            } else {
+                act.status = Some(TabStatus::Idle);
+                act.turn_finished = true;
+                act.assistant_text = str_field(
+                    payload,
+                    &[
+                        "last_assistant_message",
+                        "final_text",
+                        "response",
+                        "message",
+                    ],
+                );
+            }
+        }
+        _ => {}
+    }
+    act
+}
+
+fn parse_hrn_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let data = payload.get("data").unwrap_or(payload);
+    let effective_event = payload
+        .get("event")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(event);
+    let mut act = ParsedHookAction {
+        cli_session_id: str_field(payload, &["session_id", "sessionId"])
+            .or_else(|| str_field(data, &["session_id", "sessionId"])),
+        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        ..ParsedHookAction::default()
+    };
+    match effective_event {
+        "session_start" | "SessionStart" => act.status = Some(TabStatus::Idle),
+        "user_prompt" | "UserPromptSubmit" => {
+            act.status = Some(TabStatus::Working);
+            act.user_prompt = str_field(data, &["prompt", "text", "message"])
+                .or_else(|| str_field(payload, &["prompt", "text"]));
+        }
+        "pre_tool" | "post_tool" => {
+            act.status = Some(TabStatus::Working);
+        }
+        "turn_end" | "Stop" => {
+            act.status = Some(TabStatus::Idle);
+            act.turn_finished = true;
+            act.assistant_text = str_field(data, &["final_text", "last_assistant_message", "text"])
+                .or_else(|| str_field(payload, &["final_text", "last_assistant_message"]));
+            if let Some(err_msg) =
+                str_field(data, &["error"]).or_else(|| str_field(payload, &["error"]))
+            {
+                act.system_note = Some(err_msg);
+            }
+        }
+        _ => {}
+    }
+    act
+}
+
+/// Read the most recent assistant message from a native CLI JSONL transcript via
+/// `hrn_edge_store::{JsonlTailer, TranscriptTailParser}` (used especially for `agy`, whose `Stop`
+/// hook omits the assistant text and supplies `transcript_path` instead).
+pub(crate) fn read_last_assistant_from_transcript(driver: &str, path: &Path) -> Option<String> {
+    let source = TailSource::parse(driver)?;
+    let mut tailer = JsonlTailer::new(PathBuf::from(path));
+    let mut parser = TranscriptTailParser::new(source);
+    let events = tailer.poll_events(&mut parser).ok()?;
+    let mut last: Option<String> = None;
+    for ev in events {
+        if let TailEventKind::AssistantText { text } = ev.kind {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                last = Some(trimmed.to_owned());
+            }
+        }
+    }
+    last
+}
+
+fn str_field(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = obj
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn agy_stop_respects_fully_idle_flag() {
+        let busy = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "Stop".to_owned(),
+            payload: json!({"fullyIdle": false, "transcript_path": "/tmp/t.jsonl"}),
+        });
+        assert_eq!(busy.status, Some(TabStatus::Working));
+        assert!(!busy.turn_finished);
+
+        let idle = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "Stop".to_owned(),
+            payload: json!({"fullyIdle": true, "transcript_path": "/tmp/t.jsonl"}),
+        });
+        assert_eq!(idle.status, Some(TabStatus::Idle));
+        assert!(idle.turn_finished);
+        assert_eq!(idle.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+    }
+
+    #[test]
+    fn hrn_native_mux_sink_turn_end_extracts_final_text() {
+        let act = parse_hook_event(&HookIngestBody {
+            driver: "hrn".to_owned(),
+            event: "turn_end".to_owned(),
+            payload: json!({
+                "tab_id": "tab_1",
+                "event": "turn_end",
+                "session_id": "sess_1",
+                "data": {"final_text": "All tests pass"}
+            }),
+        });
+        assert_eq!(act.status, Some(TabStatus::Idle));
+        assert!(act.turn_finished);
+        assert_eq!(act.assistant_text.as_deref(), Some("All tests pass"));
+    }
+
+    #[test]
+    fn agy_pre_invocation_extracts_last_user_input_and_hrn_prefers_payload_event() {
+        let agy = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "PreInvocation".to_owned(),
+            payload: json!({"lastUserInput": "check tests", "conversationId": "c-1"}),
+        });
+        assert_eq!(agy.status, Some(TabStatus::Working));
+        assert_eq!(agy.user_prompt.as_deref(), Some("check tests"));
+        assert_eq!(agy.cli_session_id.as_deref(), Some("c-1"));
+
+        let hrn = parse_hook_event(&HookIngestBody {
+            driver: "hrn".to_owned(),
+            event: "turn_end".to_owned(),
+            payload: json!({"event": "session_start", "session_id": "s-2"}),
+        });
+        assert_eq!(hrn.status, Some(TabStatus::Idle));
+        assert!(!hrn.turn_finished);
+    }
+
+    #[test]
+    fn claude_subagent_start_and_stop_parse_passive_tier_b() {
+        let start = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "SubagentStart".to_owned(),
+            payload: json!({"agent_id": "a1", "agent_type": "Explore", "description": "Find routes"}),
+        });
+        let info = start.passive_subagent_start.expect("passive start");
+        assert_eq!(info.id, "a1");
+        assert_eq!(info.role, "Explore");
+
+        let stop = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "SubagentStop".to_owned(),
+            payload: json!({"agent_id": "a1", "last_assistant_message": "Found 3 routes"}),
+        });
+        assert_eq!(
+            stop.passive_subagent_stop,
+            Some(("a1".to_owned(), Some("Found 3 routes".to_owned())))
+        );
+    }
+
+    #[test]
+    fn read_last_assistant_from_agy_transcript_uses_jsonl_tailer() {
+        let path = std::env::temp_dir().join(format!(
+            "hrn-mux-agy-transcript-{}.jsonl",
+            std::process::id()
+        ));
+        let lines = concat!(
+            r#"{"type":"user","text":"hello"}"#,
+            "\n",
+            r#"{"type":"assistant","text":"first reply"}"#,
+            "\n",
+            r#"{"type":"assistant","text":"final answer 42"}"#,
+            "\n"
+        );
+        std::fs::write(&path, lines).expect("write transcript");
+        let text = read_last_assistant_from_transcript("agy", &path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text.as_deref(), Some("final answer 42"));
+    }
+}

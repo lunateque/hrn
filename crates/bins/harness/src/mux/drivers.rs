@@ -1,0 +1,1256 @@
+//! Verified Windows 11 `ConPTY` launch drivers for `claude`, `codex`, `agy`, `hrn`, and `shell`,
+//! including refcounted multi-tab hook-file injection/restoration, bracketed-paste submission,
+//! `codex queue` Turn 2+ injection, and graceful exit sequences.
+
+use crate::session_hub::lock_unpoisoned;
+use hrn_edge_ipc::AgentDriverKind;
+use hrn_edge_proc::{
+    ProcessJob, PtyPane, PtyPaneConfig, RunSpec, TempFileGuard, resolve_on_path, run_streaming,
+};
+use hrn_kernel::{CancelFlag, HrnError, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// Mandatory delay between bracketed-paste end (`\x1b[201~`) and `\r` submission so interactive
+/// TUI input editors commit pasted text before evaluating Enter.
+pub(crate) const PASTE_ENTER_DELAY: Duration = Duration::from_millis(200);
+const CLAUDE_TRUST_SETTLE_DELAY: Duration = Duration::from_millis(350);
+const CLAUDE_TRUST_ARROW_DELAY: Duration = Duration::from_millis(250);
+const CLAUDE_TRUST_CONFIRM_DELAY: Duration = Duration::from_millis(150);
+const CLAUDE_TRUST_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const CLAUDE_TRUST_WATCH_TIMEOUT: Duration = Duration::from_secs(12);
+const CODEX_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
+const HRN_MUX_HOOK_TAG: &str = "hrn-mux";
+
+static TEMP_JSON_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct HookFileSlot {
+    refcount: usize,
+    original_bytes: Option<Vec<u8>>,
+    created_parent_dir: bool,
+}
+
+static SHARED_HOOK_FILES: LazyLock<Mutex<HashMap<PathBuf, HookFileSlot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Refcounted RAII guard that merges `hrn-mux` hooks into a shared project file (such as
+/// `.codex/hooks.json` or `.agents/hooks.json`) and restores exact original bytes (or deletes the
+/// file and newly created parent dir) once the last referencing tab/leaf closes.
+#[derive(Debug)]
+pub(crate) struct SharedFileRestoreGuard {
+    path: PathBuf,
+}
+
+impl SharedFileRestoreGuard {
+    /// Acquire a refcounted merge guard on `path`, preserving existing user contents on first
+    /// acquisition and writing the merged bytes returned by `merge_fn`.
+    pub(crate) fn acquire_merged(
+        path: PathBuf,
+        merge_fn: impl FnOnce(Option<&[u8]>) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let mut table = lock_unpoisoned(&SHARED_HOOK_FILES);
+        let existing_bytes = if path.is_file() {
+            Some(std::fs::read(&path)?)
+        } else {
+            None
+        };
+        let merged = merge_fn(existing_bytes.as_deref())?;
+        let mut created_parent_dir = false;
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent)?;
+            created_parent_dir = true;
+        }
+        std::fs::write(&path, merged)?;
+
+        if let Some(slot) = table.get_mut(&path) {
+            slot.refcount = slot.refcount.saturating_add(1);
+        } else {
+            table.insert(
+                path.clone(),
+                HookFileSlot {
+                    refcount: 1,
+                    original_bytes: existing_bytes,
+                    created_parent_dir,
+                },
+            );
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for SharedFileRestoreGuard {
+    fn drop(&mut self) {
+        let mut table = lock_unpoisoned(&SHARED_HOOK_FILES);
+        let should_restore = if let Some(slot) = table.get_mut(&self.path) {
+            slot.refcount = slot.refcount.saturating_sub(1);
+            slot.refcount == 0
+        } else {
+            false
+        };
+        if !should_restore {
+            return;
+        }
+        let Some(slot) = table.remove(&self.path) else {
+            return;
+        };
+        if let Some(bytes) = slot.original_bytes {
+            let _ = std::fs::write(&self.path, bytes);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+            if slot.created_parent_dir
+                && let Some(parent) = self.path.parent()
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+/// Ephemeral filesystem cleanup guard tied to the lifetime of a `ConPTY` tab or Tier C leaf.
+#[derive(Debug)]
+pub(crate) enum CleanupGuard {
+    /// Per-tab temporary file (e.g. Claude `--settings` JSON) removed on drop.
+    TempFile(#[expect(dead_code, reason = "RAII guard held for Drop cleanup")] TempFileGuard),
+    /// Shared project hook file restored when the last referencing pane closes.
+    RestoreFile(
+        #[expect(dead_code, reason = "RAII guard held for Drop cleanup")] SharedFileRestoreGuard,
+    ),
+}
+
+/// Privilege and isolation role of a launched `ConPTY` pane across the 4-tier hierarchy:
+/// `Director` (L3 global) -> `Subdirector` (L2 workspace) -> `Main` (L1 session) -> `LeafSubagent` (L0 task).
+#[derive(Clone, Debug)]
+pub(crate) enum TabLaunchRole {
+    /// L1 isolated session (Main Agent): `HRN_TAB_TOKEN` scoped exclusively to `tab_id`.
+    Main {
+        tab_id: String,
+        tab_token: String,
+        workspace_id: Option<String>,
+        mux_url: String,
+    },
+    /// L2 workspace-scoped Sub-director: `HRN_WS_TOKEN` + `HRN_WORKSPACE_ID` scoped strictly to
+    /// one workspace. NEVER receives `HRN_HUB_ADMIN` or `HRN_MUX_ADMIN_TOKEN`.
+    Subdirector {
+        tab_id: String,
+        tab_token: String,
+        workspace_id: String,
+        workspace_name: String,
+        ws_token: String,
+        mux_url: String,
+    },
+    /// L3 Global Director (`tab_0`): granted `HRN_HUB_ADMIN=1` + admin token across all workspaces.
+    Director {
+        tab_id: String,
+        tab_token: String,
+        mux_url: String,
+        admin_token: String,
+    },
+    /// L0 flat (`depth = 1`) leaf subagent: receives `HRN_SUB_LEAF=1`, NEVER receives
+    /// `HRN_TAB_TOKEN`, `HRN_TAB_ID`, `HRN_WS_TOKEN`, `HRN_HUB_ADMIN`, or `HRN_MUX_ADMIN_TOKEN`.
+    LeafSubagent {
+        sub_id: String,
+        role: String,
+        instructions: String,
+    },
+}
+
+/// Complete launch parameters needed to construct a driver-specific [`PtyPaneConfig`].
+pub(crate) struct TabLaunchContext {
+    pub(crate) driver: AgentDriverKind,
+    pub(crate) cwd: PathBuf,
+    pub(crate) model: Option<String>,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) hook_url: String,
+    pub(crate) hook_token: String,
+    pub(crate) job: Arc<ProcessJob>,
+    pub(crate) role: TabLaunchRole,
+}
+
+/// Prepared `ConPTY` launch spec and associated RAII cleanup guards.
+pub(crate) struct DriverLaunchSpec {
+    pub(crate) pty_config: PtyPaneConfig,
+    pub(crate) cleanup_guards: Vec<CleanupGuard>,
+}
+
+/// Build the verified [`DriverLaunchSpec`] for a `claude`, `codex`, `agy`, `hrn`, or `shell` pane.
+pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSpec> {
+    let hrn_exe = resolve_hrn_binary()?;
+    let env = build_common_env(ctx);
+    let system_prompt = system_prompt_for_role(&ctx.role);
+    let is_leaf = matches!(ctx.role, TabLaunchRole::LeafSubagent { .. });
+
+    let (program, args, cleanup_guards) = match ctx.driver {
+        AgentDriverKind::Claude => build_claude_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
+        AgentDriverKind::Codex => build_codex_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
+        AgentDriverKind::Agy => build_agy_spec(&hrn_exe, ctx)?,
+        AgentDriverKind::Hrn => build_hrn_spec(&hrn_exe, ctx, &system_prompt, is_leaf),
+        AgentDriverKind::Shell => build_shell_spec(),
+    };
+
+    let mut pty_config = PtyPaneConfig::new(program, ctx.cwd.clone());
+    pty_config.args = args;
+    pty_config.env = env;
+    pty_config.cols = ctx.cols.max(20);
+    pty_config.rows = ctx.rows.max(6);
+    pty_config.job = Some(Arc::clone(&ctx.job));
+    pty_config.reply_queries = true;
+
+    Ok(DriverLaunchSpec {
+        pty_config,
+        cleanup_guards,
+    })
+}
+
+fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    env.insert("HRN_HOOK_URL".to_owned(), ctx.hook_url.clone());
+    env.insert("HRN_HOOK_TOKEN".to_owned(), ctx.hook_token.clone());
+    env.insert("HRN_MUX_DRIVER".to_owned(), ctx.driver.as_str().to_owned());
+    match &ctx.role {
+        TabLaunchRole::Main {
+            tab_id,
+            tab_token,
+            workspace_id,
+            mux_url,
+        } => {
+            env.insert("HRN_ROLE".to_owned(), "session".to_owned());
+            env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
+            env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
+            env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
+            if let Some(ws_id) = workspace_id {
+                env.insert("HRN_WORKSPACE_ID".to_owned(), ws_id.clone());
+            }
+        }
+        TabLaunchRole::Subdirector {
+            tab_id,
+            tab_token,
+            workspace_id,
+            ws_token,
+            mux_url,
+            ..
+        } => {
+            env.insert("HRN_ROLE".to_owned(), "subdirector".to_owned());
+            env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
+            env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
+            env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
+            env.insert("HRN_WORKSPACE_ID".to_owned(), workspace_id.clone());
+            env.insert("HRN_WS_TOKEN".to_owned(), ws_token.clone());
+        }
+        TabLaunchRole::Director {
+            tab_id,
+            tab_token,
+            mux_url,
+            admin_token,
+        } => {
+            env.insert("HRN_ROLE".to_owned(), "director".to_owned());
+            env.insert("HRN_MUX_URL".to_owned(), mux_url.clone());
+            env.insert("HRN_TAB_ID".to_owned(), tab_id.clone());
+            env.insert("HRN_TAB_TOKEN".to_owned(), tab_token.clone());
+            env.insert("HRN_HUB_ADMIN".to_owned(), "1".to_owned());
+            env.insert("HRN_MUX_ADMIN_TOKEN".to_owned(), admin_token.clone());
+        }
+        TabLaunchRole::LeafSubagent { sub_id, role, .. } => {
+            env.insert("HRN_ROLE".to_owned(), "subagent".to_owned());
+            env.insert("HRN_SUB_LEAF".to_owned(), "1".to_owned());
+            env.insert("HRN_SUB_ID".to_owned(), sub_id.clone());
+            env.insert("HRN_SUB_ROLE".to_owned(), role.clone());
+        }
+    }
+    env
+}
+
+fn system_prompt_for_role(role: &TabLaunchRole) -> String {
+    match role {
+        TabLaunchRole::Main { tab_id, .. } => format!(
+            "You are a Main Agent (L1 Session) running inside isolated `hrn` session `{tab_id}`. \
+             You can fan out flat (depth = 1) Task subagents via `hrn sub`: \
+             `hrn sub spawn --role <scout|implementer|reviewer|codex|claude|agy> --prompt \"...\" [--worktree]`, \
+             `hrn sub batch --json '[...]' --wait`, `hrn sub list`, `hrn sub wait <id>`, `hrn sub result <id>`. \
+             Your session is strictly isolated from sibling sessions and other workspaces."
+        ),
+        TabLaunchRole::Subdirector {
+            workspace_id,
+            workspace_name,
+            ..
+        } => format!(
+            "You are the Workspace Sub-director (L2) for workspace `{workspace_name}` (`{workspace_id}`). \
+             You orchestrate Main Agent sessions strictly inside this workspace via `hrn mux`: \
+             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`, \
+             `hrn mux send <session> \"<prompt>\"`, `hrn mux screen <session>`, `hrn mux rename <session> <title>`, \
+             `hrn mux close <session>`. \
+             Your authority is strictly isolated to workspace `{workspace_id}`; you cannot access other workspaces, \
+             the Global Director, or daemon settings. You may also spawn flat task subagents via `hrn sub`."
+        ),
+        TabLaunchRole::Director { .. } => {
+            "You are the Global Director (L3, Tab #0) of the `hrn` daemon with full cross-workspace authority (`HRN_HUB_ADMIN=1`). \
+             Hierarchy: Director (all workspaces) -> Sub-director (one workspace) -> Session (Main Agent) -> Task (flat subagent). \
+             You manage workspaces, Sub-directors, sessions, and daemon config via `hrn mux`: \
+             `hrn mux ws ls`, `hrn mux ws new <dir> [--name <name>]`, `hrn mux ws rename <ws> <name>`, `hrn mux ws close <ws>`, \
+             `hrn mux subdirector --workspace <ws> [--driver <drv>] [--prompt \"...\"]`, \
+             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> --workspace <ws> [--title <name>]`, \
+             `hrn mux send <tab> \"<prompt>\"`, `hrn mux screen <tab>`, `hrn mux close <tab>`, `hrn mux config`. \
+             Prefer delegating per-workspace execution to each workspace's Sub-director."
+                .to_owned()
+        }
+        TabLaunchRole::LeafSubagent {
+            role, instructions, ..
+        } => format!(
+            "You are a flat (depth = 1) Task subagent (L0) with role `{role}`. \
+             NEVER spawn nested subagents or invoke `hrn sub` / `hrn mux`. \
+             Complete the assigned task directly, concisely, and accurately. {instructions}"
+        ),
+    }
+}
+
+fn build_claude_spec(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+    system_prompt: &str,
+    is_leaf: bool,
+) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
+    let settings_json = build_claude_settings_json(hrn_exe);
+    let seq = TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let settings_path =
+        std::env::temp_dir().join(format!("hrn-mux-claude-{}-{seq}.json", std::process::id()));
+    let guard = TempFileGuard::new(settings_path);
+    std::fs::write(guard.path(), serde_json::to_vec_pretty(&settings_json)?)?;
+
+    let mut args = vec![
+        "--settings".to_owned(),
+        guard.path().to_string_lossy().into_owned(),
+        "--append-system-prompt".to_owned(),
+        system_prompt.to_owned(),
+    ];
+    if is_leaf {
+        args.push("--disallowedTools".to_owned());
+        args.push("Agent,Task".to_owned());
+    }
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    Ok((
+        resolve_claude_binary(),
+        args,
+        vec![CleanupGuard::TempFile(guard)],
+    ))
+}
+
+fn build_codex_spec(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+    system_prompt: &str,
+    is_leaf: bool,
+) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
+    let codex_bin = resolve_native_codex_binary()?;
+    let hooks_path = ctx.cwd.join(".codex").join("hooks.json");
+    let exe_owned = hrn_exe.to_path_buf();
+    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
+        merge_codex_hooks_json(existing, &exe_owned)
+    })?;
+
+    let mut args = vec![
+        "-c".to_owned(),
+        "check_for_update_on_startup=false".to_owned(),
+        "--dangerously-bypass-hook-trust".to_owned(),
+        "-c".to_owned(),
+        build_codex_trust_projects_toml(&ctx.cwd),
+        "-c".to_owned(),
+        format!(
+            "developer_instructions={}",
+            toml_basic_string(system_prompt)
+        ),
+    ];
+    if is_leaf {
+        args.push("-c".to_owned());
+        args.push("features.multi_agent=false".to_owned());
+    }
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("-m".to_owned());
+        args.push(model.to_owned());
+    }
+    Ok((codex_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
+}
+
+fn build_agy_spec(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
+    let agy_bin = resolve_agy_binary()?;
+    let hooks_path = ctx.cwd.join(".agents").join("hooks.json");
+    let exe_owned = hrn_exe.to_path_buf();
+    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
+        merge_agy_hooks_json(existing, &exe_owned)
+    })?;
+
+    let canonical = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let clean_path = strip_verbatim_prefix(&canonical);
+    let settings = serde_json::to_string(&json!({
+        "trustedWorkspaces": [clean_path]
+    }))?;
+    let mut args = vec!["--settings".to_owned(), settings];
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    Ok((agy_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
+}
+
+fn build_hrn_spec(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+    system_prompt: &str,
+    is_leaf: bool,
+) -> (String, Vec<String>, Vec<CleanupGuard>) {
+    let mut args = vec![
+        "chat".to_owned(),
+        "--append-system-prompt".to_owned(),
+        system_prompt.to_owned(),
+    ];
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    if is_leaf {
+        args.push("--no-session".to_owned());
+        args.push("--hook".to_owned());
+        args.push(format!(
+            "{} hook-sink --driver hrn --event turn_end",
+            quote_shell_arg(&hrn_exe.to_string_lossy())
+        ));
+    }
+    (hrn_exe.to_string_lossy().into_owned(), args, Vec::new())
+}
+
+fn build_shell_spec() -> (String, Vec<String>, Vec<CleanupGuard>) {
+    if let Ok(explicit) = std::env::var("HRN_SHELL_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return (explicit.trim().to_owned(), Vec::new(), Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pwsh) = resolve_on_path("pwsh.exe").or_else(|| resolve_on_path("pwsh")) {
+            return (
+                pwsh.to_string_lossy().into_owned(),
+                vec!["-NoLogo".to_owned()],
+                Vec::new(),
+            );
+        }
+        if let Some(ps) =
+            resolve_on_path("powershell.exe").or_else(|| resolve_on_path("powershell"))
+        {
+            return (
+                ps.to_string_lossy().into_owned(),
+                vec!["-NoLogo".to_owned()],
+                Vec::new(),
+            );
+        }
+        ("cmd.exe".to_owned(), Vec::new(), Vec::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        (shell, Vec::new(), Vec::new())
+    }
+}
+
+/// Resolve the currently running `hrn` executable path.
+pub(crate) fn resolve_hrn_binary() -> Result<PathBuf> {
+    std::env::current_exe()
+        .map_err(|e| HrnError::Io(format!("failed to resolve current `hrn` executable: {e}")))
+}
+
+/// Resolve the `claude` CLI binary (`HRN_CLAUDE_BIN` override or `PATH`).
+pub(crate) fn resolve_claude_binary() -> String {
+    if let Ok(explicit) = std::env::var("HRN_CLAUDE_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_owned();
+    }
+    resolve_on_path("claude")
+        .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned())
+}
+
+/// Resolve the native `codex` binary. On Windows this STRICTLY resolves native `codex.exe` (never
+/// `codex.cmd`, whose `cmd.exe` wrapper drops `ConPTY` interactive state).
+pub(crate) fn resolve_native_codex_binary() -> Result<String> {
+    if let Ok(explicit) = std::env::var("HRN_CODEX_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(explicit.trim().to_owned());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(found) = find_windows_native_codex() {
+            return Ok(found.to_string_lossy().into_owned());
+        }
+        Err(HrnError::Config(
+            "native `codex.exe` not found (refusing `codex.cmd` wrapper in ConPTY). \
+             Install `@openai/codex` or set `HRN_CODEX_BIN` to the native `codex.exe` path."
+                .to_owned(),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(found) = resolve_on_path("codex") {
+            return Ok(found.to_string_lossy().into_owned());
+        }
+        Err(HrnError::Config(
+            "`codex` binary not found on PATH; install `@openai/codex` or set `HRN_CODEX_BIN`."
+                .to_owned(),
+        ))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn codex_windows_candidate_paths(appdata: &Path) -> Vec<PathBuf> {
+    let npm_openai = appdata.join("npm").join("node_modules").join("@openai");
+    let roots = [
+        npm_openai
+            .join("codex")
+            .join("node_modules")
+            .join("@openai"),
+        npm_openai,
+    ];
+    let mut out = Vec::with_capacity(8);
+    for root in roots {
+        for (pkg, triple) in [
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        ] {
+            let vendor = root.join(pkg).join("vendor").join(triple);
+            // `@openai/codex-win32-*` packages ship the native binary under `vendor/<triple>/bin/`
+            // (and older layouts used `vendor/<triple>/codex/`).
+            out.push(vendor.join("bin").join("codex.exe"));
+            out.push(vendor.join("codex").join("codex.exe"));
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn find_windows_native_codex() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        for candidate in codex_windows_candidate_paths(Path::new(appdata.trim())) {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("codex.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the `agy` Antigravity CLI binary (`HRN_AGY_BIN`, `discover_agy_binary`, or `PATH`).
+pub(crate) fn resolve_agy_binary() -> Result<String> {
+    if let Ok(explicit) = std::env::var("HRN_AGY_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(explicit.trim().to_owned());
+    }
+    if let Some(found) = hrn_edge_llm::discover_agy_binary(None) {
+        return Ok(found.to_string_lossy().into_owned());
+    }
+    if let Some(found) = resolve_on_path("agy") {
+        return Ok(found.to_string_lossy().into_owned());
+    }
+    Err(HrnError::Config(
+        "Antigravity CLI (`agy`) not found on PATH; install `agy` or set `HRN_AGY_BIN`".to_owned(),
+    ))
+}
+
+/// Build the per-tab Claude `--settings` JSON wiring `SessionStart`, `UserPromptSubmit`, `Stop`,
+/// `Notification`, `SubagentStart`, and `SubagentStop` to `hrn hook-sink`.
+pub(crate) fn build_claude_settings_json(hrn_exe: &Path) -> Value {
+    let make_event = |event: &str| {
+        let cmd = format!(
+            "{} hook-sink --driver claude --event {event}",
+            quote_shell_arg(&hrn_exe.to_string_lossy())
+        );
+        json!([
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 5
+                    }
+                ]
+            }
+        ])
+    };
+    json!({
+        "hooks": {
+            "SessionStart": make_event("SessionStart"),
+            "UserPromptSubmit": make_event("UserPromptSubmit"),
+            "Stop": make_event("Stop"),
+            "Notification": make_event("Notification"),
+            "SubagentStart": make_event("SubagentStart"),
+            "SubagentStop": make_event("SubagentStop")
+        }
+    })
+}
+
+/// Merge `hrn-mux` hook entries into `.codex/hooks.json`, preserving any existing user hooks.
+pub(crate) fn merge_codex_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) -> Result<Vec<u8>> {
+    let mut root: Value = existing
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(map) = root.as_object_mut()
+        && !map.get("hooks").is_some_and(Value::is_object)
+    {
+        map.insert("hooks".to_owned(), json!({}));
+    }
+    let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Err(HrnError::Internal(
+            "codex hooks root is not an object".to_owned(),
+        ));
+    };
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        let cmd = codex_hook_command(hrn_exe, event);
+        let entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "statusMessage": HRN_MUX_HOOK_TAG,
+                    "timeout": 5
+                }
+            ]
+        });
+        upsert_hook_array(hooks_obj, event, entry, HRN_MUX_HOOK_TAG);
+    }
+    Ok(serde_json::to_vec_pretty(&root)?)
+}
+
+/// Merge `hrn-mux` hook entries into `.agents/hooks.json` using the official Antigravity
+/// top-level named-hook schema (`{"hrn-mux": {"SessionStart": [...], ...}}`), preserving any
+/// existing user named hooks.
+pub(crate) fn merge_agy_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) -> Result<Vec<u8>> {
+    let mut root: Value = existing
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let Some(map) = root.as_object_mut() else {
+        return Err(HrnError::Internal(
+            "agy hooks root is not an object".to_owned(),
+        ));
+    };
+    let mut mux_events = serde_json::Map::new();
+    for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        let cmd = format!(
+            "{} hook-sink --driver agy --event {event}",
+            quote_shell_arg(&hrn_exe.to_string_lossy())
+        );
+        mux_events.insert(
+            event.to_owned(),
+            json!([
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }
+            ]),
+        );
+    }
+    map.insert(HRN_MUX_HOOK_TAG.to_owned(), Value::Object(mux_events));
+    Ok(serde_json::to_vec_pretty(&root)?)
+}
+
+fn upsert_hook_array(
+    hooks_obj: &mut serde_json::Map<String, Value>,
+    event: &str,
+    entry: Value,
+    tag: &str,
+) {
+    let arr = hooks_obj
+        .entry(event.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !arr.is_array() {
+        *arr = Value::Array(Vec::new());
+    }
+    if let Some(list) = arr.as_array_mut() {
+        list.retain(|item| !item_has_mux_tag(item, tag));
+        list.push(entry);
+    }
+}
+
+fn item_has_mux_tag(item: &Value, tag: &str) -> bool {
+    item.get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("statusMessage").and_then(Value::as_str) == Some(tag)
+                    || h.get("tag").and_then(Value::as_str) == Some(tag)
+                    || h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("hook-sink"))
+            })
+        })
+}
+
+fn codex_hook_command(hrn_exe: &Path, event: &str) -> String {
+    let exe = hrn_exe.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let escaped = exe.replace('"', "`\"");
+        format!("& \"{escaped}\" hook-sink --driver codex --event {event}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "{} hook-sink --driver codex --event {event}",
+            quote_shell_arg(&exe)
+        )
+    }
+}
+
+/// Build the `-c projects={...}` TOML inline table trusting all normalized path forms of `cwd`
+/// so Codex skips its interactive workspace-trust modal on Windows and Unix.
+pub(crate) fn build_codex_trust_projects_toml(cwd: &Path) -> String {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let plain = strip_verbatim_prefix(&canonical);
+    let mut forms = Vec::new();
+    let push_unique = |list: &mut Vec<String>, s: String| {
+        if !s.is_empty() && !list.contains(&s) {
+            list.push(s);
+        }
+    };
+    push_unique(&mut forms, plain.clone());
+    let forward = plain.replace('\\', "/");
+    push_unique(&mut forms, forward);
+    if cfg!(windows) {
+        let backslash = plain.replace('/', "\\");
+        push_unique(&mut forms, backslash.clone());
+        if !backslash.starts_with(r"\\?\") {
+            push_unique(&mut forms, format!(r"\\?\{backslash}"));
+        }
+    }
+    let entries: Vec<String> = forms
+        .into_iter()
+        .map(|p| format!("{}={{trust_level=\"trusted\"}}", toml_basic_string(&p)))
+        .collect();
+    format!("projects={{{}}}", entries.join(","))
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+}
+
+fn toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn quote_shell_arg(raw: &str) -> String {
+    let escaped = raw.replace('"', r#"\""#);
+    format!("\"{escaped}\"")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaudeTrustChoice {
+    /// Cursor is currently positioned on the `Yes, I trust...` option.
+    Yes,
+    /// Cursor is currently positioned on `No, exit`, with `Yes, I trust...` above or below it.
+    No { yes_is_below: bool },
+    /// Both lines are visible, but the active selection marker could not be conclusively read.
+    Ambiguous,
+}
+
+fn line_has_selection_cursor(line: &str, option_needle: &str) -> bool {
+    let Some(pos) = line.find(option_needle) else {
+        return false;
+    };
+    let prefix = line.get(..pos).unwrap_or_default();
+    prefix.contains('❯')
+        || prefix.contains('>')
+        || prefix.contains('▸')
+        || prefix.contains('›')
+        || prefix.contains('●')
+}
+
+fn parse_claude_trust_dialog(screen: &str) -> Option<ClaudeTrustChoice> {
+    let mut yes_line: Option<(usize, &str)> = None;
+    let mut no_line: Option<(usize, &str)> = None;
+    for (idx, line) in screen.lines().enumerate() {
+        if yes_line.is_none() && line.contains("Yes, I trust") {
+            yes_line = Some((idx, line));
+        }
+        if no_line.is_none() && line.contains("No, exit") {
+            no_line = Some((idx, line));
+        }
+    }
+    let (yes_idx, yes_text) = yes_line?;
+    let (no_idx, no_text) = no_line?;
+    let yes_sel = line_has_selection_cursor(yes_text, "Yes, I trust");
+    let no_sel = line_has_selection_cursor(no_text, "No, exit");
+    match (yes_sel, no_sel) {
+        (true, false) => Some(ClaudeTrustChoice::Yes),
+        (false, true) => Some(ClaudeTrustChoice::No {
+            yes_is_below: yes_idx > no_idx,
+        }),
+        _ => Some(ClaudeTrustChoice::Ambiguous),
+    }
+}
+
+/// Spawn the closed-loop Claude workspace-trust confirmation watcher.
+///
+/// Inspects the live `vt100` screen to locate the selection cursor (`❯`/`>`) on `"Yes, I trust"`
+/// vs `"No, exit"`, moves the cursor onto `"Yes, I trust"` when `"No, exit"` is selected, and
+/// NEVER sends `\r` until the screen confirms `"Yes, I trust"` is highlighted.
+pub(crate) fn spawn_claude_trust_watcher(pane: Arc<PtyPane>) {
+    tokio::spawn(async move {
+        let deadline = Instant::now() + CLAUDE_TRUST_WATCH_TIMEOUT;
+        let mut seen_dialog = false;
+        let mut nav_attempt: usize = 0;
+        while Instant::now() < deadline {
+            if !pane.is_alive() {
+                return;
+            }
+            let screen = pane.screen_text();
+            match parse_claude_trust_dialog(&screen) {
+                None => {
+                    if seen_dialog {
+                        return;
+                    }
+                    tokio::time::sleep(CLAUDE_TRUST_POLL_INTERVAL).await;
+                }
+                Some(choice) => {
+                    if !seen_dialog {
+                        seen_dialog = true;
+                        // Give Ink's raw stdin listener time to mount after initial paint.
+                        tokio::time::sleep(CLAUDE_TRUST_SETTLE_DELAY).await;
+                        continue;
+                    }
+                    match choice {
+                        ClaudeTrustChoice::Yes => {
+                            tokio::time::sleep(CLAUDE_TRUST_CONFIRM_DELAY).await;
+                            if !pane.is_alive() {
+                                return;
+                            }
+                            if parse_claude_trust_dialog(&pane.screen_text())
+                                == Some(ClaudeTrustChoice::Yes)
+                            {
+                                let _ = pane.write_input(b"\r");
+                                tokio::time::sleep(CLAUDE_TRUST_SETTLE_DELAY).await;
+                            }
+                        }
+                        ClaudeTrustChoice::No { yes_is_below } => {
+                            let keys: [&[u8]; 4] = if yes_is_below {
+                                [b"\x1b[B", b"\x1bOB", b"j", b"2"]
+                            } else {
+                                [b"\x1b[A", b"\x1bOA", b"k", b"1"]
+                            };
+                            if let Some(seq) = keys.get(nav_attempt % keys.len()) {
+                                nav_attempt = nav_attempt.saturating_add(1);
+                                let _ = pane.write_input(seq);
+                            }
+                            tokio::time::sleep(CLAUDE_TRUST_ARROW_DELAY).await;
+                        }
+                        ClaudeTrustChoice::Ambiguous => {
+                            tokio::time::sleep(CLAUDE_TRUST_POLL_INTERVAL).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Submit a prompt to a running agent `PtyPane` using the verified driver protocol:
+/// - Codex Turn 2+ (when `cli_session_id` is known and `use_codex_queue` is true): tries
+///   `<native_codex.exe> queue --thread <id> --message <prompt>`, falling back to bracketed paste.
+/// - All others: `write_bracketed_paste` + 200 ms `PASTE_ENTER_DELAY` + `\r`.
+pub(crate) async fn submit_prompt_to_pane(
+    driver: AgentDriverKind,
+    cwd: &Path,
+    pane: &PtyPane,
+    cli_session_id: Option<&str>,
+    use_codex_queue: bool,
+    prompt: &str,
+) -> Result<()> {
+    if driver == AgentDriverKind::Shell {
+        pane.write_input(prompt.as_bytes())?;
+        return pane.write_input(b"\r");
+    }
+    if driver == AgentDriverKind::Codex
+        && use_codex_queue
+        && let Some(thread_id) = cli_session_id.filter(|s| !s.trim().is_empty())
+        && try_codex_queue(cwd, thread_id, prompt).await
+    {
+        return Ok(());
+    }
+    pane.write_bracketed_paste(prompt)?;
+    tokio::time::sleep(PASTE_ENTER_DELAY).await;
+    pane.write_input(b"\r")
+}
+
+async fn try_codex_queue(cwd: &Path, thread_id: &str, prompt: &str) -> bool {
+    let Ok(program) = resolve_native_codex_binary() else {
+        return false;
+    };
+    let spec = RunSpec {
+        program,
+        args: vec![
+            "queue".to_owned(),
+            "--thread".to_owned(),
+            thread_id.to_owned(),
+            "--message".to_owned(),
+            prompt.to_owned(),
+        ],
+        cwd: cwd.to_path_buf(),
+        env: BTreeMap::new(),
+        timeout: CODEX_QUEUE_TIMEOUT,
+        max_output_bytes: 16 * 1024,
+    };
+    matches!(
+        run_streaming(&spec, &CancelFlag::new(), |_| {}).await,
+        Ok(out) if out.exit_code == Some(0) && !out.timed_out
+    )
+}
+
+/// Send the driver's verified graceful shutdown sequence prior to `ProcessJob` termination.
+pub(crate) async fn graceful_exit_pane(driver: AgentDriverKind, pane: &PtyPane) {
+    if !pane.is_alive() {
+        return;
+    }
+    match driver {
+        AgentDriverKind::Claude | AgentDriverKind::Hrn => {
+            let _ = pane.write_input(b"/exit\r");
+        }
+        AgentDriverKind::Shell => {
+            let _ = pane.write_input(b"exit\r");
+        }
+        AgentDriverKind::Agy => {
+            let _ = pane.write_input(b"\x03");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if pane.is_alive() {
+                let _ = pane.write_input(b"\x03");
+            }
+        }
+        AgentDriverKind::Codex => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_trust_projects_toml_escapes_and_includes_forward_slashes() {
+        let dir = PathBuf::from(r"C:\Users\Anek\proj");
+        let toml = build_codex_trust_projects_toml(&dir);
+        assert!(toml.starts_with("projects={"), "{toml}");
+        assert!(toml.contains("trust_level=\"trusted\""), "{toml}");
+        assert!(toml.contains("C:/Users/Anek/proj"), "{toml}");
+    }
+
+    #[test]
+    fn claude_settings_json_contains_all_lifecycle_hooks() {
+        let val = build_claude_settings_json(Path::new(r"C:\bin\hrn.exe"));
+        let hooks = val
+            .get("hooks")
+            .and_then(Value::as_object)
+            .expect("hooks obj");
+        for ev in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "Stop",
+            "Notification",
+            "SubagentStart",
+            "SubagentStop",
+        ] {
+            assert!(hooks.contains_key(ev), "missing {ev}");
+        }
+    }
+
+    #[test]
+    fn shared_file_restore_guard_refcounts_and_preserves_user_hooks() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-mux-guard-test-{}-{}",
+            std::process::id(),
+            TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let hooks_file = dir.join(".codex").join("hooks.json");
+        std::fs::create_dir_all(hooks_file.parent().expect("parent")).expect("mkdir");
+        let original =
+            br#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user"}]}]}}"#;
+        std::fs::write(&hooks_file, original).expect("seed");
+
+        {
+            let g1 = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
+                merge_codex_hooks_json(ex, Path::new("/bin/hrn"))
+            })
+            .expect("g1");
+            let g2 = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
+                merge_codex_hooks_json(ex, Path::new("/bin/hrn"))
+            })
+            .expect("g2");
+
+            let during: Value =
+                serde_json::from_slice(&std::fs::read(&hooks_file).expect("read")).expect("json");
+            let stop = during["hooks"]["Stop"].as_array().expect("stop array");
+            assert_eq!(
+                stop.len(),
+                2,
+                "must preserve user hook + single hrn-mux hook"
+            );
+
+            drop(g1);
+            assert!(hooks_file.is_file());
+            let still_merged: Value =
+                serde_json::from_slice(&std::fs::read(&hooks_file).expect("read")).expect("json");
+            assert_eq!(
+                still_merged["hooks"]["Stop"].as_array().expect("arr").len(),
+                2
+            );
+            drop(g2);
+        }
+
+        let restored = std::fs::read(&hooks_file).expect("read restored");
+        assert_eq!(restored, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_file_restore_guard_removes_created_file_and_dir_when_absent_before() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-mux-guard-new-{}-{}",
+            std::process::id(),
+            TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let hooks_file = dir.join(".agents").join("hooks.json");
+        {
+            let _g = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
+                merge_agy_hooks_json(ex, Path::new("/bin/hrn"))
+            })
+            .expect("acquire");
+            assert!(hooks_file.is_file());
+        }
+        assert!(!hooks_file.exists());
+        assert!(!dir.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_hooks_json_uses_named_top_level_key_and_preserves_user_hooks() {
+        let existing = br#"{"user-guard":{"PreToolUse":[{"type":"command","command":"echo ok"}]}}"#;
+        let merged = merge_agy_hooks_json(Some(existing), Path::new(r"C:\bin\hrn.exe"))
+            .expect("merge agy hooks");
+        let parsed: Value = serde_json::from_slice(&merged).expect("json");
+        assert!(parsed.get("user-guard").is_some(), "must keep user hooks");
+        assert!(parsed.get("hooks").is_none(), "agy uses named root keys");
+        let mux = parsed
+            .get(HRN_MUX_HOOK_TAG)
+            .and_then(Value::as_object)
+            .expect("hrn-mux key");
+        for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            let handlers = mux.get(ev).and_then(Value::as_array).expect("event array");
+            assert_eq!(handlers.len(), 1);
+            assert_eq!(handlers[0]["type"], "command");
+            assert!(
+                handlers[0]["command"]
+                    .as_str()
+                    .expect("cmd")
+                    .contains("hook-sink --driver agy")
+            );
+        }
+    }
+
+    #[test]
+    fn codex_windows_candidates_check_bin_and_hoisted_layouts() {
+        let candidates = codex_windows_candidate_paths(Path::new(r"C:\Users\Anek\AppData\Roaming"));
+        let joined: Vec<String> = candidates
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\"))
+            .collect();
+        assert!(
+            joined[0].ends_with(
+                r"npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe"
+            ),
+            "expected vendor/<triple>/bin/codex.exe first, got {}",
+            joined[0]
+        );
+        assert!(joined.iter().any(|p| p.ends_with(
+            r"npm\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe"
+        )));
+    }
+
+    #[test]
+    fn parse_claude_trust_dialog_detects_cursor_on_no_or_yes() {
+        let no_first =
+            "Do you trust the files in this folder?\n\n ❯ No, exit\n   Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(no_first),
+            Some(ClaudeTrustChoice::No { yes_is_below: true })
+        );
+
+        let yes_moved =
+            "Do you trust the files in this folder?\n\n   No, exit\n ❯ Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(yes_moved),
+            Some(ClaudeTrustChoice::Yes)
+        );
+
+        let yes_above_no = "  1. Yes, I trust this folder\n❯ 2. No, exit\n";
+        assert_eq!(
+            parse_claude_trust_dialog(yes_above_no),
+            Some(ClaudeTrustChoice::No {
+                yes_is_below: false
+            })
+        );
+
+        let no_cursor = "  No, exit\n  Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(no_cursor),
+            Some(ClaudeTrustChoice::Ambiguous)
+        );
+
+        assert_eq!(
+            parse_claude_trust_dialog("Welcome to Claude Code\n❯ "),
+            None
+        );
+    }
+
+    #[test]
+    fn common_env_enforces_four_tier_token_isolation() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let make_ctx = |role: TabLaunchRole| TabLaunchContext {
+            driver: AgentDriverKind::Hrn,
+            cwd: PathBuf::from("."),
+            model: None,
+            cols: 120,
+            rows: 36,
+            hook_url: "http://127.0.0.1:9999/hook".to_owned(),
+            hook_token: "hook_tok".to_owned(),
+            job: Arc::clone(&job),
+            role,
+        };
+
+        let director = build_common_env(&make_ctx(TabLaunchRole::Director {
+            tab_id: "tab_0".to_owned(),
+            tab_token: "t0".to_owned(),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+            admin_token: "admin_secret".to_owned(),
+        }));
+        assert_eq!(
+            director.get("HRN_ROLE").map(String::as_str),
+            Some("director")
+        );
+        assert_eq!(director.get("HRN_HUB_ADMIN").map(String::as_str), Some("1"));
+        assert_eq!(
+            director.get("HRN_MUX_ADMIN_TOKEN").map(String::as_str),
+            Some("admin_secret")
+        );
+        assert!(!director.contains_key("HRN_WS_TOKEN"));
+
+        let subdirector = build_common_env(&make_ctx(TabLaunchRole::Subdirector {
+            tab_id: "tab_1".to_owned(),
+            tab_token: "t1".to_owned(),
+            workspace_id: "ws_1".to_owned(),
+            workspace_name: "api".to_owned(),
+            ws_token: "ws_secret_1".to_owned(),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        }));
+        assert_eq!(
+            subdirector.get("HRN_ROLE").map(String::as_str),
+            Some("subdirector")
+        );
+        assert_eq!(
+            subdirector.get("HRN_WORKSPACE_ID").map(String::as_str),
+            Some("ws_1")
+        );
+        assert_eq!(
+            subdirector.get("HRN_WS_TOKEN").map(String::as_str),
+            Some("ws_secret_1")
+        );
+        assert!(!subdirector.contains_key("HRN_HUB_ADMIN"));
+        assert!(!subdirector.contains_key("HRN_MUX_ADMIN_TOKEN"));
+
+        let session = build_common_env(&make_ctx(TabLaunchRole::Main {
+            tab_id: "tab_2".to_owned(),
+            tab_token: "t2".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        }));
+        assert_eq!(session.get("HRN_ROLE").map(String::as_str), Some("session"));
+        assert_eq!(session.get("HRN_TAB_TOKEN").map(String::as_str), Some("t2"));
+        assert!(!session.contains_key("HRN_WS_TOKEN"));
+        assert!(!session.contains_key("HRN_HUB_ADMIN"));
+        assert!(!session.contains_key("HRN_MUX_ADMIN_TOKEN"));
+
+        let leaf = build_common_env(&make_ctx(TabLaunchRole::LeafSubagent {
+            sub_id: "sub_01".to_owned(),
+            role: "scout".to_owned(),
+            instructions: String::new(),
+        }));
+        assert_eq!(leaf.get("HRN_ROLE").map(String::as_str), Some("subagent"));
+        assert_eq!(leaf.get("HRN_SUB_LEAF").map(String::as_str), Some("1"));
+        assert!(!leaf.contains_key("HRN_TAB_TOKEN"));
+        assert!(!leaf.contains_key("HRN_WS_TOKEN"));
+        assert!(!leaf.contains_key("HRN_HUB_ADMIN"));
+        assert!(!leaf.contains_key("HRN_MUX_ADMIN_TOKEN"));
+    }
+}

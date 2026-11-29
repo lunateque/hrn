@@ -49,6 +49,35 @@ pub(super) fn run(cli: &Cli) -> Option<Result<ExitCode>> {
     }
     match command {
         Command::Tool { argv } => Some(hrn_edge_ipc::tool_shim(argv)),
+        Command::HookSink {
+            url,
+            token,
+            driver,
+            event,
+        } => {
+            let resolved_url = url
+                .clone()
+                .or_else(|| std::env::var("HRN_HOOK_URL").ok())
+                .unwrap_or_default();
+            let resolved_token = token
+                .clone()
+                .or_else(|| std::env::var("HRN_HOOK_TOKEN").ok())
+                .unwrap_or_default();
+            if !resolved_url.is_empty() && !resolved_token.is_empty() {
+                let payload = hrn_edge_ipc::read_hook_stdin_json();
+                let body = hrn_edge_ipc::HookIngestBody {
+                    driver: driver.clone(),
+                    event: event.clone(),
+                    payload,
+                };
+                // Never fail the host CLI hook on transient daemon shutdown; deliver best-effort.
+                let _ = hrn_edge_ipc::post_hook_sync(&resolved_url, &resolved_token, &body);
+            }
+            // Emit valid empty JSON object on stdout (required by `agy` and accepted by `claude`,
+            // `codex`, and `hrn` hooks as a clean no-op proceed response).
+            crate::term::out("{}\n");
+            Some(Ok(ExitCode::SUCCESS))
+        }
         Command::Sessions { command } => Some(ok_unit(sessions_command(command.as_ref()))),
         Command::Gc(args) => Some(ok_unit(gc_command(&cli.config, args))),
         Command::Stats => Some(ok_unit(stats_command(&cli.config))),

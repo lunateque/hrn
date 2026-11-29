@@ -1493,6 +1493,7 @@ dependencies = [
  "arboard",
  "base64",
  "crossterm",
+ "hrn-edge-ipc",
  "hrn-kernel",
  "image",
  "pulldown-cmark",
@@ -1502,6 +1503,7 @@ dependencies = [
  "similar",
  "toml",
  "unicode-width 0.2.3",
+ "vt100",
 ]
 
 [[package]]

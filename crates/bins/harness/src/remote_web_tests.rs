@@ -215,6 +215,7 @@ async fn runtime_mobile_backend_serves_pairing_sessions_and_rbac_over_http() {
         store,
         cwd,
         vec!["flash".to_owned(), "opus".to_owned()],
+        None,
     ));
     let handle =
         MobileWebServer::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), backend)

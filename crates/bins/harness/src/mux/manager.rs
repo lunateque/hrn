@@ -1,0 +1,2342 @@
+//! Stateful `hrn-mux` multiplexer manager implementing [`MuxBackend`]: owns per-tab `ProcessJob`
+//! isolation, constant-time per-tab hook & subagent tokens, dual-channel hook/transcript updates,
+//! optional Tab `#0` Conductor (`HRN_HUB_ADMIN=1`), and flat (`depth = 1`) leaf subagents.
+
+use crate::mux::config_store::{detect_available_drivers, normalize_mux_config, save_mux_config};
+use crate::mux::drivers::{
+    CleanupGuard, PASTE_ENTER_DELAY, TabLaunchContext, TabLaunchRole, build_launch_spec,
+    graceful_exit_pane, spawn_claude_trust_watcher, submit_prompt_to_pane,
+};
+use crate::mux::hooks::{parse_hook_event, read_last_assistant_from_transcript};
+use crate::mux::subagents::{
+    InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
+    await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target, run_tier_a_leaf,
+    spawn_tier_c_leaf,
+};
+use crate::session_hub::lock_unpoisoned;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
+use hrn_edge_ipc::{
+    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
+    PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
+    TabRole, TabStatus, WorkspaceDto, generate_token,
+};
+use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
+use hrn_harness::AgentRuntime;
+use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, broadcast, oneshot};
+
+const MUX_EVENT_CAPACITY: usize = 512;
+const MAX_CHAT_HISTORY: usize = 200;
+const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(1500);
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
+const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(8);
+const STARTUP_READY_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTUP_READY_POLL_FALLBACK: Duration = Duration::from_millis(50);
+const GIT_BRANCH_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct WorkspaceEntry {
+    dto: WorkspaceDto,
+    ws_token: String,
+    git_checked_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceBinding {
+    id: String,
+    name: String,
+    ws_token: String,
+}
+
+struct SubagentEntry {
+    dto: SubagentPaneDto,
+    cancel: CancelFlag,
+    ready_tx: Option<oneshot::Sender<()>>,
+    done_tx: Option<oneshot::Sender<Option<String>>>,
+}
+
+struct TabEntry {
+    dto: TabDto,
+    cwd: PathBuf,
+    pane: Arc<PtyPane>,
+    job: Arc<ProcessJob>,
+    hook_token: String,
+    tab_token: String,
+    artifacts_dir: PathBuf,
+    cleanup_guards: Vec<CleanupGuard>,
+    exit_watcher: Option<tokio::task::JoinHandle<()>>,
+    ready_watcher: Option<tokio::task::JoinHandle<()>>,
+    prompt_count: usize,
+    sub_seq: usize,
+    subagents: HashMap<String, SubagentEntry>,
+    sub_order: Vec<String>,
+}
+
+impl TabEntry {
+    fn snapshot_dto(&self) -> TabDto {
+        let mut dto = self.dto.clone();
+        let (cols, rows) = self.pane.size();
+        dto.cols = cols;
+        dto.rows = rows;
+        dto.subagents = self
+            .sub_order
+            .iter()
+            .filter_map(|id| self.subagents.get(id).map(|e| e.dto.clone()))
+            .collect();
+        dto
+    }
+}
+
+struct MuxState {
+    next_tab_index: usize,
+    next_workspace_index: usize,
+    workspaces: HashMap<String, WorkspaceEntry>,
+    tabs: HashMap<String, TabEntry>,
+    panes: HashMap<String, Arc<PtyPane>>,
+}
+
+impl MuxState {
+    fn new() -> Self {
+        Self {
+            next_tab_index: 1,
+            next_workspace_index: 1,
+            workspaces: HashMap::new(),
+            tabs: HashMap::new(),
+            panes: HashMap::new(),
+        }
+    }
+}
+
+/// Daemon-side `hrn-mux` state manager implementing [`MuxBackend`].
+pub(crate) struct MuxManager {
+    runtime: AgentRuntime,
+    data_dir: PathBuf,
+    admin_token: String,
+    config_path: Option<PathBuf>,
+    mux_config: Mutex<MuxConfigDto>,
+    daemon_addr: Mutex<Option<SocketAddr>>,
+    state: Mutex<MuxState>,
+    events_tx: broadcast::Sender<MuxEventEnvelope>,
+    event_seq: AtomicU64,
+    sub_notify: Arc<Notify>,
+}
+
+impl MuxManager {
+    /// Create a multiplexer manager initialized from daemon `[mux]` config and optional persistence
+    /// target path (`config.toml`).
+    pub(crate) fn new_with_config(
+        runtime: AgentRuntime,
+        data_dir: PathBuf,
+        admin_token: String,
+        mux_config: MuxConfigDto,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let mux_config = normalize_mux_config(mux_config);
+        let (events_tx, _) = broadcast::channel(MUX_EVENT_CAPACITY);
+        Self {
+            runtime,
+            data_dir,
+            admin_token,
+            config_path,
+            mux_config: Mutex::new(mux_config),
+            daemon_addr: Mutex::new(None),
+            state: Mutex::new(MuxState::new()),
+            events_tx,
+            event_seq: AtomicU64::new(1),
+            sub_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Synchronously restore persisted `[mux.workspaces]` directories before clients attach.
+    pub(crate) fn restore_saved_workspaces(&self) {
+        let saved = {
+            let guard = lock_unpoisoned(&self.mux_config);
+            guard.workspaces.clone()
+        };
+        for ws in saved {
+            let dir = PathBuf::from(&ws.cwd);
+            if !dir.is_dir() {
+                continue;
+            }
+            let key = normalize_cwd_key(&dir);
+            let branch = detect_git_branch(&dir);
+            let mut guard = lock_unpoisoned(&self.state);
+            let exists = guard
+                .workspaces
+                .values()
+                .any(|e| normalize_cwd_key(Path::new(&e.dto.cwd)) == key);
+            if exists {
+                continue;
+            }
+            let _ = allocate_workspace_locked(&mut guard, &dir, ws.name.as_deref(), branch);
+        }
+    }
+
+    /// Optionally auto-start the Global Director and/or per-workspace Sub-directors after daemon
+    /// boot when enabled in `[mux.director]` / `[mux.subdirector]`.
+    pub(crate) async fn auto_start_orchestrators(self: Arc<Self>, default_cwd: PathBuf) {
+        let cfg = { lock_unpoisoned(&self.mux_config).clone() };
+        if cfg.director.auto_start {
+            let _ = Arc::clone(&self)
+                .create_tab_inner(CreateTabRequest {
+                    driver: cfg.director.driver,
+                    cwd: default_cwd.to_string_lossy().into_owned(),
+                    workspace_id: None,
+                    title: Some("Director".to_owned()),
+                    model: cfg.director.model.clone(),
+                    initial_prompt: None,
+                    is_conductor: true,
+                    role: TabRole::Director,
+                    cols: None,
+                    rows: None,
+                })
+                .await;
+        }
+        if cfg.subdirector.auto_start {
+            let workspaces = self.list_workspaces_inner();
+            for ws in workspaces {
+                let ws_key = normalize_cwd_key(Path::new(&ws.cwd));
+                let saved = cfg
+                    .workspaces
+                    .iter()
+                    .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == ws_key);
+                let driver = saved
+                    .and_then(|s| s.subdirector_driver)
+                    .unwrap_or(cfg.subdirector.driver);
+                let model = saved
+                    .and_then(|s| s.subdirector_model.clone())
+                    .or_else(|| cfg.subdirector.model.clone());
+                let _ = Arc::clone(&self)
+                    .create_tab_inner(CreateTabRequest {
+                        driver,
+                        cwd: ws.cwd,
+                        workspace_id: Some(ws.id),
+                        title: Some("Sub-director".to_owned()),
+                        model,
+                        initial_prompt: None,
+                        is_conductor: false,
+                        role: TabRole::Subdirector,
+                        cols: None,
+                        rows: None,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    fn get_mux_config_inner(&self) -> MuxConfigDto {
+        let mut cfg = lock_unpoisoned(&self.mux_config).clone();
+        cfg.detected_drivers = detect_available_drivers();
+        cfg
+    }
+
+    fn update_mux_config_inner(&self, next: MuxConfigDto) -> Result<MuxConfigDto> {
+        let mut next = normalize_mux_config(next);
+        if next.persist_workspaces {
+            let live = self.live_workspaces_snapshot();
+            next.workspaces = merge_saved_workspaces(&live, &next.workspaces);
+        }
+        if let Some(path) = self.config_path.as_deref() {
+            save_mux_config(path, &next)?;
+        }
+        let mut snapshot = {
+            let mut guard = lock_unpoisoned(&self.mux_config);
+            *guard = next;
+            guard.clone()
+        };
+        snapshot.detected_drivers = detect_available_drivers();
+        self.emit(MuxEvent::ConfigUpdated {
+            config: Box::new(snapshot.clone()),
+        });
+        Ok(snapshot)
+    }
+
+    fn live_workspaces_snapshot(&self) -> Vec<WorkspaceDto> {
+        let guard = lock_unpoisoned(&self.state);
+        let mut list: Vec<WorkspaceDto> =
+            guard.workspaces.values().map(|e| e.dto.clone()).collect();
+        list.sort_by_key(|w| w.index);
+        list
+    }
+
+    fn sync_saved_workspaces(&self) {
+        let live = self.live_workspaces_snapshot();
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.mux_config);
+            if !guard.persist_workspaces {
+                return;
+            }
+            guard.workspaces = merge_saved_workspaces(&live, &guard.workspaces);
+            guard.clone()
+        };
+        if let Some(path) = self.config_path.as_deref() {
+            let _ = save_mux_config(path, &updated);
+        }
+        let mut snapshot = updated;
+        snapshot.detected_drivers = detect_available_drivers();
+        self.emit(MuxEvent::ConfigUpdated {
+            config: Box::new(snapshot),
+        });
+    }
+
+    /// Record the bound loopback HTTP daemon address so newly spawned tabs receive exact
+    /// `HRN_MUX_URL` and `HRN_HOOK_URL` endpoints.
+    pub(crate) fn set_daemon_addr(&self, addr: SocketAddr) {
+        *lock_unpoisoned(&self.daemon_addr) = Some(addr);
+    }
+
+    fn base_url(&self) -> Result<String> {
+        let addr = *lock_unpoisoned(&self.daemon_addr);
+        let addr = addr.ok_or_else(|| {
+            HrnError::Internal("mux daemon address has not been initialized".to_owned())
+        })?;
+        Ok(format!("http://{addr}"))
+    }
+
+    fn emit(&self, event: MuxEvent) {
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events_tx.send(MuxEventEnvelope {
+            seq,
+            timestamp_ms: now_unix_ms(),
+            event,
+        });
+    }
+
+    /// Gracefully close every active tab in parallel and terminate all `ProcessJob`s during daemon
+    /// shutdown so multi-tab teardown stays bounded by a single tab's grace period.
+    pub(crate) async fn shutdown_all(self: &Arc<Self>) {
+        let tab_ids: Vec<String> = {
+            let guard = lock_unpoisoned(&self.state);
+            guard.tabs.keys().cloned().collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for tab_id in tab_ids {
+            let mgr = Arc::clone(self);
+            set.spawn(async move {
+                let _ = mgr.close_tab_inner(tab_id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    fn list_workspaces_inner(&self) -> Vec<WorkspaceDto> {
+        let stale: Vec<(String, PathBuf)> = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .iter()
+                .filter(|(_, entry)| entry.git_checked_at.elapsed() >= GIT_BRANCH_CACHE_TTL)
+                .map(|(id, entry)| (id.clone(), PathBuf::from(&entry.dto.cwd)))
+                .collect()
+        };
+        let refreshed: Vec<(String, Option<String>)> = stale
+            .into_iter()
+            .map(|(id, cwd)| {
+                let branch = detect_git_branch(&cwd);
+                (id, branch)
+            })
+            .collect();
+        let mut guard = lock_unpoisoned(&self.state);
+        if !refreshed.is_empty() {
+            let now = Instant::now();
+            for (id, branch) in refreshed {
+                if let Some(entry) = guard.workspaces.get_mut(&id) {
+                    entry.dto.git_branch = branch;
+                    entry.git_checked_at = now;
+                }
+            }
+        }
+        let mut list: Vec<WorkspaceDto> = guard
+            .workspaces
+            .values()
+            .map(|entry| entry.dto.clone())
+            .collect();
+        list.sort_by_key(|w| w.index);
+        list
+    }
+
+    fn create_workspace_inner(&self, req: &CreateWorkspaceRequest) -> Result<WorkspaceDto> {
+        let cwd = PathBuf::from(&req.cwd);
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        let git_branch = detect_git_branch(&cwd);
+        let dto = {
+            let mut guard = lock_unpoisoned(&self.state);
+            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), git_branch)?
+        };
+        self.emit(MuxEvent::WorkspaceCreated {
+            workspace: dto.clone(),
+        });
+        self.sync_saved_workspaces();
+        Ok(dto)
+    }
+
+    fn rename_workspace_inner(&self, workspace_id: &str, name: &str) -> Result<WorkspaceDto> {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(HrnError::Config(
+                "workspace name cannot be empty".to_owned(),
+            ));
+        }
+        let cwd = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .get(workspace_id)
+                .map(|entry| PathBuf::from(&entry.dto.cwd))
+                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+        };
+        let git_branch = detect_git_branch(&cwd);
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let entry = guard
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?;
+            entry.dto.name = trimmed;
+            entry.dto.git_branch = git_branch;
+            entry.dto.updated_at_ms = now_unix_ms();
+            entry.git_checked_at = Instant::now();
+            entry.dto.clone()
+        };
+        self.emit(MuxEvent::WorkspaceUpdated {
+            workspace: updated.clone(),
+        });
+        self.sync_saved_workspaces();
+        Ok(updated)
+    }
+
+    async fn close_workspace_inner(self: Arc<Self>, workspace_id: String) -> Result<()> {
+        let tab_ids: Vec<String> = {
+            let guard = lock_unpoisoned(&self.state);
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )));
+            }
+            guard
+                .tabs
+                .values()
+                .filter(|t| t.dto.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                .map(|t| t.dto.id.clone())
+                .collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for tab_id in tab_ids {
+            let mgr = Arc::clone(&self);
+            set.spawn(async move {
+                let _ = mgr.close_tab_inner(tab_id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+
+        let removed = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.workspaces.remove(&workspace_id).is_some()
+        };
+        if removed {
+            self.emit(MuxEvent::WorkspaceClosed { workspace_id });
+            self.sync_saved_workspaces();
+        }
+        Ok(())
+    }
+
+    fn rename_tab_inner(&self, tab_id: &str, title: &str) -> Result<TabDto> {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(HrnError::Config("tab title cannot be empty".to_owned()));
+        }
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get_mut(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            tab.dto.title = trimmed;
+            tab.dto.updated_at_ms = now_unix_ms();
+            tab.snapshot_dto()
+        };
+        self.emit(MuxEvent::TabUpdated {
+            tab: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    fn validate_requested_workspace(
+        &self,
+        requested: Option<&str>,
+        is_director: bool,
+    ) -> Result<Option<WorkspaceBinding>> {
+        if is_director {
+            return Ok(None);
+        }
+        let Some(ws_id) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let guard = lock_unpoisoned(&self.state);
+        let entry = guard
+            .workspaces
+            .get(ws_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown workspace `{ws_id}`")))?;
+        Ok(Some(WorkspaceBinding {
+            id: entry.dto.id.clone(),
+            name: entry.dto.name.clone(),
+            ws_token: entry.ws_token.clone(),
+        }))
+    }
+
+    fn resolve_or_create_workspace_binding(
+        &self,
+        explicit_ws: Option<WorkspaceBinding>,
+        cwd: &Path,
+    ) -> Result<WorkspaceBinding> {
+        if let Some(binding) = explicit_ws {
+            return Ok(binding);
+        }
+        let target_key = normalize_cwd_key(cwd);
+        let existing = {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .workspaces
+                .values()
+                .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
+                .min_by_key(|entry| entry.dto.index)
+                .map(|entry| WorkspaceBinding {
+                    id: entry.dto.id.clone(),
+                    name: entry.dto.name.clone(),
+                    ws_token: entry.ws_token.clone(),
+                })
+        };
+        if let Some(binding) = existing {
+            return Ok(binding);
+        }
+        let git_branch = detect_git_branch(cwd);
+        let (binding, created) = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let existing = guard
+                .workspaces
+                .values()
+                .filter(|entry| normalize_cwd_key(Path::new(&entry.dto.cwd)) == target_key)
+                .min_by_key(|entry| entry.dto.index)
+                .map(|entry| WorkspaceBinding {
+                    id: entry.dto.id.clone(),
+                    name: entry.dto.name.clone(),
+                    ws_token: entry.ws_token.clone(),
+                });
+            if let Some(binding) = existing {
+                (binding, None)
+            } else {
+                let dto = allocate_workspace_locked(&mut guard, cwd, None, git_branch)?;
+                let ws_token = guard
+                    .workspaces
+                    .get(&dto.id)
+                    .map(|e| e.ws_token.clone())
+                    .unwrap_or_default();
+                let binding = WorkspaceBinding {
+                    id: dto.id.clone(),
+                    name: dto.name.clone(),
+                    ws_token,
+                };
+                (binding, Some(dto))
+            }
+        };
+        if let Some(workspace) = created {
+            self.emit(MuxEvent::WorkspaceCreated { workspace });
+            self.sync_saved_workspaces();
+        }
+        Ok(binding)
+    }
+
+    async fn prepare_tab_creation(
+        self: &Arc<Self>,
+        req: &CreateTabRequest,
+        cwd: &Path,
+    ) -> Result<std::result::Result<Option<WorkspaceBinding>, TabDto>> {
+        let tab_role = req.effective_role();
+        let is_director = tab_role == TabRole::Director;
+        let explicit_ws =
+            self.validate_requested_workspace(req.workspace_id.as_deref(), is_director)?;
+        if is_director {
+            if let Some(dto) = self.existing_alive_director() {
+                return Ok(Err(dto));
+            }
+            let _ = self.close_tab_inner("tab_0".to_owned()).await;
+            return Ok(Ok(None));
+        }
+        let ws_binding = self.resolve_or_create_workspace_binding(explicit_ws, cwd)?;
+        if tab_role == TabRole::Subdirector {
+            if let Some(dto) = self.existing_alive_subdirector(&ws_binding.id) {
+                return Ok(Err(dto));
+            }
+            if let Some(dead_id) = self.existing_dead_subdirector_id(&ws_binding.id) {
+                let _ = self.close_tab_inner(dead_id).await;
+            }
+        }
+        Ok(Ok(Some(ws_binding)))
+    }
+
+    async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
+        let cwd = PathBuf::from(&req.cwd);
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        let tab_role = req.effective_role();
+        let is_director = tab_role == TabRole::Director;
+        let ws_binding = match self.prepare_tab_creation(&req, &cwd).await? {
+            Ok(binding) => binding,
+            Err(existing) => {
+                self.spawn_initial_prompt_if_any(existing.id.clone(), req.initial_prompt);
+                return Ok(existing);
+            }
+        };
+
+        let base_url = self.base_url()?;
+        let hook_token = generate_token()?;
+        let tab_token = generate_token()?;
+        let (tab_id, index) = self.allocate_tab_slot(is_director);
+        let pane_id = format!("pane_{tab_id}");
+        let cols = req.cols.unwrap_or(120).max(20);
+        let rows = req.rows.unwrap_or(36).max(6);
+        let launch_role = self.build_tab_role(
+            tab_role,
+            ws_binding.as_ref(),
+            &tab_id,
+            &tab_token,
+            &base_url,
+        )?;
+        let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
+            tab_id: &tab_id,
+            driver: req.driver,
+            cwd: &cwd,
+            model: req.model.clone(),
+            cols,
+            rows,
+            base_url: &base_url,
+            hook_token: &hook_token,
+            role: launch_role,
+        }) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                self.rollback_tab_slot(is_director, index);
+                return Err(err);
+            }
+        };
+
+        let workspace_id = ws_binding.map(|w| w.id);
+        let dto = build_initial_tab_dto(InitialTabDtoSpec {
+            tab_id: &tab_id,
+            index,
+            workspace_id,
+            title: req.title.as_deref(),
+            driver: req.driver,
+            cwd: &cwd,
+            pane_id: &pane_id,
+            role: tab_role,
+            model: req.model,
+            cols,
+            rows,
+        });
+        let entry = TabEntry {
+            dto: dto.clone(),
+            cwd,
+            pane: Arc::clone(&pane),
+            job,
+            hook_token,
+            tab_token,
+            artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
+            cleanup_guards,
+            exit_watcher: Some(spawn_pane_exit_watcher(
+                Arc::clone(&self),
+                tab_id.clone(),
+                Arc::clone(&pane),
+            )),
+            ready_watcher: Some(spawn_startup_ready_watcher(
+                Arc::clone(&self),
+                tab_id.clone(),
+                req.driver,
+                Arc::clone(&pane),
+            )),
+            prompt_count: 0,
+            sub_seq: 0,
+            subagents: HashMap::new(),
+            sub_order: Vec::new(),
+        };
+
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.panes.insert(pane_id, pane);
+            guard.tabs.insert(tab_id.clone(), entry);
+        }
+        self.emit(MuxEvent::TabCreated { tab: dto.clone() });
+        self.spawn_initial_prompt_if_any(tab_id, req.initial_prompt);
+        Ok(dto)
+    }
+
+    fn existing_alive_director(&self) -> Option<TabDto> {
+        let guard = lock_unpoisoned(&self.state);
+        guard
+            .tabs
+            .get("tab_0")
+            .filter(|t| t.pane.is_alive())
+            .map(TabEntry::snapshot_dto)
+    }
+
+    fn existing_alive_subdirector(&self, workspace_id: &str) -> Option<TabDto> {
+        let guard = lock_unpoisoned(&self.state);
+        guard
+            .tabs
+            .values()
+            .find(|t| {
+                t.dto.workspace_id.as_deref() == Some(workspace_id)
+                    && t.dto.effective_role() == TabRole::Subdirector
+                    && t.pane.is_alive()
+            })
+            .map(TabEntry::snapshot_dto)
+    }
+
+    fn existing_dead_subdirector_id(&self, workspace_id: &str) -> Option<String> {
+        let guard = lock_unpoisoned(&self.state);
+        guard
+            .tabs
+            .values()
+            .find(|t| {
+                t.dto.workspace_id.as_deref() == Some(workspace_id)
+                    && t.dto.effective_role() == TabRole::Subdirector
+                    && !t.pane.is_alive()
+            })
+            .map(|t| t.dto.id.clone())
+    }
+
+    fn allocate_tab_slot(&self, is_director: bool) -> (String, usize) {
+        let mut guard = lock_unpoisoned(&self.state);
+        if is_director {
+            ("tab_0".to_owned(), 0)
+        } else {
+            let idx = guard.next_tab_index;
+            guard.next_tab_index = idx.saturating_add(1);
+            (format!("tab_{idx}"), idx)
+        }
+    }
+
+    fn rollback_tab_slot(&self, is_director: bool, index: usize) {
+        if !is_director {
+            let mut guard = lock_unpoisoned(&self.state);
+            if guard.next_tab_index == index.saturating_add(1) {
+                guard.next_tab_index = index;
+            }
+        }
+    }
+
+    fn build_tab_role(
+        &self,
+        role: TabRole,
+        ws_binding: Option<&WorkspaceBinding>,
+        tab_id: &str,
+        tab_token: &str,
+        base_url: &str,
+    ) -> Result<TabLaunchRole> {
+        match role {
+            TabRole::Director => Ok(TabLaunchRole::Director {
+                tab_id: tab_id.to_owned(),
+                tab_token: tab_token.to_owned(),
+                mux_url: base_url.to_owned(),
+                admin_token: self.admin_token.clone(),
+            }),
+            TabRole::Subdirector => {
+                let ws = ws_binding.ok_or_else(|| {
+                    HrnError::Config("sub-director requires a target workspace".to_owned())
+                })?;
+                Ok(TabLaunchRole::Subdirector {
+                    tab_id: tab_id.to_owned(),
+                    tab_token: tab_token.to_owned(),
+                    workspace_id: ws.id.clone(),
+                    workspace_name: ws.name.clone(),
+                    ws_token: ws.ws_token.clone(),
+                    mux_url: base_url.to_owned(),
+                })
+            }
+            TabRole::Session => Ok(TabLaunchRole::Main {
+                tab_id: tab_id.to_owned(),
+                tab_token: tab_token.to_owned(),
+                workspace_id: ws_binding.map(|w| w.id.clone()),
+                mux_url: base_url.to_owned(),
+            }),
+        }
+    }
+
+    fn spawn_initial_prompt_if_any(
+        self: &Arc<Self>,
+        tab_id: String,
+        initial_prompt: Option<String>,
+    ) {
+        if let Some(prompt) = initial_prompt
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+        {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                wait_for_tab_ready(&mgr, &tab_id).await;
+                let _ = mgr
+                    .send_prompt_inner(tab_id, SendPromptRequest { prompt })
+                    .await;
+            });
+        }
+    }
+
+    async fn send_prompt_inner(&self, tab_id: String, req: SendPromptRequest) -> Result<()> {
+        let prompt = req.prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return Err(HrnError::Config("prompt cannot be empty".to_owned()));
+        }
+        let (driver, cwd, pane, cli_session_id, use_codex_queue, updated_tab, chat_entry) = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get_mut(&tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            if !tab.pane.is_alive() {
+                return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
+            }
+            let use_queue = tab.prompt_count > 0;
+            tab.prompt_count = tab.prompt_count.saturating_add(1);
+            if tab.dto.driver != AgentDriverKind::Shell {
+                tab.dto.status = TabStatus::Working;
+            }
+            tab.dto.updated_at_ms = now_unix_ms();
+            let entry = ChatTurnEntry {
+                role: "user".to_owned(),
+                text: prompt.clone(),
+                timestamp_ms: tab.dto.updated_at_ms,
+            };
+            push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+            (
+                tab.dto.driver,
+                tab.cwd.clone(),
+                Arc::clone(&tab.pane),
+                tab.dto.cli_session_id.clone(),
+                use_queue,
+                tab.snapshot_dto(),
+                entry,
+            )
+        };
+
+        submit_prompt_to_pane(
+            driver,
+            &cwd,
+            &pane,
+            cli_session_id.as_deref(),
+            use_codex_queue,
+            &prompt,
+        )
+        .await?;
+        self.emit(MuxEvent::ChatMessage {
+            tab_id: tab_id.clone(),
+            entry: chat_entry,
+        });
+        self.emit(MuxEvent::TabUpdated { tab: updated_tab });
+        Ok(())
+    }
+
+    async fn close_tab_inner(&self, tab_id: String) -> Result<()> {
+        let removed = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let Some(mut tab) = guard.tabs.remove(&tab_id) else {
+                return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+            };
+            guard.panes.remove(&tab.dto.pane_id);
+            for sub in tab.subagents.values() {
+                sub.cancel.cancel();
+                if let Some(pid) = &sub.dto.pane_id {
+                    guard.panes.remove(pid);
+                }
+            }
+            if let Some(watcher) = tab.exit_watcher.take() {
+                watcher.abort();
+            }
+            if let Some(watcher) = tab.ready_watcher.take() {
+                watcher.abort();
+            }
+            tab
+        };
+
+        let driver = removed.dto.driver;
+        graceful_exit_pane(driver, &removed.pane).await;
+        let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, removed.pane.wait()).await;
+        let _ = removed.job.terminate();
+        let _ = removed.pane.kill();
+
+        let worktrees: Vec<String> = removed
+            .subagents
+            .values()
+            .filter_map(|s| s.dto.worktree_path.clone())
+            .collect();
+        let tab_cwd = removed.cwd.clone();
+        let artifacts_dir = removed.artifacts_dir.clone();
+        drop(removed.cleanup_guards);
+
+        for wt in worktrees {
+            let _ = remove_worktree(&tab_cwd, &wt, true).await;
+        }
+        let _ = std::fs::remove_dir_all(&artifacts_dir);
+
+        self.emit(MuxEvent::TabClosed { tab_id });
+        self.sub_notify.notify_waiters();
+        Ok(())
+    }
+
+    fn ingest_hook_inner(
+        &self,
+        tab_id: &str,
+        sub_id: Option<&str>,
+        body: &HookIngestBody,
+    ) -> Result<()> {
+        let mut action = parse_hook_event(body);
+        let fallback_transcript = action.transcript_path.clone().or_else(|| {
+            let guard = lock_unpoisoned(&self.state);
+            guard
+                .tabs
+                .get(tab_id)
+                .and_then(|t| t.dto.transcript_path.clone())
+        });
+        if action.turn_finished
+            && action.assistant_text.is_none()
+            && let Some(path) = fallback_transcript.as_deref()
+        {
+            action.assistant_text =
+                read_last_assistant_from_transcript(&body.driver, Path::new(path));
+        }
+
+        self.emit(MuxEvent::HookReceived {
+            tab_id: tab_id.to_owned(),
+            sub_id: sub_id.map(str::to_owned),
+            driver: body.driver.clone(),
+            event: body.event.clone(),
+        });
+
+        if let Some(child_sub_id) = sub_id {
+            return self.apply_subagent_hook(tab_id, child_sub_id, &action);
+        }
+
+        let (updated_tab, chat_entries, passive_updates) = self.apply_tab_hook(tab_id, action)?;
+        for entry in chat_entries {
+            self.emit(MuxEvent::ChatMessage {
+                tab_id: tab_id.to_owned(),
+                entry,
+            });
+        }
+        for subagent in passive_updates {
+            self.emit(MuxEvent::SubagentUpdated {
+                tab_id: tab_id.to_owned(),
+                subagent,
+            });
+        }
+        self.emit(MuxEvent::TabUpdated { tab: updated_tab });
+        Ok(())
+    }
+
+    fn apply_subagent_hook(
+        &self,
+        tab_id: &str,
+        child_sub_id: &str,
+        action: &crate::mux::hooks::ParsedHookAction,
+    ) -> Result<()> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+        };
+        if let Some(sub) = tab.subagents.get_mut(child_sub_id) {
+            if action.status == Some(TabStatus::Idle)
+                && !action.turn_finished
+                && let Some(tx) = sub.ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if action.turn_finished
+                && let Some(tx) = sub.done_tx.take()
+            {
+                let _ = tx.send(action.assistant_text.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_tab_hook(
+        &self,
+        tab_id: &str,
+        action: crate::mux::hooks::ParsedHookAction,
+    ) -> Result<(TabDto, Vec<ChatTurnEntry>, Vec<SubagentPaneDto>)> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+        };
+        let now = now_unix_ms();
+        if let Some(status) = action.status {
+            tab.dto.status = status;
+        }
+        if let Some(sid) = action.cli_session_id {
+            tab.dto.cli_session_id = Some(sid);
+        }
+        if let Some(tp) = action.transcript_path {
+            tab.dto.transcript_path = Some(tp);
+        }
+
+        let chats = record_hook_chat_entries(
+            tab,
+            now,
+            action.user_prompt,
+            action.assistant_text,
+            action.system_note,
+        );
+        let passive = record_passive_subagents(
+            tab,
+            tab_id,
+            now,
+            action.passive_subagent_start,
+            action.passive_subagent_stop,
+        );
+        tab.dto.updated_at_ms = now;
+        Ok((tab.snapshot_dto(), chats, passive))
+    }
+
+    async fn sub_spawn_inner(
+        self: Arc<Self>,
+        tab_id: String,
+        req: SubSpawnRequest,
+    ) -> Result<SubagentPaneDto> {
+        let prompt = req.prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return Err(HrnError::Config(
+                "subagent prompt cannot be empty".to_owned(),
+            ));
+        }
+        let target = resolve_leaf_target(&req.role, req.runtime.as_deref())?;
+        let base_url = self.base_url()?;
+        let alloc = self.allocate_subagent_slot(&tab_id)?;
+
+        match target {
+            LeafRuntimeTarget::TierA { profile_name } => {
+                self.spawn_tier_a_subagent(tab_id, alloc, req, prompt, profile_name)
+            }
+            LeafRuntimeTarget::TierC { driver } => {
+                self.spawn_tier_c_subagent(tab_id, alloc, req, prompt, driver, &base_url)
+                    .await
+            }
+        }
+    }
+
+    fn allocate_subagent_slot(&self, tab_id: &str) -> Result<SubagentSlot> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let tab = guard
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+        tab.sub_seq = tab.sub_seq.saturating_add(1);
+        Ok(SubagentSlot {
+            sub_id: format!("sub_{:02}", tab.sub_seq),
+            tab_cwd: tab.cwd.clone(),
+            artifacts_dir: tab.artifacts_dir.clone(),
+            hook_token: tab.hook_token.clone(),
+            tab_job: Arc::clone(&tab.job),
+        })
+    }
+
+    fn spawn_tier_a_subagent(
+        self: Arc<Self>,
+        tab_id: String,
+        alloc: SubagentSlot,
+        req: SubSpawnRequest,
+        prompt: String,
+        profile_name: String,
+    ) -> Result<SubagentPaneDto> {
+        let cancel = CancelFlag::new();
+        let dto = initial_subagent_dto(InitialSubagentSpec {
+            id: alloc.sub_id.clone(),
+            tab_id: tab_id.clone(),
+            pane_id: None,
+            role: req.role.clone(),
+            runtime: "hrn".to_owned(),
+            model: req.model.clone(),
+            tier: SubagentTier::TierA,
+            prompt: &prompt,
+        });
+        self.insert_subagent(
+            &tab_id,
+            &alloc.sub_id,
+            dto.clone(),
+            cancel.clone(),
+            None,
+            None,
+        )?;
+        let mgr = Arc::clone(&self);
+        let tid = tab_id;
+        let sid = alloc.sub_id;
+        let input = TierALeafInput {
+            runtime: self.runtime.clone(),
+            tab_id: tid.clone(),
+            sub_id: sid.clone(),
+            tab_cwd: alloc.tab_cwd,
+            artifacts_dir: alloc.artifacts_dir,
+            role: req.role,
+            profile_name,
+            prompt,
+            model_override: req.model,
+            worktree: req.worktree,
+            read_only_override: req.read_only,
+            cancel,
+        };
+        tokio::spawn(async move {
+            let outcome = run_tier_a_leaf(input).await;
+            mgr.finish_subagent(&tid, &sid, None, outcome);
+        });
+        Ok(dto)
+    }
+
+    async fn spawn_tier_c_subagent(
+        self: Arc<Self>,
+        tab_id: String,
+        alloc: SubagentSlot,
+        req: SubSpawnRequest,
+        prompt: String,
+        driver: AgentDriverKind,
+        base_url: &str,
+    ) -> Result<SubagentPaneDto> {
+        let cancel = CancelFlag::new();
+        let pane_id = format!("pane_{tab_id}_{}", alloc.sub_id);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let input = TierCLeafInput {
+            tab_id: tab_id.clone(),
+            sub_id: alloc.sub_id.clone(),
+            tab_cwd: alloc.tab_cwd,
+            artifacts_dir: alloc.artifacts_dir,
+            role: req.role.clone(),
+            driver,
+            prompt: prompt.clone(),
+            model_override: req.model.clone(),
+            worktree: req.worktree,
+            hook_url: format!("{base_url}/api/hooks/{tab_id}/{}", alloc.sub_id),
+            hook_token: alloc.hook_token,
+            tab_job: alloc.tab_job,
+            cancel: cancel.clone(),
+            ready_rx,
+            done_rx,
+        };
+        let spawned = spawn_tier_c_leaf(&input).await?;
+        let mut dto = initial_subagent_dto(InitialSubagentSpec {
+            id: alloc.sub_id.clone(),
+            tab_id: tab_id.clone(),
+            pane_id: Some(pane_id.clone()),
+            role: req.role,
+            runtime: driver.as_str().to_owned(),
+            model: req.model,
+            tier: SubagentTier::TierC,
+            prompt: &prompt,
+        });
+        dto.worktree_path.clone_from(&spawned.worktree_path);
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard
+                .panes
+                .insert(pane_id.clone(), Arc::clone(&spawned.pane));
+        }
+        if let Err(err) = self.insert_subagent(
+            &tab_id,
+            &alloc.sub_id,
+            dto.clone(),
+            cancel,
+            Some(ready_tx),
+            Some(done_tx),
+        ) {
+            let _ = spawned.pane.kill();
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.panes.remove(&pane_id);
+            return Err(err);
+        }
+
+        let mgr = Arc::clone(&self);
+        let sid = alloc.sub_id;
+        tokio::spawn(async move {
+            let outcome = await_tier_c_leaf(input, spawned).await;
+            mgr.finish_subagent(&tab_id, &sid, Some(&pane_id), outcome);
+        });
+        Ok(dto)
+    }
+
+    fn insert_subagent(
+        &self,
+        tab_id: &str,
+        sub_id: &str,
+        dto: SubagentPaneDto,
+        cancel: CancelFlag,
+        ready_tx: Option<oneshot::Sender<()>>,
+        done_tx: Option<oneshot::Sender<Option<String>>>,
+    ) -> Result<()> {
+        let updated_tab = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get_mut(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            tab.sub_order.push(sub_id.to_owned());
+            tab.subagents.insert(
+                sub_id.to_owned(),
+                SubagentEntry {
+                    dto: dto.clone(),
+                    cancel,
+                    ready_tx,
+                    done_tx,
+                },
+            );
+            tab.dto.updated_at_ms = now_unix_ms();
+            tab.snapshot_dto()
+        };
+        self.emit(MuxEvent::SubagentUpdated {
+            tab_id: tab_id.to_owned(),
+            subagent: dto,
+        });
+        self.emit(MuxEvent::TabUpdated { tab: updated_tab });
+        Ok(())
+    }
+
+    fn finish_subagent(
+        &self,
+        tab_id: &str,
+        sub_id: &str,
+        pane_id: Option<&str>,
+        outcome: LeafOutcome,
+    ) {
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            if let Some(pid) = pane_id {
+                guard.panes.remove(pid);
+            }
+            let Some(tab) = guard.tabs.get_mut(tab_id) else {
+                return;
+            };
+            let Some(entry) = tab.subagents.get_mut(sub_id) else {
+                return;
+            };
+            entry.dto.status = outcome.status;
+            entry.dto.summary = outcome.summary;
+            entry.dto.artifact_path = outcome.artifact_path;
+            if outcome.worktree_path.is_some() {
+                entry.dto.worktree_path = outcome.worktree_path;
+            }
+            entry.dto.error = outcome.error;
+            entry.dto.finished_at_ms = Some(now_unix_ms());
+            tab.dto.updated_at_ms = now_unix_ms();
+            (entry.dto.clone(), tab.snapshot_dto())
+        };
+        self.emit(MuxEvent::SubagentUpdated {
+            tab_id: tab_id.to_owned(),
+            subagent: updated.0,
+        });
+        self.emit(MuxEvent::TabUpdated { tab: updated.1 });
+        self.sub_notify.notify_waiters();
+    }
+
+    async fn sub_wait_inner(
+        &self,
+        tab_id: String,
+        req: SubWaitRequest,
+    ) -> Result<Vec<SubagentPaneDto>> {
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.sub_notify.notified();
+            let (dtos, all_done) = {
+                let guard = lock_unpoisoned(&self.state);
+                let tab = guard
+                    .tabs
+                    .get(&tab_id)
+                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                let selected: Vec<SubagentPaneDto> = if req.ids.is_empty() {
+                    tab.sub_order
+                        .iter()
+                        .filter_map(|id| tab.subagents.get(id).map(|e| e.dto.clone()))
+                        .collect()
+                } else {
+                    req.ids
+                        .iter()
+                        .map(|id| {
+                            tab.subagents.get(id).map(|e| e.dto.clone()).ok_or_else(|| {
+                                HrnError::Store(format!(
+                                    "unknown subagent `{id}` in tab `{tab_id}`"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
+                let done = selected.iter().all(|s| s.status.is_terminal());
+                (selected, done)
+            };
+            if all_done {
+                return Ok(dtos);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(dtos);
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    fn ensure_tab_in_workspace(&self, workspace_id: &str, tab_id: &str) -> Result<()> {
+        let guard = lock_unpoisoned(&self.state);
+        if !guard.workspaces.contains_key(workspace_id) {
+            return Err(HrnError::Store(format!(
+                "unknown workspace `{workspace_id}`"
+            )));
+        }
+        let Some(tab) = guard.tabs.get(tab_id) else {
+            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+        };
+        if tab.dto.effective_role() == TabRole::Director
+            || tab.dto.workspace_id.as_deref() != Some(workspace_id)
+        {
+            return Err(HrnError::Auth(format!(
+                "tab `{tab_id}` is outside workspace `{workspace_id}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn workspace_pane_snapshot_inner(
+        &self,
+        workspace_id: &str,
+        pane_id: &str,
+    ) -> Result<PaneSnapshotDto> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.state);
+            if !guard.workspaces.contains_key(workspace_id) {
+                return Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )));
+            }
+            let owner = guard.tabs.values().find(|t| {
+                t.dto.pane_id == pane_id
+                    || t.subagents
+                        .values()
+                        .any(|s| s.dto.pane_id.as_deref() == Some(pane_id))
+            });
+            let Some(tab) = owner else {
+                return Err(HrnError::Store(format!("unknown pane `{pane_id}`")));
+            };
+            if tab.dto.effective_role() == TabRole::Director
+                || tab.dto.workspace_id.as_deref() != Some(workspace_id)
+            {
+                return Err(HrnError::Auth(format!(
+                    "pane `{pane_id}` is outside workspace `{workspace_id}`"
+                )));
+            }
+            guard.panes.get(pane_id).cloned()
+        };
+        pane.map(|pane| {
+            let (cols, rows) = pane.size();
+            let (cursor_row, cursor_col) = pane.cursor_position();
+            PaneSnapshotDto {
+                pane_id: pane_id.to_owned(),
+                cols,
+                rows,
+                cursor_row,
+                cursor_col,
+                alive: pane.is_alive(),
+                screen_text: pane.screen_text(),
+                state_ansi_base64: B64.encode(pane.screen_state_formatted()),
+            }
+        })
+        .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+    }
+}
+
+/// Thin newtype implementing [`MuxBackend`] for a shared [`Arc<MuxManager>`].
+#[derive(Clone)]
+pub(crate) struct MuxBackendHandle(pub(crate) Arc<MuxManager>);
+
+impl MuxBackend for MuxBackendHandle {
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        let list = self.0.list_workspaces_inner();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn create_workspace(&self, req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        let res = self.0.create_workspace_inner(&req);
+        Box::pin(async move { res })
+    }
+
+    fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        let res = self.0.rename_workspace_inner(&workspace_id, &name);
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace(&self, workspace_id: String) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.close_workspace_inner(workspace_id).await })
+    }
+
+    fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
+        let guard = lock_unpoisoned(&self.0.state);
+        let mut list: Vec<TabDto> = guard.tabs.values().map(TabEntry::snapshot_dto).collect();
+        list.sort_by_key(|t| t.index);
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn get_tab(&self, tab_id: String) -> BoxFuture<Result<TabDto>> {
+        let res = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard
+                .tabs
+                .get(&tab_id)
+                .map(TabEntry::snapshot_dto)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+        };
+        Box::pin(async move { res })
+    }
+
+    fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.create_tab_inner(req).await })
+    }
+
+    fn rename_tab(&self, tab_id: String, title: String) -> BoxFuture<Result<TabDto>> {
+        let res = self.0.rename_tab_inner(&tab_id, &title);
+        Box::pin(async move { res })
+    }
+
+    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.send_prompt_inner(tab_id, req).await })
+    }
+
+    fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.close_tab_inner(tab_id).await })
+    }
+
+    fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .map(|pane| {
+                let (cols, rows) = pane.size();
+                let (cursor_row, cursor_col) = pane.cursor_position();
+                PaneSnapshotDto {
+                    pane_id: pane_id.clone(),
+                    cols,
+                    rows,
+                    cursor_row,
+                    cursor_col,
+                    alive: pane.is_alive(),
+                    screen_text: pane.screen_text(),
+                    state_ansi_base64: B64.encode(pane.screen_state_formatted()),
+                }
+            })
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+        Box::pin(async move { res })
+    }
+
+    fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+            .and_then(|pane| pane.write_input(&data));
+        Box::pin(async move { res })
+    }
+
+    fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        Box::pin(async move {
+            let pane = pane.ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))?;
+            if let Some(b64) = req.data_base64 {
+                let bytes = B64
+                    .decode(b64.as_bytes())
+                    .map_err(|e| HrnError::Config(format!("invalid base64 input: {e}")))?;
+                pane.write_input(&bytes)?;
+            }
+            if let Some(text) = req.text {
+                if req.bracketed_paste {
+                    pane.write_bracketed_paste(&text)?;
+                } else {
+                    pane.write_input(text.as_bytes())?;
+                }
+            }
+            if req.submit_enter {
+                tokio::time::sleep(PASTE_ENTER_DELAY).await;
+                pane.write_input(b"\r")?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pane_resize(&self, pane_id: String, cols: u16, rows: u16) -> BoxFuture<Result<()>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+            .and_then(|p| p.resize(cols, rows));
+        Box::pin(async move { res })
+    }
+
+    fn attach_pane_pty(&self, pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let res = pane
+            .map(|pane| {
+                let (cols, rows) = pane.size();
+                MuxPtyAttachment {
+                    cols,
+                    rows,
+                    initial_state: pane.screen_state_formatted(),
+                    output_rx: pane.subscribe(),
+                }
+            })
+            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+        Box::pin(async move { res })
+    }
+
+    fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>> {
+        let rx = self.0.events_tx.subscribe();
+        Box::pin(async move { Ok(rx) })
+    }
+
+    fn verify_hook_token(&self, tab_id: &str, token: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        guard
+            .tabs
+            .get(tab_id)
+            .is_some_and(|t| ct_eq(t.hook_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn ingest_hook(
+        &self,
+        tab_id: String,
+        sub_id: Option<String>,
+        body: HookIngestBody,
+    ) -> BoxFuture<Result<()>> {
+        let res = self.0.ingest_hook_inner(&tab_id, sub_id.as_deref(), &body);
+        Box::pin(async move { res })
+    }
+
+    fn verify_tab_token(&self, tab_id: &str, token: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        guard
+            .tabs
+            .get(tab_id)
+            .is_some_and(|t| ct_eq(t.tab_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn sub_list(&self, tab_id: String) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        let res = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard
+                .tabs
+                .get(&tab_id)
+                .map(|tab| {
+                    tab.sub_order
+                        .iter()
+                        .filter_map(|id| tab.subagents.get(id).map(|e| e.dto.clone()))
+                        .collect()
+                })
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+        };
+        Box::pin(async move { res })
+    }
+
+    fn sub_spawn(
+        &self,
+        tab_id: String,
+        req: SubSpawnRequest,
+    ) -> BoxFuture<Result<SubagentPaneDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.sub_spawn_inner(tab_id, req).await })
+    }
+
+    fn sub_batch(
+        &self,
+        tab_id: String,
+        req: SubBatchRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            let mut spawned = Vec::with_capacity(req.items.len());
+            for item in req.items {
+                let dto = Arc::clone(&this)
+                    .sub_spawn_inner(
+                        tab_id.clone(),
+                        SubSpawnRequest {
+                            role: item.role,
+                            prompt: item.prompt,
+                            runtime: item.runtime,
+                            model: item.model,
+                            worktree: item.worktree,
+                            read_only: item.read_only,
+                        },
+                    )
+                    .await?;
+                spawned.push(dto);
+            }
+            if req.wait && !spawned.is_empty() {
+                let ids = spawned.iter().map(|s| s.id.clone()).collect();
+                return this
+                    .sub_wait_inner(
+                        tab_id,
+                        SubWaitRequest {
+                            ids,
+                            timeout_secs: req.timeout_secs,
+                        },
+                    )
+                    .await;
+            }
+            Ok(spawned)
+        })
+    }
+
+    fn sub_wait(
+        &self,
+        tab_id: String,
+        req: SubWaitRequest,
+    ) -> BoxFuture<Result<Vec<SubagentPaneDto>>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.sub_wait_inner(tab_id, req).await })
+    }
+
+    fn sub_result(&self, tab_id: String, sub_id: String) -> BoxFuture<Result<SubResultDto>> {
+        let res = {
+            let guard = lock_unpoisoned(&self.0.state);
+            let tab = guard
+                .tabs
+                .get(&tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")));
+            tab.and_then(|t| {
+                let dto = t
+                    .subagents
+                    .get(&sub_id)
+                    .map(|e| e.dto.clone())
+                    .ok_or_else(|| {
+                        HrnError::Store(format!("unknown subagent `{sub_id}` in tab `{tab_id}`"))
+                    })?;
+                let artifact_content = dto
+                    .artifact_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok());
+                Ok(SubResultDto {
+                    subagent: dto,
+                    artifact_content,
+                })
+            })
+        };
+        Box::pin(async move { res })
+    }
+
+    fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
+        let cfg = self.0.get_mux_config_inner();
+        Box::pin(async move { Ok(cfg) })
+    }
+
+    fn update_mux_config(&self, config: MuxConfigDto) -> BoxFuture<Result<MuxConfigDto>> {
+        let res = self.0.update_mux_config_inner(config);
+        Box::pin(async move { res })
+    }
+
+    fn verify_workspace_token(&self, workspace_id: &str, token: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        guard
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|w| ct_eq(w.ws_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn list_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {
+        let res = {
+            let guard = lock_unpoisoned(&self.0.state);
+            if guard.workspaces.contains_key(&workspace_id) {
+                let mut list: Vec<TabDto> = guard
+                    .tabs
+                    .values()
+                    .filter(|t| t.dto.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                    .map(TabEntry::snapshot_dto)
+                    .collect();
+                list.sort_by_key(|t| t.index);
+                Ok(list)
+            } else {
+                Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )))
+            }
+        };
+        Box::pin(async move { res })
+    }
+
+    fn get_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<TabDto>> {
+        let res = self
+            .0
+            .ensure_tab_in_workspace(&workspace_id, &tab_id)
+            .and_then(|()| {
+                let guard = lock_unpoisoned(&self.0.state);
+                guard
+                    .tabs
+                    .get(&tab_id)
+                    .map(TabEntry::snapshot_dto)
+                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+            });
+        Box::pin(async move { res })
+    }
+
+    fn create_workspace_tab(
+        &self,
+        workspace_id: String,
+        mut req: CreateTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            if req.effective_role() != TabRole::Session {
+                return Err(HrnError::Auth(
+                    "workspace Sub-director can only spawn L1 sessions inside its workspace"
+                        .to_owned(),
+                ));
+            }
+            if let Some(explicit) = req.workspace_id.as_deref().filter(|s| !s.trim().is_empty())
+                && explicit != workspace_id
+            {
+                return Err(HrnError::Auth(format!(
+                    "workspace Sub-director for `{workspace_id}` cannot target `{explicit}`"
+                )));
+            }
+            let ws_cwd = {
+                let guard = lock_unpoisoned(&this.state);
+                guard
+                    .workspaces
+                    .get(&workspace_id)
+                    .map(|w| w.dto.cwd.clone())
+                    .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+            };
+            if req.cwd.trim().is_empty() {
+                req.cwd = ws_cwd;
+            }
+            req.workspace_id = Some(workspace_id);
+            req.is_conductor = false;
+            req.role = TabRole::Session;
+            this.create_tab_inner(req).await
+        })
+    }
+
+    fn send_workspace_prompt(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.send_prompt_inner(tab_id, req).await
+        })
+    }
+
+    fn rename_workspace_tab(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        title: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        let res = self
+            .0
+            .ensure_tab_in_workspace(&workspace_id, &tab_id)
+            .and_then(|()| self.0.rename_tab_inner(&tab_id, &title));
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace_tab(&self, workspace_id: String, tab_id: String) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.close_tab_inner(tab_id).await
+        })
+    }
+
+    fn workspace_pane_snapshot(
+        &self,
+        workspace_id: String,
+        pane_id: String,
+    ) -> BoxFuture<Result<PaneSnapshotDto>> {
+        let res = self
+            .0
+            .workspace_pane_snapshot_inner(&workspace_id, &pane_id);
+        Box::pin(async move { res })
+    }
+}
+
+struct TabSpawnSpec<'a> {
+    tab_id: &'a str,
+    driver: AgentDriverKind,
+    cwd: &'a Path,
+    model: Option<String>,
+    cols: u16,
+    rows: u16,
+    base_url: &'a str,
+    hook_token: &'a str,
+    role: TabLaunchRole,
+}
+
+fn spawn_tab_pane_and_job(
+    spec: TabSpawnSpec<'_>,
+) -> Result<(Arc<ProcessJob>, Arc<PtyPane>, Vec<CleanupGuard>)> {
+    let job = Arc::new(ProcessJob::new()?);
+    let launch = build_launch_spec(&TabLaunchContext {
+        driver: spec.driver,
+        cwd: spec.cwd.to_path_buf(),
+        model: spec.model,
+        cols: spec.cols,
+        rows: spec.rows,
+        hook_url: format!("{}/api/v1/mux/tabs/{}/hook", spec.base_url, spec.tab_id),
+        hook_token: spec.hook_token.to_owned(),
+        job: Arc::clone(&job),
+        role: spec.role,
+    })?;
+    let pane = Arc::new(PtyPane::spawn(launch.pty_config)?);
+    if spec.driver == AgentDriverKind::Claude {
+        spawn_claude_trust_watcher(Arc::clone(&pane));
+    }
+    Ok((job, pane, launch.cleanup_guards))
+}
+
+fn spawn_pane_exit_watcher(
+    mgr: Arc<MuxManager>,
+    tab_id: String,
+    pane: Arc<PtyPane>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let exit = pane.wait().await;
+        let updated = {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                return;
+            };
+            tab.dto.exit_code = exit.exit_code;
+            tab.dto.status = if exit.killed || exit.exit_code.unwrap_or(0) == 0 {
+                TabStatus::Exited
+            } else {
+                TabStatus::Error
+            };
+            tab.dto.updated_at_ms = now_unix_ms();
+            tab.snapshot_dto()
+        };
+        mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    })
+}
+
+async fn wait_for_tab_ready(mgr: &MuxManager, tab_id: &str) {
+    let deadline = Instant::now() + INITIAL_PROMPT_SETTLE_MAX;
+    while Instant::now() < deadline {
+        let ready = {
+            let guard = lock_unpoisoned(&mgr.state);
+            guard
+                .tabs
+                .get(tab_id)
+                .is_none_or(|t| !t.pane.is_alive() || t.dto.status == TabStatus::Idle)
+        };
+        if ready {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+struct InitialTabDtoSpec<'a> {
+    tab_id: &'a str,
+    index: usize,
+    workspace_id: Option<String>,
+    title: Option<&'a str>,
+    driver: AgentDriverKind,
+    cwd: &'a Path,
+    pane_id: &'a str,
+    role: TabRole,
+    model: Option<String>,
+    cols: u16,
+    rows: u16,
+}
+
+fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
+    let now = now_unix_ms();
+    TabDto {
+        id: spec.tab_id.to_owned(),
+        index: spec.index,
+        workspace_id: spec.workspace_id,
+        title: default_tab_title(spec.title, spec.driver, spec.role),
+        driver: spec.driver,
+        cwd: spec.cwd.to_string_lossy().into_owned(),
+        pane_id: spec.pane_id.to_owned(),
+        is_conductor: spec.role == TabRole::Director,
+        role: spec.role,
+        status: TabStatus::Starting,
+        model: spec.model,
+        cli_session_id: None,
+        transcript_path: None,
+        last_message: None,
+        chat_history: Vec::new(),
+        cols: spec.cols,
+        rows: spec.rows,
+        created_at_ms: now,
+        updated_at_ms: now,
+        exit_code: None,
+        subagents: Vec::new(),
+    }
+}
+
+fn default_tab_title(explicit: Option<&str>, driver: AgentDriverKind, role: TabRole) -> String {
+    if let Some(title) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return title.to_owned();
+    }
+    match role {
+        TabRole::Director => "Director".to_owned(),
+        TabRole::Subdirector => "Sub-director".to_owned(),
+        TabRole::Session => driver.as_str().to_owned(),
+    }
+}
+
+fn default_workspace_name(cwd: &Path) -> String {
+    cwd.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace")
+        .to_owned()
+}
+
+fn allocate_workspace_locked(
+    state: &mut MuxState,
+    cwd: &Path,
+    explicit_name: Option<&str>,
+    git_branch: Option<String>,
+) -> Result<WorkspaceDto> {
+    let ws_token = generate_token()?;
+    let index = state.next_workspace_index;
+    state.next_workspace_index = index.saturating_add(1);
+    let id = format!("ws_{index}");
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| default_workspace_name(cwd), ToOwned::to_owned);
+    let now = now_unix_ms();
+    let dto = WorkspaceDto {
+        id: id.clone(),
+        index,
+        name,
+        cwd: cwd.to_string_lossy().into_owned(),
+        git_branch,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    state.workspaces.insert(
+        id,
+        WorkspaceEntry {
+            dto: dto.clone(),
+            ws_token,
+            git_checked_at: Instant::now(),
+        },
+    );
+    Ok(dto)
+}
+
+fn merge_saved_workspaces(
+    live: &[WorkspaceDto],
+    existing: &[SavedWorkspaceDto],
+) -> Vec<SavedWorkspaceDto> {
+    live.iter()
+        .map(|ws| {
+            let key = normalize_cwd_key(Path::new(&ws.cwd));
+            let prev = existing
+                .iter()
+                .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == key);
+            SavedWorkspaceDto {
+                name: Some(ws.name.clone()),
+                cwd: ws.cwd.clone(),
+                subdirector_driver: prev.and_then(|p| p.subdirector_driver),
+                subdirector_model: prev.and_then(|p| p.subdirector_model.clone()),
+            }
+        })
+        .collect()
+}
+
+fn normalize_cwd_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+/// Detect the current git branch (or 7-char detached HEAD sha) by reading `.git/HEAD` directly
+/// without spawning a `git` subprocess.
+fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let head_path = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            resolve_gitdir_head(dir, &dot_git)
+        } else {
+            None
+        };
+        if let Some(head) = head_path
+            && let Ok(content) = std::fs::read_to_string(head)
+        {
+            return parse_git_head(&content);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_gitdir_head(repo_dir: &Path, dot_git_file: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(dot_git_file).ok()?;
+    let gitdir = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if gitdir.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(gitdir);
+    let full = if path.is_absolute() {
+        path
+    } else {
+        repo_dir.join(path)
+    };
+    Some(full.join("HEAD"))
+}
+
+fn parse_git_head(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+        let r = ref_name.trim();
+        return (!r.is_empty()).then(|| r.to_owned());
+    }
+    if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(trimmed.chars().take(7).collect());
+    }
+    None
+}
+
+struct SubagentSlot {
+    sub_id: String,
+    tab_cwd: PathBuf,
+    artifacts_dir: PathBuf,
+    hook_token: String,
+    tab_job: Arc<ProcessJob>,
+}
+
+fn record_hook_chat_entries(
+    tab: &mut TabEntry,
+    now: u64,
+    user_prompt: Option<String>,
+    assistant_text: Option<String>,
+    system_note: Option<String>,
+) -> Vec<ChatTurnEntry> {
+    let mut chats = Vec::new();
+    if let Some(user_text) = user_prompt {
+        let duplicate = tab
+            .dto
+            .chat_history
+            .last()
+            .is_some_and(|e| e.role == "user" && e.text == user_text);
+        if !duplicate {
+            let entry = ChatTurnEntry {
+                role: "user".to_owned(),
+                text: user_text,
+                timestamp_ms: now,
+            };
+            push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+            chats.push(entry);
+        }
+    }
+    if let Some(asst_text) = assistant_text {
+        tab.dto.last_message = Some(preview_text(&asst_text, 400));
+        let entry = ChatTurnEntry {
+            role: "assistant".to_owned(),
+            text: asst_text,
+            timestamp_ms: now,
+        };
+        push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+        chats.push(entry);
+    }
+    if let Some(note) = system_note {
+        tab.dto.last_message = Some(preview_text(&note, 300));
+        let entry = ChatTurnEntry {
+            role: "system".to_owned(),
+            text: note,
+            timestamp_ms: now,
+        };
+        push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+        chats.push(entry);
+    }
+    chats
+}
+
+fn record_passive_subagents(
+    tab: &mut TabEntry,
+    tab_id: &str,
+    now: u64,
+    start: Option<crate::mux::hooks::PassiveSubagentInfo>,
+    stop: Option<(String, Option<String>)>,
+) -> Vec<SubagentPaneDto> {
+    let mut passive = Vec::new();
+    if let Some(info) = start {
+        let key = format!("native_{}", info.id);
+        let dto = initial_subagent_dto(InitialSubagentSpec {
+            id: key.clone(),
+            tab_id: tab_id.to_owned(),
+            pane_id: None,
+            role: info.role,
+            runtime: "native".to_owned(),
+            model: None,
+            tier: SubagentTier::TierB,
+            prompt: &info.prompt_preview,
+        });
+        if !tab.subagents.contains_key(&key) {
+            tab.sub_order.push(key.clone());
+        }
+        tab.subagents.insert(
+            key,
+            SubagentEntry {
+                dto: dto.clone(),
+                cancel: CancelFlag::new(),
+                ready_tx: None,
+                done_tx: None,
+            },
+        );
+        passive.push(dto);
+    }
+    if let Some((agent_id, summary)) = stop {
+        let key = format!("native_{agent_id}");
+        if let Some(entry) = tab.subagents.get_mut(&key) {
+            entry.dto.status = SubagentStatus::Completed;
+            entry.dto.finished_at_ms = Some(now);
+            if let Some(msg) = summary {
+                entry.dto.summary = Some(preview_text(&msg, 400));
+            }
+            passive.push(entry.dto.clone());
+        }
+    }
+    passive
+}
+
+fn spawn_startup_ready_watcher(
+    mgr: Arc<MuxManager>,
+    tab_id: String,
+    driver: AgentDriverKind,
+    pane: Arc<PtyPane>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut output_rx = pane.subscribe();
+        let deadline = Instant::now() + STARTUP_READY_WATCH_TIMEOUT;
+        loop {
+            if !pane.is_alive() {
+                return;
+            }
+            {
+                let guard = lock_unpoisoned(&mgr.state);
+                let still_starting = guard
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|t| t.dto.status == TabStatus::Starting);
+                if !still_starting {
+                    return;
+                }
+            }
+            let screen = pane.screen_text();
+            if is_screen_interactive_ready(driver, &screen) {
+                let updated = {
+                    let mut guard = lock_unpoisoned(&mgr.state);
+                    let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                        return;
+                    };
+                    if tab.dto.status != TabStatus::Starting {
+                        return;
+                    }
+                    tab.dto.status = TabStatus::Idle;
+                    tab.dto.updated_at_ms = now_unix_ms();
+                    tab.snapshot_dto()
+                };
+                mgr.emit(MuxEvent::TabUpdated { tab: updated });
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let wait = remaining.min(STARTUP_READY_POLL_FALLBACK);
+            match tokio::time::timeout(wait, output_rx.recv()).await {
+                Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
+                    while output_rx.try_recv().is_ok() {}
+                }
+                Err(_) => {}
+            }
+        }
+    })
+}
+
+fn is_screen_interactive_ready(driver: AgentDriverKind, screen: &str) -> bool {
+    match driver {
+        AgentDriverKind::Codex => {
+            screen.contains("Ask Codex")
+                || (screen.contains("OpenAI Codex")
+                    && (screen.contains("› ") || screen.contains("? for shortcuts")))
+        }
+        AgentDriverKind::Agy => {
+            (screen.contains("Antigravity") || screen.contains("Auto mode"))
+                && (screen.contains("> ")
+                    || screen.contains("Type a message")
+                    || screen.contains("? for shortcuts"))
+        }
+        AgentDriverKind::Claude => {
+            !screen.contains("No, exit")
+                && !screen.contains("Yes, I trust")
+                && (screen.contains("Claude Code") || screen.contains("? for shortcuts"))
+                && (screen.contains('❯') || screen.contains("> "))
+        }
+        AgentDriverKind::Hrn => {
+            screen.contains("new session")
+                || (screen.contains("hrn") && (screen.contains("❯") || screen.contains("> ")))
+        }
+        AgentDriverKind::Shell => !screen.trim().is_empty(),
+    }
+}
+
+fn push_chat_entry(history: &mut Vec<ChatTurnEntry>, entry: ChatTurnEntry) {
+    history.push(entry);
+    if history.len() > MAX_CHAT_HISTORY {
+        let excess = history.len() - MAX_CHAT_HISTORY;
+        history.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_readiness_markers_detect_interactive_prompts_without_false_positives() {
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Codex,
+            "OpenAI Codex\n› Ask Codex to do anything\n"
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Codex,
+            "Loading..."
+        ));
+
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Agy,
+            "Antigravity CLI\n> Auto mode\n"
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Claude,
+            "Claude Code\n❯ No, exit\n  Yes, I trust this folder\n"
+        ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Claude,
+            "Claude Code v2.1\n❯ \n? for shortcuts\n"
+        ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Hrn,
+            "hrn v0.1.0\nnew session\n> \n"
+        ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Shell,
+            "PS C:\\Users\\Anek> "
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Shell,
+            "   \n"
+        ));
+    }
+
+    #[test]
+    fn parse_git_head_extracts_branch_and_detached_sha() {
+        assert_eq!(
+            parse_git_head("ref: refs/heads/feat/hrn-mux\n").as_deref(),
+            Some("feat/hrn-mux")
+        );
+        assert_eq!(
+            parse_git_head("810e9c61234567890abcdef1234567890abcdef1\n").as_deref(),
+            Some("810e9c6")
+        );
+        assert_eq!(parse_git_head("   "), None);
+    }
+
+    #[test]
+    fn detect_git_branch_reads_standard_and_worktree_git_dirs() {
+        let base = std::env::temp_dir().join(format!("hrn-mux-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let nested = repo.join("crates").join("sub");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n")
+            .expect("write HEAD");
+        assert_eq!(detect_git_branch(&nested).as_deref(), Some("main"));
+
+        let wt_git = base.join("wt-git");
+        let wt_dir = base.join("wt");
+        std::fs::create_dir_all(&wt_git).expect("mkdir wt_git");
+        std::fs::create_dir_all(&wt_dir).expect("mkdir wt");
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/workspaces\n")
+            .expect("write wt HEAD");
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .expect("write .git file");
+        assert_eq!(
+            detect_git_branch(&wt_dir).as_deref(),
+            Some("feat/workspaces")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

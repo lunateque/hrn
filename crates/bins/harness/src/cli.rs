@@ -8,8 +8,8 @@ use std::path::PathBuf;
 mod cli_sub;
 pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
-    ImportArgs, ImportSourceArg, McpCommand, RemoteCommand, UpdateArgs, UsageCommand,
-    WorktreeCommand,
+    ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxWorkspaceCommand,
+    RemoteCommand, SubCommand, UpdateArgs, UsageCommand, WorktreeCommand,
 };
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};
@@ -37,7 +37,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) no_session: bool,
 
-    // Without a subcommand `hrn` opens the interactive chat.
+    // Without a subcommand `hrn` opens the `hrn-mux` multi-agent multiplexer (or chat if `-c` / `--no-session`).
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 }
@@ -45,7 +45,17 @@ pub(crate) struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Open the interactive chat (the default).
+    /// Open or control the multi-agent `ConPTY` multiplexer (default for bare `hrn`).
+    Mux {
+        #[command(subcommand)]
+        command: Option<MuxCommand>,
+    },
+    /// Spawn and await flat (`depth = 1`) leaf subagents scoped to the current `hrn-mux` tab.
+    Sub {
+        #[command(subcommand)]
+        command: SubCommand,
+    },
+    /// Open the standalone interactive single-agent chat.
     Chat(ChatArgs),
     /// Run one headless agent turn in a directory.
     Exec(ExecArgs),
@@ -56,6 +66,23 @@ pub(crate) enum Command {
         /// The tool name and its command-line arguments, passed through untouched.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         argv: Vec<String>,
+    },
+    /// Fast synchronous loopback hook forwarder invoked by native agent CLIs (`claude`, `codex`,
+    /// `agy`, `hrn`) inside `hrn-mux`. Hidden: internal side-channel sink.
+    #[command(name = "hook-sink", hide = true)]
+    HookSink {
+        /// Loopback hook endpoint URL (defaults to `HRN_HOOK_URL`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Per-tab hook bearer token (defaults to `HRN_HOOK_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
+        /// Reporting driver name (`claude`, `codex`, `agy`, `hrn`).
+        #[arg(long, default_value = "hrn")]
+        driver: String,
+        /// Hook event name (`SessionStart`, `UserPromptSubmit`, `Stop`, `turn_end`, ...).
+        #[arg(long, default_value = "event")]
+        event: String,
     },
     /// List stored sessions (pinned first, then most recently updated); `export`, `delete`,
     /// `rename`, `pin`, `unpin`, and `import` act on one.
