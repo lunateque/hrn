@@ -185,12 +185,31 @@ fn stats_names(overlays: &[PathBuf]) -> stats::ModelNames {
 const NO_SESSION_MSG: &str =
     "--no-session is a chat and exec option; this command reads the store anyway";
 
+/// Return `true` when this process is running inside an `hrn-mux` tab or flat leaf subagent.
+fn inside_mux_pane_env() -> bool {
+    let has_tab = std::env::var("HRN_TAB_ID").is_ok_and(|v| !v.trim().is_empty());
+    let is_leaf = std::env::var("HRN_SUB_LEAF").is_ok_and(|v| v.trim() == "1");
+    has_tab || is_leaf
+}
+
 /// `--no-session` is a chat and exec option; it has no meaning for a command that only reads
 /// the store. Bare `hrn` defaults to `Command::Mux { command: None }`, while `hrn --no-session`
 /// keeps opening standalone chat.
+#[cfg_attr(not(test), expect(dead_code, reason = "called by unit tests"))]
 fn apply_no_session(command: Option<Command>, no_session: bool) -> Result<Command> {
+    apply_no_session_in(command, no_session, false)
+}
+
+/// Same as [`apply_no_session`], additionally falling back from bare `hrn` to standalone chat when
+/// invoked inside an existing `hrn-mux` pane so typing `hrn` in a shell tab never hits the mux
+/// admin guard or tries to nest multiplexers.
+fn apply_no_session_in(
+    command: Option<Command>,
+    no_session: bool,
+    inside_mux_pane: bool,
+) -> Result<Command> {
     let mut command = command.unwrap_or_else(|| {
-        if no_session {
+        if no_session || inside_mux_pane {
             Command::Chat(ChatArgs::default())
         } else {
             Command::Mux { command: None }
@@ -315,7 +334,7 @@ fn apply_continue_flag(
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let approval_override = cli.approval_mode_override();
     let was_bare = cli.command.is_none();
-    let command = apply_no_session(cli.command, cli.no_session)?;
+    let command = apply_no_session_in(cli.command, cli.no_session, inside_mux_pane_env())?;
     let command = apply_continue_flag(command, cli.continue_session, was_bare)?;
     match command {
         Command::Mux { command } => {

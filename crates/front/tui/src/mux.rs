@@ -10,7 +10,8 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, execute};
 use hrn_edge_ipc::{
-    CreateTabRequest, CreateWorkspaceRequest, MuxEventEnvelope, SubResultDto, TabDto, WorkspaceDto,
+    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxEventEnvelope, SubResultDto,
+    TabDto, WorkspaceDto,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -164,29 +165,75 @@ pub fn run_mux_tui(
             Vec::new()
         }
     };
-    let tabs = match backend.list_tabs() {
+    let mut tabs = match backend.list_tabs() {
         Ok(list) => list,
         Err(err) => {
             state.status_notice = Some(err);
             Vec::new()
         }
     };
-    if workspaces.is_empty()
-        && tabs.is_empty()
-        && state.default_cwd.is_dir()
-        && let Ok(ws) = backend.create_workspace(CreateWorkspaceRequest {
-            cwd: state.default_cwd.to_string_lossy().into_owned(),
-            name: None,
-        })
-    {
-        workspaces.push(ws);
-    }
+    bootstrap_initial_session(&mut state, &mut workspaces, &mut tabs, backend);
     state.apply_update(MuxUiUpdate::WorkspacesSnapshot(workspaces), backend);
     state.apply_update(MuxUiUpdate::TabsSnapshot(tabs), backend);
+    state.focus_workspace_for_cwd(backend);
+    state.attach_initial_tab();
 
     let result = drive_loop(&mut terminal, &mut state, backend, rx);
     backend.detach_pane();
     result
+}
+
+/// On a fresh start with no open sessions, ensure a workspace exists for `default_cwd` and
+/// immediately launch an `hrn` session inside it so bare `hrn` lands ready to prompt.
+fn bootstrap_initial_session(
+    state: &mut MuxAppState,
+    workspaces: &mut Vec<WorkspaceDto>,
+    tabs: &mut Vec<TabDto>,
+    backend: &dyn MuxUiBackend,
+) {
+    if !tabs.is_empty() || !state.default_cwd.is_dir() {
+        return;
+    }
+    let cwd_str = state.default_cwd.to_string_lossy().into_owned();
+    let matched_ws = workspaces
+        .iter()
+        .find(|w| crate::mux_state::paths_match(&w.cwd, &cwd_str))
+        .cloned();
+    let target_ws = match matched_ws {
+        Some(ws) => Some(ws),
+        None => match backend.create_workspace(CreateWorkspaceRequest {
+            cwd: cwd_str.clone(),
+            name: None,
+        }) {
+            Ok(ws) => {
+                workspaces.push(ws.clone());
+                Some(ws)
+            }
+            Err(err) => {
+                state.status_notice = Some(err);
+                workspaces.first().cloned()
+            }
+        },
+    };
+    let (ws_id, tab_cwd) = match target_ws {
+        Some(ws) => (Some(ws.id), ws.cwd),
+        None => (None, cwd_str),
+    };
+    let req = CreateTabRequest {
+        driver: AgentDriverKind::Hrn,
+        cwd: tab_cwd,
+        workspace_id: ws_id,
+        title: None,
+        model: None,
+        initial_prompt: None,
+        is_conductor: false,
+        cols: Some(state.pane_cols),
+        rows: Some(state.pane_rows),
+    };
+    match backend.create_tab(req) {
+        Ok(tab) => tabs.push(tab),
+        Err(err) => state.status_notice = Some(err),
+    }
 }
 
 fn drive_loop(

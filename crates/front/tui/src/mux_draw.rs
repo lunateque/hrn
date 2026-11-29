@@ -1,4 +1,4 @@
-//! Fullscreen Ratatui renderer for `hrn-mux`: Herdr-inspired Catppuccin Mocha workspaces sidebar,
+//! Fullscreen Ratatui renderer for `hrn-mux`: terminal-native transparent workspaces sidebar,
 //! per-workspace top tab bar, live colored `vt100` PTY canvas, Tier A/B read-only artifact viewer,
 //! mouse hit-test map, and slim footer.
 
@@ -96,11 +96,23 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
     }
 }
 
+fn sidebar_border_color(state: &MuxAppState, pal: &MuxPalette) -> Color {
+    if state.mode == MuxMode::Nav {
+        pal.border_focus
+    } else {
+        pal.border
+    }
+}
+
 fn draw_full_sidebar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal: &MuxPalette) {
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(pal.surface0).bg(pal.mantle))
-        .style(Style::default().bg(pal.mantle));
+        .border_style(
+            Style::default()
+                .fg(sidebar_border_color(state, pal))
+                .bg(pal.panel_bg),
+        )
+        .style(Style::default().bg(pal.panel_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 6 || inner.height < 4 {
@@ -113,7 +125,7 @@ fn draw_full_sidebar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState,
     let bottom_area = Rect::new(inner.x, inner.y.saturating_add(top_h), inner.width, 2);
 
     let y = draw_sidebar_brand_and_spaces(frame, top_area, state, pal);
-    draw_sidebar_terminals(frame, top_area, y, state, pal);
+    draw_sidebar_sessions(frame, top_area, y, state, pal);
     draw_conductor_pin(frame, bottom_area, state, pal);
 }
 
@@ -145,15 +157,15 @@ fn draw_sidebar_brand_and_spaces(
             Span::styled(
                 " ◈ hrn",
                 Style::default()
-                    .fg(pal.accent)
-                    .bg(pal.mantle)
+                    .fg(pal.text)
+                    .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ".repeat(brand_pad), Style::default().bg(pal.mantle)),
-            Span::styled(badge, Style::default().fg(pal.overlay0).bg(pal.mantle)),
-            Span::styled(" ", Style::default().bg(pal.mantle)),
+            Span::styled(" ".repeat(brand_pad), Style::default().bg(pal.panel_bg)),
+            Span::styled(badge, Style::default().fg(pal.muted).bg(pal.panel_bg)),
+            Span::styled(" ", Style::default().bg(pal.panel_bg)),
         ]),
-        pal.mantle,
+        pal.panel_bg,
     );
     y = y.saturating_add(1);
     if y >= y_end {
@@ -168,21 +180,21 @@ fn draw_sidebar_brand_and_spaces(
             Span::styled(
                 " SPACES",
                 Style::default()
-                    .fg(pal.overlay0)
-                    .bg(pal.mantle)
+                    .fg(pal.muted)
+                    .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ".repeat(spaces_pad), Style::default().bg(pal.mantle)),
+            Span::styled(" ".repeat(spaces_pad), Style::default().bg(pal.panel_bg)),
             Span::styled(
                 "[+]",
                 Style::default()
                     .fg(pal.accent)
-                    .bg(pal.mantle)
+                    .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ", Style::default().bg(pal.mantle)),
+            Span::styled(" ", Style::default().bg(pal.panel_bg)),
         ]),
-        pal.mantle,
+        pal.panel_bg,
     );
     state.hit_map.spaces_add_rect = Some(Rect::new(
         area.x.saturating_add(area.width.saturating_sub(4)),
@@ -199,9 +211,9 @@ fn draw_sidebar_brand_and_spaces(
             Rect::new(area.x, y, area.width, 1),
             Line::styled(
                 "  (press W to add space)",
-                Style::default().fg(pal.overlay0).bg(pal.mantle),
+                Style::default().fg(pal.muted).bg(pal.panel_bg),
             ),
-            pal.mantle,
+            pal.panel_bg,
         );
         return y.saturating_add(1);
     }
@@ -220,7 +232,7 @@ fn draw_sidebar_brand_and_spaces(
     y
 }
 
-fn draw_sidebar_terminals(
+fn draw_sidebar_sessions(
     frame: &mut Frame<'_>,
     area: Rect,
     mut y: u16,
@@ -234,33 +246,33 @@ fn draw_sidebar_terminals(
         render_row(
             frame,
             Rect::new(area.x, y, area.width, 1),
-            Line::styled(rule, Style::default().fg(pal.surface0).bg(pal.mantle)),
-            pal.mantle,
+            Line::styled(rule, Style::default().fg(pal.border).bg(pal.panel_bg)),
+            pal.panel_bg,
         );
         y = y.saturating_add(1);
     }
     if y < y_end {
         let ws_hint = state
             .active_workspace()
-            .map(|ws| clip_chars(&ws.name, w.saturating_sub(13)))
+            .map(|ws| clip_chars(&ws.name, w.saturating_sub(12)))
             .unwrap_or_default();
-        let pad = w.saturating_sub(11 + ws_hint.chars().count() + 1);
+        let pad = w.saturating_sub(10 + ws_hint.chars().count() + 1);
         render_row(
             frame,
             Rect::new(area.x, y, area.width, 1),
             Line::from(vec![
                 Span::styled(
-                    " TERMINALS",
+                    " SESSIONS",
                     Style::default()
-                        .fg(pal.overlay0)
-                        .bg(pal.mantle)
+                        .fg(pal.muted)
+                        .bg(pal.panel_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ".repeat(pad), Style::default().bg(pal.mantle)),
-                Span::styled(ws_hint, Style::default().fg(pal.subtext0).bg(pal.mantle)),
-                Span::styled(" ", Style::default().bg(pal.mantle)),
+                Span::styled(" ".repeat(pad), Style::default().bg(pal.panel_bg)),
+                Span::styled(ws_hint, Style::default().fg(pal.muted).bg(pal.panel_bg)),
+                Span::styled(" ", Style::default().bg(pal.panel_bg)),
             ]),
-            pal.mantle,
+            pal.panel_bg,
         );
         y = y.saturating_add(1);
     }
@@ -272,10 +284,10 @@ fn draw_sidebar_terminals(
                 frame,
                 Rect::new(area.x, y, area.width, 1),
                 Line::styled(
-                    "  [t] shell  [n] agent",
-                    Style::default().fg(pal.overlay0).bg(pal.mantle),
+                    "  [a] hrn  [t] shell",
+                    Style::default().fg(pal.muted).bg(pal.panel_bg),
                 ),
-                pal.mantle,
+                pal.panel_bg,
             );
         }
         return;
@@ -328,17 +340,15 @@ fn draw_workspace_item(
             state.selected_entry(),
             Some(NavEntry::Workspace { workspace_id }) if workspace_id == &ws.id
         );
-    let bg = if is_cursor {
-        pal.surface0
-    } else if is_active {
-        pal.base
+    let bg = if is_cursor || is_active {
+        pal.active_bg
     } else {
-        pal.mantle
+        pal.panel_bg
     };
     let bar = if is_active {
         Span::styled("▎", Style::default().fg(pal.accent).bg(bg))
     } else if is_cursor {
-        Span::styled("▎", Style::default().fg(pal.surface1).bg(bg))
+        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
     } else {
         Span::styled(" ", Style::default().bg(bg))
     };
@@ -354,7 +364,7 @@ fn draw_workspace_item(
         .fg(if is_active || is_cursor {
             pal.text
         } else {
-            pal.subtext0
+            pal.subtext
         })
         .bg(bg)
         .add_modifier(if is_active || is_cursor {
@@ -371,7 +381,7 @@ fn draw_workspace_item(
             Span::styled(format!("{glyph} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(name, name_style),
             Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-            Span::styled(count_str, Style::default().fg(pal.overlay0).bg(bg)),
+            Span::styled(count_str, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(" ", Style::default().bg(bg)),
         ]),
         bg,
@@ -388,7 +398,7 @@ fn draw_workspace_item(
             bar,
             Span::styled(
                 sub_line.chars().skip(1).collect::<String>(),
-                Style::default().fg(pal.overlay0).bg(bg),
+                Style::default().fg(pal.muted).bg(bg),
             ),
         ]),
         bg,
@@ -408,17 +418,15 @@ fn draw_sidebar_tab_row(
             state.selected_entry(),
             Some(NavEntry::Tab { tab_id }) if tab_id == &tab.id
         );
-    let bg = if is_cursor {
-        pal.surface0
-    } else if is_displayed {
-        pal.base
+    let bg = if is_cursor || is_displayed {
+        pal.active_bg
     } else {
-        pal.mantle
+        pal.panel_bg
     };
     let bar = if is_displayed {
         Span::styled("▎", Style::default().fg(pal.accent).bg(bg))
     } else if is_cursor {
-        Span::styled("▎", Style::default().fg(pal.surface1).bg(bg))
+        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
     } else {
         Span::styled(" ", Style::default().bg(bg))
     };
@@ -440,7 +448,7 @@ fn draw_sidebar_tab_row(
         .fg(if is_displayed || is_cursor {
             pal.text
         } else {
-            pal.subtext0
+            pal.subtext
         })
         .bg(bg)
         .add_modifier(if is_displayed || is_cursor {
@@ -454,7 +462,7 @@ fn draw_sidebar_tab_row(
         rect,
         Line::from(vec![
             bar,
-            Span::styled(tree_mark, Style::default().fg(pal.overlay0).bg(bg)),
+            Span::styled(tree_mark, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(format!("{glyph} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(title, title_style),
             Span::styled(" ".repeat(pad), Style::default().bg(bg)),
@@ -479,7 +487,11 @@ fn draw_sidebar_sub_row(
             Some(NavEntry::Subagent { tab_id: tid, sub_id: sid })
                 if tid == tab_id && sid == &sub.id
         );
-    let bg = if is_cursor { pal.surface0 } else { pal.mantle };
+    let bg = if is_cursor {
+        pal.active_bg
+    } else {
+        pal.panel_bg
+    };
     let (glyph, dot_color) = pal.sub_status_style(sub.status);
     let tier = match sub.tier {
         SubagentTier::TierA => "A",
@@ -492,15 +504,15 @@ fn draw_sidebar_sub_row(
         frame,
         rect,
         Line::from(vec![
-            Span::styled("  └ ", Style::default().fg(pal.surface1).bg(bg)),
+            Span::styled("  └ ", Style::default().fg(pal.border).bg(bg)),
             Span::styled(format!("{glyph} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(
                 format!("{role} "),
                 Style::default()
-                    .fg(if is_cursor { pal.text } else { pal.subtext0 })
+                    .fg(if is_cursor { pal.text } else { pal.subtext })
                     .bg(bg),
             ),
-            Span::styled(format!("[{tier}]"), Style::default().fg(pal.mauve).bg(bg)),
+            Span::styled(format!("[{tier}]"), Style::default().fg(pal.info).bg(bg)),
         ]),
         bg,
     );
@@ -520,8 +532,8 @@ fn draw_conductor_pin(
     render_row(
         frame,
         Rect::new(area.x, area.y, area.width, 1),
-        Line::styled(rule, Style::default().fg(pal.surface0).bg(pal.mantle)),
-        pal.mantle,
+        Line::styled(rule, Style::default().fg(pal.border).bg(pal.panel_bg)),
+        pal.panel_bg,
     );
 
     let row_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
@@ -532,17 +544,15 @@ fn draw_conductor_pin(
         conductor.is_some_and(|c| state.displayed_tab().is_some_and(|d| d.id == c.id));
     let is_cursor =
         state.mode == MuxMode::Nav && matches!(state.selected_entry(), Some(NavEntry::Conductor));
-    let bg = if is_cursor {
-        pal.surface0
-    } else if is_displayed {
-        pal.base
+    let bg = if is_cursor || is_displayed {
+        pal.active_bg
     } else {
-        pal.mantle
+        pal.panel_bg
     };
     let bar = if is_displayed {
-        Span::styled("▎", Style::default().fg(pal.peach).bg(bg))
+        Span::styled("▎", Style::default().fg(pal.warning).bg(bg))
     } else if is_cursor {
-        Span::styled("▎", Style::default().fg(pal.surface1).bg(bg))
+        Span::styled("▎", Style::default().fg(pal.border_focus).bg(bg))
     } else {
         Span::styled(" ", Style::default().bg(bg))
     };
@@ -551,7 +561,7 @@ fn draw_conductor_pin(
             let (g, c) = pal.tab_status_style(tab.status);
             (g, c, driver_tag(tab.driver))
         }
-        None => ("○", pal.overlay0, "0"),
+        None => ("○", pal.muted, "0"),
     };
     let label = "★ #0 Дирижёр";
     let pad = w.saturating_sub(3 + label.chars().count() + suffix.len() + 1);
@@ -565,9 +575,9 @@ fn draw_conductor_pin(
                 label,
                 Style::default()
                     .fg(if conductor.is_some() || is_cursor {
-                        pal.peach
+                        pal.warning
                     } else {
-                        pal.overlay0
+                        pal.muted
                     })
                     .bg(bg)
                     .add_modifier(if is_displayed || is_cursor {
@@ -577,7 +587,7 @@ fn draw_conductor_pin(
                     }),
             ),
             Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-            Span::styled(suffix, Style::default().fg(pal.overlay0).bg(bg)),
+            Span::styled(suffix, Style::default().fg(pal.muted).bg(bg)),
             Span::styled(" ", Style::default().bg(bg)),
         ]),
         bg,
@@ -592,8 +602,12 @@ fn draw_compact_sidebar(
 ) {
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(pal.surface0).bg(pal.mantle))
-        .style(Style::default().bg(pal.mantle));
+        .border_style(
+            Style::default()
+                .fg(sidebar_border_color(state, pal))
+                .bg(pal.panel_bg),
+        )
+        .style(Style::default().bg(pal.panel_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 2 || inner.height < 3 {
@@ -606,11 +620,11 @@ fn draw_compact_sidebar(
         Line::styled(
             " ◈",
             Style::default()
-                .fg(pal.accent)
-                .bg(pal.mantle)
+                .fg(pal.text)
+                .bg(pal.panel_bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        pal.mantle,
+        pal.panel_bg,
     );
 
     let mut y = inner.y.saturating_add(2);
@@ -621,7 +635,11 @@ fn draw_compact_sidebar(
             break;
         }
         let is_active = state.active_workspace_id.as_deref() == Some(ws.id.as_str());
-        let bg = if is_active { pal.base } else { pal.mantle };
+        let bg = if is_active {
+            pal.active_bg
+        } else {
+            pal.panel_bg
+        };
         let (dot, color) = pal.workspace_rollup(&state.workspace_tabs(&ws.id));
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
         render_row(
@@ -649,13 +667,13 @@ fn draw_compact_sidebar(
     render_row(
         frame,
         cond_rect,
-        Line::styled(" ★", Style::default().fg(pal.peach).bg(pal.mantle)),
-        pal.mantle,
+        Line::styled(" ★", Style::default().fg(pal.warning).bg(pal.panel_bg)),
+        pal.panel_bg,
     );
 }
 
 fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal: &MuxPalette) {
-    render_row(frame, area, Line::raw(""), pal.mantle);
+    render_row(frame, area, Line::raw(""), pal.panel_bg);
     if area.width < 12 {
         return;
     }
@@ -682,8 +700,12 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal:
         } else {
             format!("{}", pos + 1)
         };
-        let bg = if is_active { pal.base } else { pal.mantle };
-        let fg = if is_active { pal.text } else { pal.subtext0 };
+        let bg = if is_active {
+            pal.active_bg
+        } else {
+            pal.panel_bg
+        };
+        let fg = if is_active { pal.text } else { pal.muted };
         let label_text = format!("{num} {title} [{badge}] ");
         let chip_w = u16::try_from(3 + label_text.chars().count()).unwrap_or(20);
         if x.saturating_add(chip_w) > max_x {
@@ -729,11 +751,11 @@ fn draw_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut MuxAppState, pal:
             Line::styled(
                 " + ",
                 Style::default()
-                    .fg(pal.accent)
-                    .bg(pal.mantle)
+                    .fg(pal.muted)
+                    .bg(pal.panel_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            pal.mantle,
+            pal.panel_bg,
         );
         state.hit_map.tab_bar_add_rect = Some(add_rect);
     }
@@ -745,20 +767,52 @@ fn draw_tab_bar_status_and_pill(
     state: &mut MuxAppState,
     pal: &MuxPalette,
 ) -> u16 {
-    let (pill_label, pill_bg) = if state.mode == MuxMode::Attached && state.prefix_active {
-        (" ^B PREFIX ", pal.peach)
-    } else if state.mode == MuxMode::Attached {
-        (" PTY ", pal.green)
-    } else {
-        (" NAV ", pal.accent)
-    };
     let status_chip = state.displayed_tab().map(|t| {
         let label = tab_status_label(t.status, t.exit_code);
         let (_, color) = pal.tab_status_style(t.status);
         (format!(" [{label}] "), color)
     });
+    let (pill_spans, pill_w) = if state.mode == MuxMode::Attached && state.prefix_active {
+        let label = " ^B PREFIX ";
+        (
+            vec![Span::styled(
+                label,
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.warning)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            label.chars().count(),
+        )
+    } else if state.mode == MuxMode::Attached {
+        (
+            vec![
+                Span::styled(" ● ", Style::default().fg(pal.success).bg(pal.active_bg)),
+                Span::styled(
+                    "PTY ",
+                    Style::default()
+                        .fg(pal.subtext)
+                        .bg(pal.active_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ],
+            7,
+        )
+    } else {
+        let label = " NAV ";
+        (
+            vec![Span::styled(
+                label,
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            label.chars().count(),
+        )
+    };
+
     let status_w = status_chip.as_ref().map_or(0, |(s, _)| s.chars().count());
-    let pill_w = pill_label.chars().count();
     let right_w = u16::try_from(status_w + pill_w)
         .unwrap_or(16)
         .min(area.width);
@@ -768,18 +822,12 @@ fn draw_tab_bar_status_and_pill(
     if let Some((text, color)) = status_chip {
         right_spans.push(Span::styled(
             text,
-            Style::default().fg(color).bg(pal.mantle),
+            Style::default().fg(color).bg(pal.panel_bg),
         ));
     }
-    right_spans.push(Span::styled(
-        pill_label,
-        Style::default()
-            .fg(pal.crust)
-            .bg(pill_bg)
-            .add_modifier(Modifier::BOLD),
-    ));
+    right_spans.extend(pill_spans);
     frame.render_widget(
-        Paragraph::new(Line::from(right_spans)).style(Style::default().bg(pal.mantle)),
+        Paragraph::new(Line::from(right_spans)).style(Style::default().bg(pal.panel_bg)),
         Rect::new(right_x, area.y, right_w, 1),
     );
     let pill_cols = u16::try_from(pill_w).unwrap_or(5);
@@ -836,12 +884,12 @@ pub(crate) fn render_vt100_screen(
             };
             let text = vcell.contents();
             dst.set_symbol(if text.is_empty() { " " } else { &text });
-            let mut fg = map_vt_color(vcell.fgcolor());
-            let mut bg = map_vt_color(vcell.bgcolor());
-            if vcell.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
-            }
+            let fg = map_vt_color(vcell.fgcolor());
+            let bg = map_vt_color(vcell.bgcolor());
             let mut style = Style::default().fg(fg).bg(bg);
+            if vcell.inverse() {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
             if vcell.bold() {
                 style = style.add_modifier(Modifier::BOLD);
             }
@@ -877,26 +925,26 @@ fn draw_subagent_detail(
                 "Subagent `{}` under #{} {} ({})",
                 sub.id, tab.index, tab.title, sub.runtime
             ),
-            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
         ),
         Line::styled(
             format!(
                 "Role: {} · Tier: {:?} · Status: {:?}",
                 sub.role, sub.tier, sub.status
             ),
-            Style::default().fg(pal.subtext0),
+            Style::default().fg(pal.muted),
         ),
     ];
     if let Some(wt) = &sub.worktree_path {
         lines.push(Line::styled(
             format!("Worktree: {wt}"),
-            Style::default().fg(pal.overlay0),
+            Style::default().fg(pal.muted),
         ));
     }
     if let Some(err) = &sub.error {
         lines.push(Line::styled(
             format!("Error: {err}"),
-            Style::default().fg(pal.red),
+            Style::default().fg(pal.danger),
         ));
     }
     lines.push(Line::raw(""));
@@ -907,16 +955,16 @@ fn draw_subagent_detail(
         .or(sub.summary.as_deref())
         .unwrap_or(&sub.prompt_preview);
     for l in body.lines() {
-        lines.push(Line::styled(l.to_owned(), Style::default().fg(pal.text)));
+        lines.push(Line::styled(l.to_owned(), Style::default().fg(pal.subtext)));
     }
     let block = Block::default()
         .title(Span::styled(
             " Leaf Subagent Output (PgUp/PgDn to scroll) ",
-            Style::default().fg(pal.accent),
+            Style::default().fg(pal.text),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(pal.surface1))
+        .border_style(Style::default().fg(pal.border))
         .padding(Padding::new(1, 1, 0, 0));
     frame.render_widget(
         Paragraph::new(lines)
@@ -932,12 +980,12 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
         Line::raw(""),
         Line::from(vec![
             Span::styled(
-                "  ◈ hrn-mux",
-                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                "  ◈ hrn",
+                Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  ·  Workspaces, Terminals & AI Agents",
-                Style::default().fg(pal.subtext0),
+                "  ·  No open sessions in this workspace",
+                Style::default().fg(pal.muted),
             ),
         ]),
     ];
@@ -949,16 +997,16 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
             .map_or_else(String::new, |b| format!("  ⎇ {b}"));
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled("  Space  ", Style::default().fg(pal.overlay0)),
+            Span::styled("  Space  ", Style::default().fg(pal.muted)),
             Span::styled(
                 ws.name.clone(),
                 Style::default().fg(pal.text).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(branch, Style::default().fg(pal.mauve)),
+            Span::styled(branch, Style::default().fg(pal.info)),
         ]));
         lines.push(Line::styled(
             format!("         {}", ws.cwd),
-            Style::default().fg(pal.overlay0),
+            Style::default().fg(pal.muted),
         ));
     }
 
@@ -969,17 +1017,18 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
             Span::styled(
                 format!(" {key} "),
                 Style::default()
-                    .fg(pal.accent)
-                    .bg(pal.surface0)
+                    .fg(pal.text)
+                    .bg(pal.active_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  {desc}"), Style::default().fg(pal.text)),
+            Span::styled(format!("  {desc}"), Style::default().fg(pal.subtext)),
         ])
     };
-    lines.push(hint("t", "Open Shell terminal in active workspace"));
+    lines.push(hint("a", "Start a new hrn session in this workspace"));
+    lines.push(hint("t", "Open a Shell terminal in this workspace"));
     lines.push(hint(
         "n",
-        "New AI agent tab (claude / codex / agy / hrn / shell)",
+        "Choose session driver (hrn / shell / claude / codex / agy)",
     ));
     lines.push(hint("W", "Create a new workspace"));
     lines.push(hint(
@@ -987,9 +1036,12 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
         "Start Tab #0 Conductor (Дирижёр, HRN_HUB_ADMIN=1)",
     ));
     lines.push(hint("?", "Show all shortcuts & Ctrl+b prefix commands"));
-    lines.push(hint("q", "Detach TUI (keeps daemon & all terminals alive)"));
+    lines.push(hint("q", "Detach TUI (keeps daemon & all sessions alive)"));
 
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(pal.panel_bg)),
+        area,
+    );
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
@@ -998,23 +1050,24 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
             Span::styled(
                 " ! ",
                 Style::default()
-                    .fg(pal.crust)
-                    .bg(pal.yellow)
+                    .fg(pal.pill_fg)
+                    .bg(pal.warning)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {notice}"),
-                Style::default().fg(pal.text).bg(pal.mantle),
+                Style::default().fg(pal.text).bg(pal.panel_bg),
             ),
         ]);
-        render_row(frame, area, line, pal.mantle);
+        render_row(frame, area, line, pal.panel_bg);
         return;
     }
 
     let pairs: &[(&str, &str)] = if state.mode == MuxMode::Attached && state.prefix_active {
         &[
+            ("a", "hrn"),
             ("t", "shell"),
-            ("c", "agent"),
+            ("c", "new"),
             ("W", "space"),
             ("1-9", "tab"),
             ("[/]", "cycle"),
@@ -1027,10 +1080,11 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
     } else if state.mode == MuxMode::Attached {
         &[
             ("^B", "prefix"),
+            ("^B a", "hrn"),
+            ("^B t", "shell"),
+            ("^B b", "sidebar"),
             ("F12", "nav"),
-            ("Alt+1-9", "tabs"),
-            ("Alt+n", "new"),
-            ("Alt+q", "detach"),
+            ("^B d", "detach"),
         ]
     } else {
         let sidebar_label = match state.sidebar_view {
@@ -1042,11 +1096,12 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
             frame,
             area,
             &[
+                ("a", "hrn"),
                 ("t", "shell"),
-                ("n", "agent"),
+                ("n", "new"),
                 ("W", "space"),
-                ("r", "rename"),
                 ("Enter", "attach"),
+                ("r", "rename"),
                 ("x", "close"),
                 ("b", sidebar_label),
                 ("?", "help"),
@@ -1065,27 +1120,27 @@ fn render_footer_pairs(
     pairs: &[(&str, &str)],
     pal: &MuxPalette,
 ) {
-    let mut spans = vec![Span::styled(" ", Style::default().bg(pal.mantle))];
+    let mut spans = vec![Span::styled(" ", Style::default().bg(pal.panel_bg))];
     for (idx, (key, label)) in pairs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::styled(
                 " · ",
-                Style::default().fg(pal.surface1).bg(pal.mantle),
+                Style::default().fg(pal.border).bg(pal.panel_bg),
             ));
         }
         spans.push(Span::styled(
             *key,
             Style::default()
-                .fg(pal.accent)
-                .bg(pal.mantle)
+                .fg(pal.subtext)
+                .bg(pal.panel_bg)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {label}"),
-            Style::default().fg(pal.overlay0).bg(pal.mantle),
+            Style::default().fg(pal.muted).bg(pal.panel_bg),
         ));
     }
-    render_row(frame, area, Line::from(spans), pal.mantle);
+    render_row(frame, area, Line::from(spans), pal.panel_bg);
 }
 
 fn render_row(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, bg: Color) {
@@ -1107,9 +1162,9 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn renders_colored_vt100_screen_into_ratatui_buffer() {
+    fn renders_colored_and_inverse_vt100_screen_into_ratatui_buffer() {
         let mut parser = vt100::Parser::new(10, 40, 0);
-        parser.process(b"\x1b[32mhello-mux\x1b[0m");
+        parser.process(b"\x1b[32mhello\x1b[0m\x1b[7m!\x1b[0m");
         let backend = TestBackend::new(40, 10);
         let mut term = Terminal::new(backend).expect("test terminal");
         term.draw(|f| {
@@ -1120,6 +1175,12 @@ mod tests {
         let buf = term.backend().buffer();
         assert_eq!(buf.cell((0, 0)).expect("c0").symbol(), "h");
         assert_eq!(buf.cell((0, 0)).expect("c0").fg, Color::Indexed(2));
-        assert_eq!(buf.cell((8, 0)).expect("c8").symbol(), "x");
+        assert_eq!(buf.cell((5, 0)).expect("c5").symbol(), "!");
+        assert!(
+            buf.cell((5, 0))
+                .expect("c5")
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 }

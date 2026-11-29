@@ -313,145 +313,112 @@ async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     let env = E2eEnv::hermetic("tui")?;
 
     // 1. Launch bare `hrn` directly in a real 120x36 ConPTY — verifies auto-bootstrap,
-    //    auto-created default workspace, and Herdr-style Catppuccin welcome UI.
+    //    auto-created default workspace, and immediate attached live `hrn` session (`PTY` + `[HRN]`).
     let tui = env.spawn_bare_tui(120, 36)?;
-    wait_for_screen(&tui, Duration::from_secs(20), "welcome screen", |s| {
-        s.contains("hrn-mux")
-            && s.contains("SPACES")
-            && s.contains("TERMINALS")
-            && s.contains("NAV")
-    })
-    .await?;
-
-    // 2. Press `t` to quick-spawn a native Shell terminal inside the auto-created workspace.
-    let (client, ws_id) = verify_quick_shell_and_workspace(&env, &tui).await?;
-
-    // 3. Open New Terminal / Agent modal (`n`), select `[hrn]` (shortcut `4`), press Enter.
-    tui.write_input(b"n")
-        .map_err(|e| format!("write `n`: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(5), "new tab modal", |s| {
-        s.contains("New Terminal / Agent") && s.contains("[claude]") && s.contains("shell")
-    })
-    .await?;
-
-    tui.write_input(b"4")
-        .map_err(|e| format!("write `4` for hrn driver: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(5), "hrn driver selected", |s| {
-        s.contains("[hrn]")
-    })
-    .await?;
-
-    tui.write_input(b"\r")
-        .map_err(|e| format!("write Enter to create hrn tab: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(15), "attached hrn tab", |s| {
-        s.contains("PTY") && s.contains("[HRN]")
-    })
-    .await?;
-
-    // 4. Confirm tab #2 (`hrn`) joins the same workspace and reaches `Idle` via native MuxSink hook.
-    let tabs = client
-        .list_tabs()
-        .await
-        .map_err(|e| format!("list_tabs after hrn modal create: {e}"))?;
-    assert_eq!(tabs.len(), 2, "expected 2 tabs in active workspace");
-    let hrn_tab = tabs
-        .iter()
-        .find(|t| t.driver == AgentDriverKind::Hrn)
-        .ok_or_else(|| "missing hrn tab #2".to_owned())?
-        .clone();
-    assert_eq!(hrn_tab.index, 2);
-    assert_eq!(hrn_tab.workspace_id.as_deref(), Some(ws_id.as_str()));
-    wait_for_tab_status(
-        &client,
-        &hrn_tab.id,
-        Duration::from_secs(30),
-        "hrn tab Idle",
-        |t| t.status == TabStatus::Idle,
-    )
-    .await?;
-
     wait_for_screen(
         &tui,
-        Duration::from_secs(10),
-        "IDLE badge and hrn prompt",
-        |s| s.contains("[IDLE]") && s.contains('❯'),
+        Duration::from_secs(25),
+        "auto-launched hrn session",
+        |s| {
+            s.contains("SPACES")
+                && s.contains("SESSIONS")
+                && s.contains("PTY")
+                && s.contains("[HRN]")
+                && s.contains("[IDLE]")
+                && s.contains('❯')
+        },
     )
-    .await?;
-
-    // 5. Drive the embedded `hrn chat` PTY directly (`/help\r`) and verify output renders.
-    tui.write_input(b"/help\r")
-        .map_err(|e| format!("write `/help` into attached PTY: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(10), "hrn /help output", |s| {
-        s.contains("/clear") || s.contains("/model") || s.contains("/exit")
-    })
-    .await?;
-
-    // 6. Test Herdr/tmux `Ctrl+b` prefix right from Attached PTY, then detach via F12.
-    tui.write_input(b"\x02")
-        .map_err(|e| format!("write Ctrl+b prefix: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(5), "Ctrl+b PREFIX pill", |s| {
-        s.contains("PREFIX")
-    })
-    .await?;
-    tui.write_input(b"[")
-        .map_err(|e| format!("write `[` to cycle prev tab: {e}"))?;
-    wait_for_screen(
-        &tui,
-        Duration::from_secs(5),
-        "switched to shell tab in PTY mode",
-        |s| s.contains("PTY") && !s.contains("PREFIX") && s.contains("[SH]"),
-    )
-    .await?;
-    tui.write_input(b"\x1b[24~")
-        .map_err(|e| format!("write F12 detach: {e}"))?;
-    wait_for_screen(&tui, Duration::from_secs(5), "return to NAV via F12", |s| {
-        s.contains("NAV") && s.contains("q detach")
-    })
-    .await?;
-
-    // 7. Spawn Tab #0 Conductor via `0`, cycle Full->Compact->Hidden->Full sidebar, detach, reattach, and stop.
-    verify_conductor_detach_reattach_and_stop(&env, &client, &tui).await?;
-    diag("bare_hrn_tui_conpty_full_lifecycle PASSED");
-    Ok(())
-}
-
-async fn verify_quick_shell_and_workspace(
-    env: &E2eEnv,
-    tui: &PtyPane,
-) -> Result<(IpcClient, String), String> {
-    tui.write_input(b"t")
-        .map_err(|e| format!("write `t` quick shell: {e}"))?;
-    wait_for_screen(tui, Duration::from_secs(15), "attached shell tab", |s| {
-        s.contains("PTY") && s.contains("[SH]")
-    })
     .await?;
 
     let client = env.ipc_client()?;
     let workspaces = client
         .list_workspaces()
         .await
-        .map_err(|e| format!("list_workspaces after shell create: {e}"))?;
+        .map_err(|e| format!("list_workspaces after startup: {e}"))?;
     assert_eq!(workspaces.len(), 1, "expected 1 auto-created workspace");
     let ws_id = workspaces
         .first()
         .ok_or_else(|| "missing auto-created workspace".to_owned())?
         .id
         .clone();
-
-    let tabs_after_shell = client
+    let initial_tabs = client
         .list_tabs()
         .await
-        .map_err(|e| format!("list_tabs after quick shell: {e}"))?;
-    assert_eq!(tabs_after_shell.len(), 1, "expected 1 created shell tab");
-    let shell_tab = tabs_after_shell
+        .map_err(|e| format!("list_tabs after startup: {e}"))?;
+    assert_eq!(initial_tabs.len(), 1, "expected 1 auto-created hrn tab");
+    let initial_hrn = initial_tabs
         .first()
-        .ok_or_else(|| "missing shell tab #1".to_owned())?
+        .ok_or_else(|| "missing auto-created hrn tab".to_owned())?;
+    assert_eq!(initial_hrn.index, 1);
+    assert_eq!(initial_hrn.driver, AgentDriverKind::Hrn);
+    assert_eq!(initial_hrn.workspace_id.as_deref(), Some(ws_id.as_str()));
+
+    // 2. Drive the auto-opened `hrn` PTY directly (`/help\r`) without leaving PTY mode!
+    tui.write_input(b"/help\r")
+        .map_err(|e| format!("write `/help` into auto-attached hrn PTY: {e}"))?;
+    wait_for_screen(&tui, Duration::from_secs(10), "hrn /help output", |s| {
+        s.contains("/clear") || s.contains("/model") || s.contains("/exit")
+    })
+    .await?;
+
+    // 3. Test `Ctrl+b t` right from Attached PTY to quick-open a companion Shell tab (#2) in the same workspace.
+    verify_prefix_quick_shell_and_switch(&client, &ws_id, &tui).await?;
+
+    // 4. Verify New Session modal (`n`) defaults to `[hrn]` first, then dismiss via `Esc`.
+    tui.write_input(b"n")
+        .map_err(|e| format!("write `n` to inspect modal default: {e}"))?;
+    wait_for_screen(
+        &tui,
+        Duration::from_secs(5),
+        "new session modal defaults to hrn",
+        |s| s.contains("New Session") && s.contains("[hrn]") && s.contains("shell"),
+    )
+    .await?;
+    tui.write_input(b"\x1b")
+        .map_err(|e| format!("write Esc to close new session modal: {e}"))?;
+    wait_for_screen(&tui, Duration::from_secs(5), "modal dismissed", |s| {
+        !s.contains("New Session") && s.contains("NAV")
+    })
+    .await?;
+
+    // 5. Spawn Tab #0 Conductor via `0`, cycle Full->Compact->Hidden->Full sidebar, detach, reattach (lands in PTY!), and stop.
+    verify_conductor_detach_reattach_and_stop(&env, &client, &tui).await?;
+    diag("bare_hrn_tui_conpty_full_lifecycle PASSED");
+    Ok(())
+}
+
+async fn verify_prefix_quick_shell_and_switch(
+    client: &IpcClient,
+    ws_id: &str,
+    tui: &PtyPane,
+) -> Result<(), String> {
+    tui.write_input(b"\x02")
+        .map_err(|e| format!("write Ctrl+b prefix: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "Ctrl+b PREFIX pill", |s| {
+        s.contains("PREFIX")
+    })
+    .await?;
+    tui.write_input(b"t")
+        .map_err(|e| format!("write `t` for quick shell: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(15), "attached shell tab", |s| {
+        s.contains("PTY") && !s.contains("PREFIX") && s.contains("[SH]")
+    })
+    .await?;
+
+    let tabs = client
+        .list_tabs()
+        .await
+        .map_err(|e| format!("list_tabs after Ctrl+b t: {e}"))?;
+    assert_eq!(tabs.len(), 2, "expected 2 tabs in active workspace");
+    let shell_tab = tabs
+        .iter()
+        .find(|t| t.driver == AgentDriverKind::Shell)
+        .ok_or_else(|| "missing shell tab #2".to_owned())?
         .clone();
-    assert_eq!(shell_tab.index, 1);
-    assert_eq!(shell_tab.driver, AgentDriverKind::Shell);
-    assert_eq!(shell_tab.workspace_id.as_deref(), Some(ws_id.as_str()));
+    assert_eq!(shell_tab.index, 2);
+    assert_eq!(shell_tab.workspace_id.as_deref(), Some(ws_id));
     wait_for_tab_status(
-        &client,
+        client,
         &shell_tab.id,
         Duration::from_secs(20),
         "shell tab Idle",
@@ -459,16 +426,33 @@ async fn verify_quick_shell_and_workspace(
     )
     .await?;
 
-    tui.write_input(b"\x1b[24~")
-        .map_err(|e| format!("write F12 detach from shell: {e}"))?;
+    // Cycle back to tab #1 (`hrn`) via `Ctrl+b [`, then switch to NAV via F12.
+    tui.write_input(b"\x02")
+        .map_err(|e| format!("write Ctrl+b prefix for prev tab: {e}"))?;
     wait_for_screen(
         tui,
         Duration::from_secs(5),
-        "return to NAV from shell",
-        |s| s.contains("NAV") && s.contains("q detach"),
+        "Ctrl+b PREFIX before `[`",
+        |s| s.contains("PREFIX"),
     )
     .await?;
-    Ok((client, ws_id))
+    tui.write_input(b"[")
+        .map_err(|e| format!("write `[` to cycle back to hrn: {e}"))?;
+    wait_for_screen(
+        tui,
+        Duration::from_secs(5),
+        "switched back to hrn in PTY",
+        |s| s.contains("PTY") && !s.contains("PREFIX") && s.contains("[HRN]"),
+    )
+    .await?;
+
+    tui.write_input(b"\x1b[24~")
+        .map_err(|e| format!("write F12 detach to NAV: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "return to NAV via F12", |s| {
+        s.contains("NAV") && s.contains("q detach")
+    })
+    .await?;
+    Ok(())
 }
 
 async fn verify_conductor_detach_reattach_and_stop(
@@ -476,6 +460,11 @@ async fn verify_conductor_detach_reattach_and_stop(
     client: &IpcClient,
     tui: &PtyPane,
 ) -> Result<(), String> {
+    verify_conductor_and_sidebar(client, tui).await?;
+    verify_detach_reattach_and_stop(env, client, tui).await
+}
+
+async fn verify_conductor_and_sidebar(client: &IpcClient, tui: &PtyPane) -> Result<(), String> {
     tui.write_input(b"0")
         .map_err(|e| format!("write `0` for Conductor: {e}"))?;
     wait_for_screen(
@@ -520,10 +509,17 @@ async fn verify_conductor_detach_reattach_and_stop(
     tui.write_input(b"b")
         .map_err(|e| format!("cycle sidebar back to full: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "sidebar restored", |s| {
-        s.contains("SPACES") && s.contains("TERMINALS")
+        s.contains("SPACES") && s.contains("SESSIONS")
     })
     .await?;
+    Ok(())
+}
 
+async fn verify_detach_reattach_and_stop(
+    env: &E2eEnv,
+    client: &IpcClient,
+    tui: &PtyPane,
+) -> Result<(), String> {
     tui.write_input(b"q")
         .map_err(|e| format!("write `q` detach: {e}"))?;
     let first_exit = tokio::time::timeout(Duration::from_secs(10), tui.wait())
@@ -541,15 +537,33 @@ async fn verify_conductor_detach_reattach_and_stop(
     assert_eq!(
         kept.len(),
         3,
-        "daemon should retain #0 Conductor, #1 Shell, and #2 hrn after `q`"
+        "daemon should retain #0 Conductor, #1 hrn, and #2 Shell after `q`"
     );
 
+    // Reattach lands straight in Attached PTY mode with all tabs intact!
     let tui2 = env.spawn_bare_tui(120, 36)?;
     wait_for_screen(
         &tui2,
         Duration::from_secs(10),
-        "reattach workspaces and tabs",
-        |s| s.contains("SPACES") && s.contains("#0") && s.contains("[SH]") && s.contains("[HRN]"),
+        "reattach lands directly in PTY with workspaces and tabs",
+        |s| {
+            s.contains("SPACES")
+                && s.contains("PTY")
+                && s.contains("#0")
+                && s.contains("[HRN]")
+                && s.contains("[SH]")
+        },
+    )
+    .await?;
+
+    // Switch to NAV via F12, then stop daemon via `Q` + `y`.
+    tui2.write_input(b"\x1b[24~")
+        .map_err(|e| format!("write F12 before stop modal: {e}"))?;
+    wait_for_screen(
+        &tui2,
+        Duration::from_secs(5),
+        "NAV after reattach F12",
+        |s| s.contains("NAV") && s.contains("Q stop"),
     )
     .await?;
 

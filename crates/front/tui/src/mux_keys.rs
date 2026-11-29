@@ -20,8 +20,10 @@ pub(crate) enum AttachedShortcut {
 /// One-shot action dispatched on the key immediately following `Ctrl+b` in Attached mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefixAction {
-    /// Open New Tab modal (`c` / `n`).
+    /// Open New Session modal (`c` / `n`).
     NewTab,
+    /// Instantly open an `hrn` AI session in the active workspace (`a`).
+    QuickHrn,
     /// Instantly open a Shell terminal in the active workspace (`t`).
     QuickShell,
     /// Open New Workspace modal (`W`).
@@ -105,6 +107,7 @@ pub(crate) fn classify_prefix_key(key: KeyEvent) -> PrefixAction {
     }
     match key.code {
         KeyCode::Char('c' | 'n' | 'с' | 'т') => PrefixAction::NewTab,
+        KeyCode::Char('a' | 'ф') => PrefixAction::QuickHrn,
         KeyCode::Char('t' | 'е') => PrefixAction::QuickShell,
         KeyCode::Char('W' | 'Ц') => PrefixAction::NewWorkspace,
         KeyCode::Char('w' | 'ц') => PrefixAction::FocusSpaces,
@@ -326,6 +329,14 @@ mod tests {
 
     #[test]
     fn prefix_keys_map_tmux_and_herdr_actions() {
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            PrefixAction::QuickHrn
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('ф'), KeyModifiers::NONE)),
+            PrefixAction::QuickHrn
+        );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('t'), KeyModifiers::NONE)),
             PrefixAction::QuickShell

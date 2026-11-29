@@ -17,7 +17,7 @@ use hrn_edge_ipc::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-pub(crate) const SIDEBAR_FULL_WIDTH: u16 = 28;
+pub(crate) const SIDEBAR_FULL_WIDTH: u16 = 26;
 pub(crate) const SIDEBAR_COMPACT_WIDTH: u16 = 5;
 const MIN_WIDTH_FULL_SIDEBAR: u16 = 68;
 const MIN_WIDTH_COMPACT_SIDEBAR: u16 = 48;
@@ -114,11 +114,11 @@ pub(crate) struct NewTabForm {
 
 impl NewTabForm {
     pub(crate) const DRIVERS: [AgentDriverKind; 5] = [
+        AgentDriverKind::Hrn,
+        AgentDriverKind::Shell,
         AgentDriverKind::Claude,
         AgentDriverKind::Codex,
         AgentDriverKind::Agy,
-        AgentDriverKind::Hrn,
-        AgentDriverKind::Shell,
     ];
 
     fn new(
@@ -142,7 +142,7 @@ impl NewTabForm {
         Self::DRIVERS
             .get(self.driver_idx)
             .copied()
-            .unwrap_or(AgentDriverKind::Claude)
+            .unwrap_or(AgentDriverKind::Hrn)
     }
 
     fn active_input_mut(&mut self) -> Option<&mut String> {
@@ -167,11 +167,11 @@ pub(crate) struct NewWorkspaceForm {
 
 impl NewWorkspaceForm {
     pub(crate) const INITIAL_DRIVERS: [Option<AgentDriverKind>; 6] = [
+        Some(AgentDriverKind::Hrn),
         Some(AgentDriverKind::Shell),
         Some(AgentDriverKind::Claude),
         Some(AgentDriverKind::Codex),
         Some(AgentDriverKind::Agy),
-        Some(AgentDriverKind::Hrn),
         None,
     ];
 
@@ -403,7 +403,7 @@ impl MuxAppState {
                         .exit_code
                         .map_or_else(String::new, |c| format!(" (code {c})"));
                     Some(format!(
-                        "Tab {} exited{code_info} — press [x] to close or [t]/[n] for new",
+                        "Session {} exited{code_info} — press [x] close, [a] hrn, or [t] shell",
                         tab.title
                     ))
                 } else {
@@ -500,17 +500,53 @@ impl MuxAppState {
                 });
         }
         self.rebuild_nav_preserving_selection();
-        // On initial snapshot with active tabs, focus the first tab in the active workspace.
+        // On initial snapshot with active tabs, focus the first tab in the active workspace
+        // (or Tab #0 Conductor if it is the only open session).
         if matches!(
             self.selected_entry(),
             Some(NavEntry::Workspace { .. } | NavEntry::Conductor)
-        ) && let Some(first_tab_id) = self.active_workspace_tabs().first().map(|t| t.id.clone())
-            && let Some(pos) = self
-                .nav_items
-                .iter()
-                .position(|e| matches!(e, NavEntry::Tab { tab_id } if tab_id == &first_tab_id))
+        ) {
+            if let Some(first_tab_id) = self.active_workspace_tabs().first().map(|t| t.id.clone())
+                && let Some(pos) = self
+                    .nav_items
+                    .iter()
+                    .position(|e| matches!(e, NavEntry::Tab { tab_id } if tab_id == &first_tab_id))
+            {
+                self.selected = pos;
+            } else if self.conductor_tab().is_some()
+                && let Some(pos) = self
+                    .nav_items
+                    .iter()
+                    .position(|e| matches!(e, NavEntry::Conductor))
+            {
+                self.selected = pos;
+            }
+        }
+    }
+
+    /// Focus the workspace matching `default_cwd` when launching or reattaching from that directory.
+    pub(crate) fn focus_workspace_for_cwd(&mut self, backend: &dyn MuxUiBackend) {
+        let cwd_str = self.default_cwd.to_string_lossy().into_owned();
+        if let Some(ws_id) = self
+            .workspaces
+            .iter()
+            .find(|w| paths_match(&w.cwd, &cwd_str))
+            .map(|w| w.id.clone())
+            && self.active_workspace_id.as_deref() != Some(ws_id.as_str())
         {
-            self.selected = pos;
+            self.activate_workspace(&ws_id, true, backend);
+        }
+    }
+
+    /// Immediately enter Attached `PTY` mode on initial launch or reattach whenever a live
+    /// interactive tab is displayed so typing goes straight into `hrn` without a `NAV` trap.
+    pub(crate) fn attach_initial_tab(&mut self) {
+        let live_tab = self
+            .displayed_tab()
+            .is_some_and(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error));
+        if live_tab && self.active_pane_id.is_some() {
+            self.mode = MuxMode::Attached;
+            self.prefix_active = false;
         }
     }
 
@@ -717,6 +753,9 @@ impl MuxAppState {
             .find_map(|(r, id)| rect_contains(*r, col, row).then(|| id.clone()))
         {
             self.activate_workspace(&ws_id, true, backend);
+            if self.active_pane_id.is_some() {
+                self.try_attach_current();
+            }
             return;
         }
         if let Some(tab_id) = self
@@ -836,7 +875,8 @@ impl MuxAppState {
     ) {
         match action {
             PrefixAction::NewTab => self.open_new_tab_modal(),
-            PrefixAction::QuickShell => self.spawn_quick_shell(backend),
+            PrefixAction::QuickHrn => self.spawn_quick_driver(AgentDriverKind::Hrn, backend),
+            PrefixAction::QuickShell => self.spawn_quick_driver(AgentDriverKind::Shell, backend),
             PrefixAction::NewWorkspace => self.open_new_workspace_modal(),
             PrefixAction::FocusSpaces => {
                 self.mode = MuxMode::Nav;
@@ -905,7 +945,8 @@ impl MuxAppState {
                 self.update_viewport(term_cols, term_rows, backend);
             }
             KeyCode::Char(' ') => self.toggle_expand_selected(),
-            KeyCode::Char('t') => self.spawn_quick_shell(backend),
+            KeyCode::Char('a') => self.spawn_quick_driver(AgentDriverKind::Hrn, backend),
+            KeyCode::Char('t') => self.spawn_quick_driver(AgentDriverKind::Shell, backend),
             KeyCode::Char('n' | 'c') => self.open_new_tab_modal(),
             KeyCode::Char('W') => self.open_new_workspace_modal(),
             KeyCode::Char('r') => self.open_rename_for_selection(),
@@ -928,7 +969,7 @@ impl MuxAppState {
                     self.try_attach_current();
                 } else {
                     self.status_notice = Some(
-                        "Workspace has no terminals — press [t] shell or [n] agent".to_owned(),
+                        "Workspace is empty — press [a] hrn, [t] shell, or [n] choose".to_owned(),
                     );
                 }
             }
@@ -944,7 +985,7 @@ impl MuxAppState {
                 .is_some_and(|t| matches!(t.status, TabStatus::Exited | TabStatus::Error));
         if tab_exited {
             self.status_notice =
-                Some("Tab has exited — press [x] to close or [t]/[n] to open a new one".to_owned());
+                Some("Session has exited — press [x] close, [a] hrn, or [t] shell".to_owned());
         } else if self.active_pane_id.is_some() {
             self.mode = MuxMode::Attached;
             self.prefix_active = false;
@@ -981,7 +1022,8 @@ impl MuxAppState {
                 text: String::new(),
             });
         } else {
-            self.status_notice = Some("No tab selected — press [t] shell or [n] agent".to_owned());
+            self.status_notice =
+                Some("No session selected — press [a] hrn, [t] shell, or [n] choose".to_owned());
         }
     }
 
@@ -1024,13 +1066,13 @@ impl MuxAppState {
         }
     }
 
-    fn spawn_quick_shell(&mut self, backend: &dyn MuxUiBackend) {
+    fn spawn_quick_driver(&mut self, driver: AgentDriverKind, backend: &dyn MuxUiBackend) {
         let (ws_id, cwd) = match self.active_workspace() {
             Some(ws) => (Some(ws.id.clone()), ws.cwd.clone()),
             None => (None, self.default_cwd.to_string_lossy().into_owned()),
         };
         let req = CreateTabRequest {
-            driver: AgentDriverKind::Shell,
+            driver,
             cwd,
             workspace_id: ws_id,
             title: None,
@@ -1549,6 +1591,25 @@ fn non_empty(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Compare two workspace directory paths with cross-platform normalization (trimming trailing
+/// separators and matching case-insensitively on Windows).
+pub(crate) fn paths_match(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        #[cfg(windows)]
+        {
+            trimmed.replace('/', "\\").to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            trimmed.to_owned()
+        }
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1894,7 +1955,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 36)).expect("term");
         term.draw(|f| draw(f, &mut state)).expect("draw");
 
-        // Click workspace 2 in the sidebar -> switches active workspace and attaches tab_2!
+        // Click workspace 2 in the sidebar -> switches active workspace and immediately attaches tab_2!
         let ws2_rect = state
             .hit_map
             .workspace_rects
@@ -1914,8 +1975,9 @@ mod tests {
         );
         assert_eq!(state.active_workspace_id.as_deref(), Some("ws_2"));
         assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_2"));
+        assert_eq!(state.mode, MuxMode::Attached);
 
-        // Click mode pill -> toggles Nav -> Attached!
+        // Click mode pill -> toggles Attached -> Nav -> Attached!
         let pill = state.hit_map.mode_pill_rect.expect("mode pill rect");
         state.handle_terminal_event(
             Event::Mouse(MouseEvent {
@@ -1928,7 +1990,91 @@ mod tests {
             36,
             &backend,
         );
+        assert_eq!(state.mode, MuxMode::Nav);
+
+        state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pill.x + 1,
+                row: pill.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            120,
+            36,
+            &backend,
+        );
         assert_eq!(state.mode, MuxMode::Attached);
+    }
+
+    #[test]
+    fn hrn_first_defaults_quick_hrn_and_initial_attach_work() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj/assistant"), 120, 40);
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![
+                sample_ws("ws_1", 1, "harness", "/proj/harness"),
+                sample_ws("ws_2", 2, "assistant", "/proj/assistant"),
+            ]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![
+                sample_tab(
+                    "tab_1",
+                    1,
+                    Some("ws_1".to_owned()),
+                    AgentDriverKind::Hrn,
+                    false,
+                ),
+                sample_tab(
+                    "tab_2",
+                    2,
+                    Some("ws_2".to_owned()),
+                    AgentDriverKind::Hrn,
+                    false,
+                ),
+            ]),
+            &backend,
+        );
+        state.focus_workspace_for_cwd(&backend);
+        state.attach_initial_tab();
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws_2"));
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_2"));
+        assert_eq!(state.mode, MuxMode::Attached);
+
+        // `Ctrl+b a` quick-spawns an `hrn` session in active workspace `ws_2`.
+        state.handle_terminal_event(
+            key_ev(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            120,
+            40,
+            &backend,
+        );
+        state.handle_terminal_event(
+            key_ev(KeyCode::Char('a'), KeyModifiers::NONE),
+            120,
+            40,
+            &backend,
+        );
+        assert_eq!(
+            backend.created_tabs.lock().expect("lock")[0].driver,
+            AgentDriverKind::Hrn
+        );
+        assert_eq!(
+            backend.created_tabs.lock().expect("lock")[0]
+                .workspace_id
+                .as_deref(),
+            Some("ws_2")
+        );
+
+        // New Session and New Workspace modals both default to `hrn`.
+        assert_eq!(
+            NewTabForm::new("/proj", None, None).driver(),
+            AgentDriverKind::Hrn
+        );
+        assert_eq!(
+            NewWorkspaceForm::new("/proj").initial_driver(),
+            Some(AgentDriverKind::Hrn)
+        );
     }
 
     #[test]

@@ -566,6 +566,21 @@ fn mux_and_sub_cli_parse_and_bare_hrn_routes_to_mux() {
     let cmd = crate::apply_no_session(bad_cont.command, bad_cont.no_session).expect("no-sess");
     assert!(crate::apply_continue_flag(cmd, bad_cont.continue_session, was_bare).is_err());
 
+    // Bare `hrn` inside an existing `hrn-mux` shell tab opens standalone chat directly,
+    // while explicit `hrn mux ls` still dispatches to `Command::Mux` (enforcing admin guards).
+    let nested_bare = Cli::try_parse_from(["hrn"]).expect("nested bare");
+    assert!(matches!(
+        crate::apply_no_session_in(nested_bare.command, nested_bare.no_session, true)
+            .expect("nested bare default"),
+        Command::Chat(_)
+    ));
+    let nested_mux = Cli::try_parse_from(["hrn", "mux", "ls"]).expect("nested mux ls");
+    assert!(matches!(
+        crate::apply_no_session_in(nested_mux.command, nested_mux.no_session, true)
+            .expect("nested explicit mux"),
+        Command::Mux { command: Some(_) }
+    ));
+
     // `hrn mux` subcommands
     assert!(Cli::try_parse_from(["hrn", "mux"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "mux", "ls", "--json"]).is_ok());

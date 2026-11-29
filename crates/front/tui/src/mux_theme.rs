@@ -1,114 +1,165 @@
-//! Catppuccin Mocha truecolor palette and semantic styling helpers for `hrn-mux`
-//! (with automatic xterm-256 fallback via [`crate::theme::paint`]).
+//! Adaptive terminal-native palette and semantic styling helpers for `hrn-mux`.
+//!
+//! Uses `Color::Reset` for chrome backgrounds so the user's terminal background, transparency,
+//! wallpaper, and shaders show straight through (matching standalone `hrn chat`), and standard
+//! ANSI-16 colors so accents automatically adapt to the local terminal color scheme on both
+//! dark and light terminals.
 
-use crate::theme::{paint, truecolor};
+use crate::port_theme::TerminalTone;
 use hrn_edge_ipc::{AgentDriverKind, SubagentStatus, TabDto, TabStatus};
 use ratatui::style::Color;
 
-/// Resolved Catppuccin Mocha color tokens for a single `hrn-mux` frame.
-#[derive(Clone, Copy, Debug)]
+/// Resolved terminal-native color tokens for a single `hrn-mux` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MuxPalette {
-    pub(crate) crust: Color,
-    pub(crate) mantle: Color,
-    pub(crate) base: Color,
-    pub(crate) surface0: Color,
-    pub(crate) surface1: Color,
-    pub(crate) overlay0: Color,
-    pub(crate) subtext0: Color,
+    /// Transparent background (`Color::Reset`) for sidebar, tab bar, footer, and welcome pane.
+    pub(crate) panel_bg: Color,
+    /// Subtle surface highlight for the active tab chip and selected sidebar row.
+    pub(crate) active_bg: Color,
+    /// Opaque surface fill for floating overlay modals so text stays legible over live PTY output.
+    pub(crate) modal_bg: Color,
+    /// Hairline dividers and inactive borders (`│`, `─`).
+    pub(crate) border: Color,
+    /// Highlighted sidebar border when keyboard focus is in Navigation mode.
+    pub(crate) border_focus: Color,
+    /// Tertiary muted labels, paths, and key hints.
+    pub(crate) muted: Color,
+    /// Default readable secondary text (inherits terminal native foreground).
+    pub(crate) subtext: Color,
+    /// Primary high-contrast foreground for active titles and headings.
     pub(crate) text: Color,
+    /// Primary focus accent (active rail `▎`, focused fields, keycaps).
     pub(crate) accent: Color,
-    pub(crate) sapphire: Color,
-    pub(crate) green: Color,
-    pub(crate) yellow: Color,
-    pub(crate) peach: Color,
-    pub(crate) mauve: Color,
-    pub(crate) red: Color,
+    /// Active/working status and informational highlights.
+    pub(crate) info: Color,
+    /// Ready/idle/completed semantic indicator.
+    pub(crate) success: Color,
+    /// Attention/input-needed/prefix/conductor semantic indicator.
+    pub(crate) warning: Color,
+    /// Error/stop/destructive confirmation semantic indicator.
+    pub(crate) danger: Color,
+    /// Contrasting foreground rendered on top of solid inverted status pills.
+    pub(crate) pill_fg: Color,
 }
 
 impl MuxPalette {
-    /// Build the Catppuccin Mocha palette adapted to the current terminal's color depth.
+    /// Build the terminal-native palette adapted to the local terminal's dark/light tone.
+    ///
+    /// Reads `COLORFGBG` without blocking I/O and defaults to dark terminal styling.
     pub(crate) fn current() -> Self {
-        Self::for_color_depth(truecolor())
+        let colorfgbg = std::env::var("COLORFGBG").ok();
+        Self::for_tone(tone_from_colorfgbg(colorfgbg.as_deref()))
     }
 
-    /// Build the palette explicitly for 24-bit (`tc = true`) or xterm-256 (`tc = false`).
-    pub(crate) fn for_color_depth(tc: bool) -> Self {
-        let rgb = |r, g, b| paint(Color::Rgb(r, g, b), tc);
-        Self {
-            crust: rgb(0x11, 0x11, 0x1b),
-            mantle: rgb(0x18, 0x18, 0x25),
-            base: rgb(0x1e, 0x1e, 0x2e),
-            surface0: rgb(0x31, 0x32, 0x44),
-            surface1: rgb(0x45, 0x47, 0x5a),
-            overlay0: rgb(0x6c, 0x70, 0x86),
-            subtext0: rgb(0xa6, 0xad, 0xc8),
-            text: rgb(0xcd, 0xd6, 0xf4),
-            accent: rgb(0x89, 0xb4, 0xfa),
-            sapphire: rgb(0x74, 0xc7, 0xec),
-            green: rgb(0xa6, 0xe3, 0xa1),
-            yellow: rgb(0xf9, 0xe2, 0xaf),
-            peach: rgb(0xfa, 0xb3, 0x87),
-            mauve: rgb(0xcb, 0xa6, 0xf7),
-            red: rgb(0xf3, 0x8b, 0xa8),
+    /// Build the terminal-native ANSI palette for an explicit dark or light terminal tone.
+    pub(crate) fn for_tone(tone: TerminalTone) -> Self {
+        match tone {
+            TerminalTone::Dark => Self {
+                panel_bg: Color::Reset,
+                active_bg: Color::Black,
+                modal_bg: Color::Black,
+                border: Color::DarkGray,
+                border_focus: Color::Gray,
+                muted: Color::DarkGray,
+                subtext: Color::Reset,
+                text: Color::White,
+                accent: Color::White,
+                info: Color::Cyan,
+                success: Color::Green,
+                warning: Color::Yellow,
+                danger: Color::Red,
+                pill_fg: Color::Black,
+            },
+            TerminalTone::Light => Self {
+                panel_bg: Color::Reset,
+                active_bg: Color::Gray,
+                modal_bg: Color::Reset,
+                border: Color::DarkGray,
+                border_focus: Color::Black,
+                muted: Color::DarkGray,
+                subtext: Color::Reset,
+                text: Color::Black,
+                accent: Color::Black,
+                info: Color::Cyan,
+                success: Color::Green,
+                warning: Color::Yellow,
+                danger: Color::Red,
+                pill_fg: Color::White,
+            },
         }
     }
 
     /// Status dot glyph and semantic color for a tab's lifecycle state.
     pub(crate) fn tab_status_style(&self, status: TabStatus) -> (&'static str, Color) {
         match status {
-            TabStatus::Working => ("●", self.accent),
-            TabStatus::WaitingInput => ("◆", self.yellow),
-            TabStatus::Idle => ("●", self.green),
-            TabStatus::Starting => ("◌", self.mauve),
-            TabStatus::Exited => ("○", self.overlay0),
-            TabStatus::Error => ("✕", self.red),
+            TabStatus::Working => ("●", self.info),
+            TabStatus::WaitingInput => ("◆", self.warning),
+            TabStatus::Idle => ("●", self.success),
+            TabStatus::Starting => ("◌", self.muted),
+            TabStatus::Exited => ("○", self.muted),
+            TabStatus::Error => ("✕", self.danger),
         }
     }
 
     /// Status glyph and semantic color for a flat leaf subagent.
     pub(crate) fn sub_status_style(&self, status: SubagentStatus) -> (&'static str, Color) {
         match status {
-            SubagentStatus::Queued => ("◌", self.yellow),
-            SubagentStatus::Running => ("●", self.accent),
-            SubagentStatus::Completed => ("✓", self.green),
-            SubagentStatus::Failed => ("✕", self.red),
-            SubagentStatus::Cancelled => ("○", self.overlay0),
+            SubagentStatus::Queued => ("◌", self.warning),
+            SubagentStatus::Running => ("●", self.info),
+            SubagentStatus::Completed => ("✓", self.success),
+            SubagentStatus::Failed => ("✕", self.danger),
+            SubagentStatus::Cancelled => ("○", self.muted),
         }
     }
 
-    /// Distinct accent color for each agent/terminal driver pill.
+    /// Distinct terminal-native color for each agent/terminal driver badge.
     pub(crate) fn driver_color(&self, driver: AgentDriverKind) -> Color {
         match driver {
-            AgentDriverKind::Claude => self.peach,
-            AgentDriverKind::Codex => self.green,
-            AgentDriverKind::Agy => self.mauve,
-            AgentDriverKind::Hrn => self.sapphire,
-            AgentDriverKind::Shell => self.subtext0,
+            AgentDriverKind::Hrn => self.text,
+            AgentDriverKind::Claude => self.warning,
+            AgentDriverKind::Codex => self.success,
+            AgentDriverKind::Agy => self.info,
+            AgentDriverKind::Shell => self.muted,
         }
     }
 
     /// Rolled-up workspace status indicator (highest priority among its tabs).
     pub(crate) fn workspace_rollup(&self, tabs: &[&TabDto]) -> (&'static str, Color) {
         if tabs.iter().any(|t| t.status == TabStatus::Error) {
-            return ("✕", self.red);
+            return ("✕", self.danger);
         }
         if tabs.iter().any(|t| t.status == TabStatus::WaitingInput) {
-            return ("◆", self.yellow);
+            return ("◆", self.warning);
         }
         if tabs.iter().any(|t| t.status == TabStatus::Working) {
-            return ("●", self.accent);
+            return ("●", self.info);
         }
         if tabs.iter().any(|t| t.status == TabStatus::Starting) {
-            return ("◌", self.mauve);
+            return ("◌", self.muted);
         }
         if tabs.iter().any(|t| t.status == TabStatus::Idle) {
-            return ("●", self.green);
+            return ("●", self.success);
         }
-        ("○", self.overlay0)
+        ("○", self.muted)
     }
 }
 
-/// Compact lowercase driver tag shown inside sidebar rows and tab bar chips.
+/// Infer dark vs light terminal tone from `COLORFGBG` (`fg;bg`), defaulting to dark.
+fn tone_from_colorfgbg(raw: Option<&str>) -> TerminalTone {
+    let Some(bg_str) = raw.and_then(|v| v.split(';').rev().find(|p| !p.trim().is_empty())) else {
+        return TerminalTone::Dark;
+    };
+    let Ok(bg) = bg_str.trim().parse::<u16>() else {
+        return TerminalTone::Dark;
+    };
+    if bg >= 7 {
+        TerminalTone::Light
+    } else {
+        TerminalTone::Dark
+    }
+}
+
+/// Compact lowercase driver tag shown inside sidebar rows.
 pub(crate) fn driver_tag(driver: AgentDriverKind) -> &'static str {
     match driver {
         AgentDriverKind::Claude => "claude",
@@ -155,11 +206,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_maps_to_256_color_when_truecolor_disabled() {
-        let tc = MuxPalette::for_color_depth(true);
-        let c256 = MuxPalette::for_color_depth(false);
-        assert!(matches!(tc.accent, Color::Rgb(_, _, _)));
-        assert!(matches!(c256.accent, Color::Indexed(_)));
+    fn palette_preserves_transparent_terminal_background_and_adapts_tone() {
+        let dark = MuxPalette::for_tone(TerminalTone::Dark);
+        let light = MuxPalette::for_tone(TerminalTone::Light);
+        assert_eq!(dark.panel_bg, Color::Reset);
+        assert_eq!(light.panel_bg, Color::Reset);
+        assert_eq!(dark.active_bg, Color::Black);
+        assert_eq!(light.active_bg, Color::Gray);
+        assert_eq!(dark.text, Color::White);
+        assert_eq!(light.text, Color::Black);
+        assert_eq!(tone_from_colorfgbg(Some("0;15")), TerminalTone::Light);
+        assert_eq!(tone_from_colorfgbg(Some("15;0")), TerminalTone::Dark);
+        assert_eq!(tone_from_colorfgbg(None), TerminalTone::Dark);
     }
 
     #[test]
