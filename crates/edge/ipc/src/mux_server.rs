@@ -267,6 +267,12 @@ async fn route_workspace_scoped(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "ws", _, "tabs", "prune"]) => {
+            match mux.prune_workspace_tabs(ws_id.to_owned()).await {
+                Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
         (&Method::POST, ["v1", "ws", _, "tabs", tid, "close"])
         | (&Method::DELETE, ["v1", "ws", _, "tabs", tid]) => {
             match mux
@@ -477,6 +483,10 @@ pub(crate) async fn handle_mux_admin_request(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "mux", "tabs", "prune"]) => match mux.prune_tabs().await {
+            Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
         (&Method::POST, ["v1", "mux", "tabs", id, "close"])
         | (&Method::DELETE, ["v1", "mux", "tabs", id]) => {
             match mux.close_tab((*id).to_owned()).await {

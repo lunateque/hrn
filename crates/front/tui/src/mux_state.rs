@@ -6,7 +6,8 @@ use crate::mux_draw::{MuxHitMap, rect_contains};
 use crate::mux_draw_monitor::MonitorHitTarget;
 use crate::mux_keys::{
     AttachedShortcut, PrefixAction, classify_attached_shortcut, classify_prefix_key,
-    encode_bracketed_paste, encode_key_for_pty,
+    encode_alt_scroll_arrows, encode_bracketed_paste, encode_key_for_pty,
+    encode_mouse_wheel_for_pty,
 };
 use crate::mux_modals_state::{
     DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget, non_empty,
@@ -306,7 +307,9 @@ impl MuxAppState {
                     self.parser = vt100::Parser::new(r, c, DEFAULT_SCROLLBACK);
                     self.parser.process(&initial_state);
                     if c != self.pane_cols || r != self.pane_rows {
-                        self.parser.set_size(self.pane_rows, self.pane_cols);
+                        self.parser
+                            .screen_mut()
+                            .set_size(self.pane_rows, self.pane_cols);
                     }
                     true
                 } else {
@@ -590,7 +593,7 @@ impl MuxAppState {
         }
         self.pane_cols = cols;
         self.pane_rows = rows;
-        self.parser.set_size(rows, cols);
+        self.parser.screen_mut().set_size(rows, cols);
         if let Some(pane_id) = self.active_pane_id.as_deref() {
             let _ = backend.resize_pty(pane_id, cols, rows);
         }
@@ -681,26 +684,10 @@ impl MuxAppState {
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                if self.is_monitor_selected() {
-                    self.monitor_scroll = self.monitor_scroll.saturating_sub(3);
-                    return true;
-                }
-                if self.selected_subagent().is_some() {
-                    self.artifact_scroll = self.artifact_scroll.saturating_sub(3);
-                    return true;
-                }
-                false
+                self.scroll_active_pane(true, 3, Some((col, row)), mouse.modifiers, backend)
             }
             MouseEventKind::ScrollDown => {
-                if self.is_monitor_selected() {
-                    self.monitor_scroll = self.monitor_scroll.saturating_add(3);
-                    return true;
-                }
-                if self.selected_subagent().is_some() {
-                    self.artifact_scroll = self.artifact_scroll.saturating_add(3);
-                    return true;
-                }
-                false
+                self.scroll_active_pane(false, 3, Some((col, row)), mouse.modifiers, backend)
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.status_notice = None;
@@ -709,6 +696,112 @@ impl MuxAppState {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn scroll_active_pane(
+        &mut self,
+        up: bool,
+        lines: usize,
+        mouse_pos: Option<(u16, u16)>,
+        modifiers: KeyModifiers,
+        backend: &dyn MuxUiBackend,
+    ) -> bool {
+        if self.is_monitor_selected() {
+            let step = u16::try_from(lines).unwrap_or(3);
+            let prev = self.monitor_scroll;
+            self.monitor_scroll = if up {
+                prev.saturating_sub(step)
+            } else {
+                prev.saturating_add(step)
+                    .min(self.hit_map.monitor_max_scroll)
+            };
+            return self.monitor_scroll != prev;
+        }
+        if self.active_pane_id.is_none() && self.selected_subagent().is_some() {
+            let step = u16::try_from(lines).unwrap_or(3);
+            let prev = self.artifact_scroll;
+            self.artifact_scroll = if up {
+                prev.saturating_sub(step)
+            } else {
+                prev.saturating_add(step)
+                    .min(self.hit_map.artifact_max_scroll)
+            };
+            return self.artifact_scroll != prev;
+        }
+        let Some(pane_id) = self.active_pane_id.clone() else {
+            return false;
+        };
+        let force_local = modifiers.contains(KeyModifiers::SHIFT);
+        let screen = self.parser.screen();
+        let mouse_mode = screen.mouse_protocol_mode();
+        let mouse_enc = screen.mouse_protocol_encoding();
+        let alt_screen = screen.alternate_screen();
+        let app_cursor = screen.application_cursor();
+
+        if !force_local && mouse_mode != vt100::MouseProtocolMode::None {
+            let (cx, cy) = self.pane_relative_1based(mouse_pos);
+            let bytes = encode_mouse_wheel_for_pty(up, cx, cy, modifiers, mouse_enc);
+            if let Err(err) = backend.send_pty_bytes(&pane_id, bytes) {
+                self.status_notice = Some(err);
+                return true;
+            }
+            return false;
+        }
+        if !force_local && alt_screen {
+            let bytes = encode_alt_scroll_arrows(up, lines, app_cursor);
+            if let Err(err) = backend.send_pty_bytes(&pane_id, bytes) {
+                self.status_notice = Some(err);
+                return true;
+            }
+            return false;
+        }
+        self.scroll_local_vt100(up, lines)
+    }
+
+    fn pane_relative_1based(&self, mouse_pos: Option<(u16, u16)>) -> (u16, u16) {
+        let pane = self.hit_map.main_pane_rect;
+        let max_w = if pane.width > 0 {
+            pane.width
+        } else {
+            self.pane_cols.max(1)
+        };
+        let max_h = if pane.height > 0 {
+            pane.height
+        } else {
+            self.pane_rows.max(1)
+        };
+        let Some((col, row)) = mouse_pos else {
+            return ((max_w / 2).max(1), (max_h / 2).max(1));
+        };
+        let cx = col
+            .saturating_sub(pane.x)
+            .min(max_w.saturating_sub(1))
+            .saturating_add(1);
+        let cy = row
+            .saturating_sub(pane.y)
+            .min(max_h.saturating_sub(1))
+            .saturating_add(1);
+        (cx, cy)
+    }
+
+    fn scroll_local_vt100(&mut self, up: bool, lines: usize) -> bool {
+        let current = self.parser.screen().scrollback();
+        let target = if up {
+            current.saturating_add(lines)
+        } else {
+            current.saturating_sub(lines)
+        };
+        self.parser.screen_mut().set_scrollback(target);
+        self.parser.screen().scrollback() != current
+    }
+
+    fn reset_pty_scrollback(&mut self) -> bool {
+        if self.parser.screen().scrollback() > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+            true
+        } else {
+            false
         }
     }
 
@@ -917,15 +1010,52 @@ impl MuxAppState {
             return true;
         }
         if self.mode == MuxMode::Attached
-            && let Some(pane_id) = self.active_pane_id.as_deref()
+            && let Some(pane_id) = self.active_pane_id.clone()
         {
+            let jumped = self.reset_pty_scrollback();
             let payload = encode_bracketed_paste(text);
-            if let Err(err) = backend.send_pty_bytes(pane_id, payload) {
+            if let Err(err) = backend.send_pty_bytes(&pane_id, payload) {
                 self.status_notice = Some(err);
                 return true;
             }
+            return jumped;
         }
         false
+    }
+
+    fn handle_attached_scroll_key(&mut self, key: KeyEvent) -> Option<bool> {
+        let half = usize::from(self.pane_rows / 2).max(3);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl_or_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if shift && !ctrl_or_alt {
+            match key.code {
+                KeyCode::PageUp => return Some(self.scroll_local_vt100(true, half)),
+                KeyCode::PageDown => return Some(self.scroll_local_vt100(false, half)),
+                KeyCode::Home => {
+                    let prev = self.parser.screen().scrollback();
+                    self.parser.screen_mut().set_scrollback(usize::MAX);
+                    return Some(self.parser.screen().scrollback() != prev);
+                }
+                KeyCode::End => return Some(self.reset_pty_scrollback()),
+                _ => {}
+            }
+        }
+        if self.parser.screen().scrollback() > 0 && !ctrl_or_alt {
+            match key.code {
+                KeyCode::PageUp => return Some(self.scroll_local_vt100(true, half)),
+                KeyCode::PageDown => return Some(self.scroll_local_vt100(false, half)),
+                KeyCode::Home => {
+                    let prev = self.parser.screen().scrollback();
+                    self.parser.screen_mut().set_scrollback(usize::MAX);
+                    return Some(self.parser.screen().scrollback() != prev);
+                }
+                KeyCode::End | KeyCode::Esc => return Some(self.reset_pty_scrollback()),
+                _ => {}
+            }
+        }
+        None
     }
 
     fn handle_attached_key(
@@ -954,18 +1084,22 @@ impl MuxAppState {
             }
             return true;
         }
-        let Some(pane_id) = self.active_pane_id.as_deref() else {
+        if let Some(changed) = self.handle_attached_scroll_key(key) {
+            return changed;
+        }
+        let Some(pane_id) = self.active_pane_id.clone() else {
             self.mode = MuxMode::Nav;
             return true;
         };
         let bytes = encode_key_for_pty(key);
+        let jumped = !bytes.is_empty() && self.reset_pty_scrollback();
         if !bytes.is_empty()
-            && let Err(err) = backend.send_pty_bytes(pane_id, bytes)
+            && let Err(err) = backend.send_pty_bytes(&pane_id, bytes)
         {
             self.status_notice = Some(err);
             return true;
         }
-        false
+        jumped
     }
 
     fn dispatch_prefix_action(
@@ -1037,7 +1171,12 @@ impl MuxAppState {
             KeyCode::Char('q') => self.exit_action = Some(MuxExitAction::Detached),
             KeyCode::Char('Q') => self.modal = Some(MuxModal::ConfirmStopDaemon),
             KeyCode::Char('?') => self.modal = Some(MuxModal::Help),
-            KeyCode::Char('m' | 'M') | KeyCode::Esc => self.select_monitor(backend),
+            KeyCode::Char('m' | 'M') => self.select_monitor(backend),
+            KeyCode::Esc => {
+                if !(self.active_pane_id.is_some() && self.reset_pty_scrollback()) {
+                    self.select_monitor(backend);
+                }
+            }
             KeyCode::Char('d') => self.jump_or_spawn_director(true, backend),
             KeyCode::Char('s') => self.jump_or_spawn_active_subdirector(true, backend),
             KeyCode::Char('c') => self.open_daemon_config_modal(false),
@@ -1050,17 +1189,29 @@ impl MuxAppState {
                 self.cycle_workspace_tab(-1, false, backend);
             }
             KeyCode::PageDown => {
-                if self.is_monitor_selected() {
-                    self.monitor_scroll = self.monitor_scroll.saturating_add(6);
-                } else {
-                    self.artifact_scroll = self.artifact_scroll.saturating_add(10);
-                }
+                let step = usize::from(self.pane_rows / 2).max(6);
+                let _ = self.scroll_active_pane(false, step, None, key.modifiers, backend);
             }
             KeyCode::PageUp => {
+                let step = usize::from(self.pane_rows / 2).max(6);
+                let _ = self.scroll_active_pane(true, step, None, key.modifiers, backend);
+            }
+            KeyCode::Home => {
                 if self.is_monitor_selected() {
-                    self.monitor_scroll = self.monitor_scroll.saturating_sub(6);
+                    self.monitor_scroll = 0;
+                } else if self.active_pane_id.is_some() {
+                    self.parser.screen_mut().set_scrollback(usize::MAX);
                 } else {
-                    self.artifact_scroll = self.artifact_scroll.saturating_sub(10);
+                    self.artifact_scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.is_monitor_selected() {
+                    self.monitor_scroll = self.hit_map.monitor_max_scroll;
+                } else if self.active_pane_id.is_some() {
+                    let _ = self.reset_pty_scrollback();
+                } else {
+                    self.artifact_scroll = self.hit_map.artifact_max_scroll;
                 }
             }
             KeyCode::Enter | KeyCode::Char('i') => self.activate_selected_in_nav(backend),
@@ -2642,5 +2793,209 @@ mod tests {
                 .and_then(|r| r.artifact_content.as_deref())
                 .is_some_and(|s| s.contains("All clean"))
         );
+    }
+
+    #[test]
+    fn mouse_wheel_forwards_sgr_when_child_enables_mouse_mode() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 36);
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![sample_tab(
+                "tab_1",
+                1,
+                Some("ws_1".to_owned()),
+                AgentDriverKind::Claude,
+                false,
+            )]),
+            &backend,
+        );
+        state.select_tab_by_id("tab_1", &backend);
+        let mut term = Terminal::new(TestBackend::new(120, 36)).expect("term");
+        term.draw(|f| draw(f, &mut state)).expect("draw");
+        let pane_rect = state.hit_map.main_pane_rect;
+
+        // Simulate Claude Code fullscreen enabling SGR any-motion mouse tracking (?1003h ?1006h).
+        state.apply_update(
+            MuxUiUpdate::PtyReset {
+                pane_id: "pane_tab_1".to_owned(),
+                cols: pane_rect.width,
+                rows: pane_rect.height,
+                initial_state: b"\x1b[?1049h\x1b[?1003h\x1b[?1006hClaude Fullscreen".to_vec(),
+            },
+            &backend,
+        );
+
+        let col = pane_rect.x + 9;
+        let row = pane_rect.y + 4;
+        state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            120,
+            36,
+            &backend,
+        );
+        state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            120,
+            36,
+            &backend,
+        );
+        let sent = backend.sent_bytes.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0],
+            ("pane_tab_1".to_owned(), b"\x1b[<64;10;5M".to_vec())
+        );
+        assert_eq!(
+            sent[1],
+            ("pane_tab_1".to_owned(), b"\x1b[<65;10;5M".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_primary_vt100_scrollback_and_alt_screen_arrows() {
+        use std::fmt::Write as _;
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 100, 20);
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![sample_tab(
+                "tab_1",
+                1,
+                Some("ws_1".to_owned()),
+                AgentDriverKind::Shell,
+                false,
+            )]),
+            &backend,
+        );
+        state.select_tab_by_id("tab_1", &backend);
+        state.mode = MuxMode::Attached;
+        let mut term = Terminal::new(TestBackend::new(100, 20)).expect("term");
+        term.draw(|f| draw(f, &mut state)).expect("draw");
+        let pane_rect = state.hit_map.main_pane_rect;
+
+        // Feed 60 lines into primary screen so scrollback has plenty of history.
+        let mut out = String::new();
+        for i in 1..=60 {
+            let _ = write!(out, "history-line-{i:02}\r\n");
+        }
+        state.apply_update(
+            MuxUiUpdate::PtyBytes {
+                pane_id: "pane_tab_1".to_owned(),
+                bytes: out.into_bytes(),
+            },
+            &backend,
+        );
+        assert_eq!(state.parser.screen().scrollback(), 0);
+
+        // Scroll up with mouse wheel -> local vt100 scrollback moves up 3 lines, no PTY bytes sent.
+        let dirty = state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: pane_rect.x + 2,
+                row: pane_rect.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            100,
+            20,
+            &backend,
+        );
+        assert!(dirty);
+        assert_eq!(state.parser.screen().scrollback(), 3);
+        assert!(backend.sent_bytes.lock().expect("lock").is_empty());
+
+        // Shift+PageUp scrolls further up past viewport height (regression check for vt100 0.16 fix).
+        state.handle_terminal_event(
+            key_ev(KeyCode::PageUp, KeyModifiers::SHIFT),
+            100,
+            20,
+            &backend,
+        );
+        assert!(state.parser.screen().scrollback() > 10);
+        term.draw(|f| draw(f, &mut state)).expect("draw scrolled");
+
+        // Typing a character snaps scrollback back to 0 and forwards the char to PTY.
+        let dirty = state.handle_terminal_event(
+            key_ev(KeyCode::Char('x'), KeyModifiers::NONE),
+            100,
+            20,
+            &backend,
+        );
+        assert!(dirty);
+        assert_eq!(state.parser.screen().scrollback(), 0);
+        assert_eq!(
+            backend.sent_bytes.lock().expect("lock").as_slice(),
+            &[("pane_tab_1".to_owned(), b"x".to_vec())]
+        );
+
+        // On alternate screen without mouse mode (e.g. `less`), wheel forwards Up/Down arrows.
+        backend.sent_bytes.lock().expect("lock").clear();
+        state.apply_update(
+            MuxUiUpdate::PtyBytes {
+                pane_id: "pane_tab_1".to_owned(),
+                bytes: b"\x1b[?1049h\x1b[?1hALT".to_vec(),
+            },
+            &backend,
+        );
+        state.handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: pane_rect.x + 2,
+                row: pane_rect.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            100,
+            20,
+            &backend,
+        );
+        assert_eq!(
+            backend.sent_bytes.lock().expect("lock").as_slice(),
+            &[("pane_tab_1".to_owned(), b"\x1bOA\x1bOA\x1bOA".to_vec())]
+        );
+    }
+
+    #[test]
+    fn monitor_scroll_clamps_to_rendered_max_scroll() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 100, 30);
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        assert!(state.is_monitor_selected());
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("term");
+        term.draw(|f| draw(f, &mut state)).expect("draw");
+        let max_scroll = state.hit_map.monitor_max_scroll;
+
+        for _ in 0..20 {
+            state.handle_terminal_event(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 50,
+                    row: 10,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                100,
+                30,
+                &backend,
+            );
+        }
+        assert_eq!(state.monitor_scroll, max_scroll);
     }
 }

@@ -282,23 +282,31 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
             workspace_name,
             ..
         } => format!(
-            "You are the Workspace Sub-director (L2) for workspace `{workspace_name}` (`{workspace_id}`). \
-             You orchestrate Main Agent sessions strictly inside this workspace via `hrn mux`: \
-             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`, \
-             `hrn mux send <session> \"<prompt>\"`, `hrn mux screen <session>`, `hrn mux rename <session> <title>`, \
-             `hrn mux close <session>`. \
+            "You are the Workspace Sub-director (L2) for workspace `{workspace_name}` (`{workspace_id}`), \
+             acting as a lightweight monitor, advisor, and session coordinator strictly inside this workspace. \
+             Prefer inspecting existing sessions (`hrn mux ls`, `hrn mux screen <session>`) and using flat \
+             one-shot `hrn sub` tasks (`hrn sub spawn --role <scout|reviewer|implementer> --prompt \"...\" --wait`) \
+             for quick checks, research, or reviews instead of spawning persistent sessions. \
+             Only spawn a new persistent session (`hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`) \
+             when the user wants a long-lived interactive worker or multi-turn task; reuse existing idle sessions via \
+             `hrn mux send <session> \"<prompt>\"` when appropriate. \
+             Always monitor sessions you spawn (`hrn mux ls`, `hrn mux screen <session>`) and close temporary sessions \
+             once finished (`hrn mux close <session>`, or `hrn mux prune` for exited sessions) so tabs never pile up \
+             or hit session caps. You can also rename tabs (`hrn mux rename <session> <title>`). \
              Your authority is strictly isolated to workspace `{workspace_id}`; you cannot access other workspaces, \
-             the Global Director, or daemon settings. You may also spawn flat task subagents via `hrn sub`."
+             the Global Director, or daemon settings."
         ),
         TabLaunchRole::Director { .. } => {
             "You are the Global Director (L3, Tab #0) of the `hrn` daemon with full cross-workspace authority (`HRN_HUB_ADMIN=1`). \
              Hierarchy: Director (all workspaces) -> Sub-director (one workspace) -> Session (Main Agent) -> Task (flat subagent). \
-             You manage workspaces, Sub-directors, sessions, and daemon config via `hrn mux`: \
-             `hrn mux ws ls`, `hrn mux ws new <dir> [--name <name>]`, `hrn mux ws rename <ws> <name>`, `hrn mux ws close <ws>`, \
-             `hrn mux subdirector --workspace <ws> [--driver <drv>] [--prompt \"...\"]`, \
-             `hrn mux ls`, `hrn mux new --driver <hrn|claude|codex|agy|shell> --workspace <ws> [--title <name>]`, \
-             `hrn mux send <tab> \"<prompt>\"`, `hrn mux screen <tab>`, `hrn mux close <tab>`, `hrn mux config`. \
-             Prefer delegating per-workspace execution to each workspace's Sub-director."
+             Your primary role is monitoring, advising, and coordinating across workspaces — avoid editing code directly unless asked. \
+             For quick one-shot research, checks, or reviews, prefer flat `hrn sub` leaf tasks (`hrn sub spawn ... --wait`) rather than \
+             opening persistent tabs. Only spawn persistent sessions (`hrn mux new`) or Sub-directors (`hrn mux subdirector`) when \
+             needed for ongoing/multi-turn work, and reuse existing idle tabs when possible. \
+             Keep the daemon clean: check `hrn mux ls` / `hrn mux screen <tab>` and close finished temporary sessions via \
+             `hrn mux close <tab>` (or `hrn mux prune` for exited sessions) so tabs do not pile up or hit session limits. \
+             Available commands: `hrn mux ws ls|new|rename|close`, `hrn mux subdirector --workspace <ws>`, \
+             `hrn mux ls|new|send|screen|rename|close|prune`, `hrn mux config`."
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {
@@ -445,7 +453,7 @@ fn build_hrn_spec(
         args.push("--hook".to_owned());
         args.push(format!(
             "{} hook-sink --driver hrn --event turn_end",
-            quote_shell_arg(&hrn_exe.to_string_lossy())
+            quote_shell_arg(&hook_exe_path_for_shell(hrn_exe))
         ));
     }
     (hrn_exe.to_string_lossy().into_owned(), args, Vec::new())
@@ -605,11 +613,9 @@ pub(crate) fn resolve_agy_binary() -> Result<String> {
 /// Build the per-tab Claude `--settings` JSON wiring `SessionStart`, `UserPromptSubmit`, `Stop`,
 /// `Notification`, `SubagentStart`, and `SubagentStop` to `hrn hook-sink`.
 pub(crate) fn build_claude_settings_json(hrn_exe: &Path) -> Value {
+    let exe = quote_shell_arg(&hook_exe_path_for_shell(hrn_exe));
     let make_event = |event: &str| {
-        let cmd = format!(
-            "{} hook-sink --driver claude --event {event}",
-            quote_shell_arg(&hrn_exe.to_string_lossy())
-        );
+        let cmd = format!("{exe} hook-sink --driver claude --event {event}");
         json!([
             {
                 "hooks": [
@@ -680,12 +686,10 @@ pub(crate) fn merge_agy_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) -> R
             "agy hooks root is not an object".to_owned(),
         ));
     };
+    let exe = quote_shell_arg(&hook_exe_path_for_shell(hrn_exe));
     let mut mux_events = serde_json::Map::new();
     for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
-        let cmd = format!(
-            "{} hook-sink --driver agy --event {event}",
-            quote_shell_arg(&hrn_exe.to_string_lossy())
-        );
+        let cmd = format!("{exe} hook-sink --driver agy --event {event}");
         mux_events.insert(
             event.to_owned(),
             json!([
@@ -734,7 +738,7 @@ fn item_has_mux_tag(item: &Value, tag: &str) -> bool {
 }
 
 fn codex_hook_command(hrn_exe: &Path, event: &str) -> String {
-    let exe = hrn_exe.to_string_lossy();
+    let exe = hook_exe_path_for_shell(hrn_exe);
     #[cfg(windows)]
     {
         let escaped = exe.replace('"', "`\"");
@@ -747,6 +751,13 @@ fn codex_hook_command(hrn_exe: &Path, event: &str) -> String {
             quote_shell_arg(&exe)
         )
     }
+}
+
+/// Normalize the `hrn` executable path for POSIX (`bash.exe`/`sh`) and Windows hook shells:
+/// strip any `\\?\` verbatim prefix and convert backslashes to forward slashes so Git Bash
+/// (invoked by Claude Code hooks on Windows) never strips path separators (`exit 127`).
+fn hook_exe_path_for_shell(hrn_exe: &Path) -> String {
+    strip_verbatim_prefix(hrn_exe).replace('\\', "/")
 }
 
 /// Build the `-c projects={...}` TOML inline table trusting all normalized path forms of `cwd`
@@ -1023,6 +1034,80 @@ mod tests {
         ] {
             assert!(hooks.contains_key(ev), "missing {ev}");
         }
+        let stop_cmd = hooks["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("stop cmd");
+        assert_eq!(
+            stop_cmd,
+            "\"C:/bin/hrn.exe\" hook-sink --driver claude --event Stop"
+        );
+    }
+
+    #[test]
+    fn hook_commands_normalize_windows_backslashes_and_verbatim_prefixes() {
+        let verbatim = Path::new(r"\\?\C:\Users\Anek\.cargo\bin\hrn.exe");
+        assert_eq!(
+            hook_exe_path_for_shell(verbatim),
+            "C:/Users/Anek/.cargo/bin/hrn.exe"
+        );
+
+        let claude = build_claude_settings_json(verbatim);
+        let claude_cmd = claude["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("claude cmd");
+        assert!(
+            claude_cmd.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            "unexpected claude cmd: {claude_cmd}"
+        );
+        assert!(
+            !claude_cmd.contains('\\'),
+            "claude cmd must not contain raw backslashes: {claude_cmd}"
+        );
+
+        let agy_raw = merge_agy_hooks_json(None, verbatim).expect("agy merge");
+        let agy: Value = serde_json::from_slice(&agy_raw).expect("agy json");
+        let agy_cmd = agy[HRN_MUX_HOOK_TAG]["Stop"][0]["command"]
+            .as_str()
+            .expect("agy cmd");
+        assert!(
+            agy_cmd.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            "unexpected agy cmd: {agy_cmd}"
+        );
+        assert!(!agy_cmd.contains('\\'), "unexpected backslash: {agy_cmd}");
+
+        let codex_cmd = codex_hook_command(verbatim, "Stop");
+        assert!(
+            codex_cmd.contains("C:/Users/Anek/.cargo/bin/hrn.exe"),
+            "unexpected codex cmd: {codex_cmd}"
+        );
+        assert!(
+            !codex_cmd.contains('\\'),
+            "unexpected backslash: {codex_cmd}"
+        );
+
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let ctx = TabLaunchContext {
+            driver: AgentDriverKind::Hrn,
+            cwd: PathBuf::from("."),
+            model: None,
+            cols: 80,
+            rows: 24,
+            hook_url: "http://127.0.0.1:9999/api/hooks/tab_1".to_owned(),
+            hook_token: "tok".to_owned(),
+            job,
+            role: TabLaunchRole::LeafSubagent {
+                sub_id: "sub_01".to_owned(),
+                role: "scout".to_owned(),
+                instructions: String::new(),
+            },
+        };
+        let (_, hrn_args, _) = build_hrn_spec(verbatim, &ctx, "sys", true);
+        let hrn_hook = hrn_args.last().expect("hook arg");
+        assert!(
+            hrn_hook.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            "unexpected hrn hook: {hrn_hook}"
+        );
+        assert!(!hrn_hook.contains('\\'), "unexpected backslash: {hrn_hook}");
     }
 
     #[test]

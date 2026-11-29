@@ -321,6 +321,12 @@ pub(crate) enum MuxCommand {
         /// Tab index, id, `conductor`, or unique prefix.
         tab: String,
     },
+    /// Close all exited or errored non-orchestrator sessions in scope.
+    Prune {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Spawn or attach the L3 Global Director (Tab `#0`, `HRN_HUB_ADMIN=1`, all workspaces).
     #[command(visible_alias = "conductor")]
     Director {
@@ -401,6 +407,12 @@ pub(crate) struct MuxConfigArgs {
     /// Persist workspace definitions across daemon restarts (`true`/`false`).
     #[arg(long)]
     pub(crate) persist_workspaces: Option<bool>,
+    /// Maximum concurrent L1 sessions per workspace (`0` = unlimited, default `8`).
+    #[arg(long, value_name = "N")]
+    pub(crate) max_tabs_per_workspace: Option<usize>,
+    /// Maximum total tabs across the daemon (`0` = unlimited, default `24`).
+    #[arg(long, value_name = "N")]
+    pub(crate) max_total_tabs: Option<usize>,
 }
 
 /// `hrn mux ws <command>`: create, list, rename, and close project workspaces.

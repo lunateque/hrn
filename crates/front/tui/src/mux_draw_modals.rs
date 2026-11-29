@@ -35,7 +35,7 @@ fn draw_daemon_config_modal(
     form: &DaemonConfigForm,
     pal: &MuxPalette,
 ) {
-    let popup = centered_rect(area, 78, 19);
+    let popup = centered_rect(area, 78, 21);
     frame.render_widget(Clear, popup);
     let title = if form.is_wizard {
         " hrn Daemon Setup Wizard "
@@ -43,8 +43,33 @@ fn draw_daemon_config_modal(
         " hrn Daemon Config "
     };
     let block = modal_block(title, pal.border_focus, pal);
+    let footer_hint = if form.is_wizard {
+        "  ←/→/Space change · ↑/↓/Tab field · Enter save & open Monitor · Esc skip"
+    } else {
+        "  ←/→/Space change · ↑/↓/Tab field · Enter save to config.toml · Esc cancel"
+    };
 
-    let detected_line = build_detected_drivers_line(&form.detected_drivers, pal);
+    let mut lines = vec![
+        Line::styled(
+            "  Hierarchy: Director (all) → Sub-director (workspace) → Session → Task",
+            Style::default().fg(pal.subtext),
+        ),
+        build_detected_drivers_line(&form.detected_drivers, pal),
+        Line::raw(""),
+    ];
+    lines.extend(build_daemon_config_rows(form, pal));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(footer_hint, Style::default().fg(pal.muted)));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.modal_bg)),
+        popup,
+    );
+}
+
+fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Line<'static>> {
     let orch_labels = ["hrn", "claude", "codex", "agy"];
     let sess_labels = ["hrn", "shell", "claude", "codex", "agy"];
     let startup_labels = [
@@ -52,20 +77,7 @@ fn draw_daemon_config_modal(
         MuxStartupView::Director.label(),
         MuxStartupView::LastSession.label(),
     ];
-
-    let footer_hint = if form.is_wizard {
-        "  ←/→/Space change · ↑/↓/Tab field · Enter save & open Monitor · Esc skip"
-    } else {
-        "  ←/→/Space change · ↑/↓/Tab field · Enter save to config.toml · Esc cancel"
-    };
-
-    let lines = vec![
-        Line::styled(
-            "  Hierarchy: Director (all) → Sub-director (workspace) → Session → Task",
-            Style::default().fg(pal.subtext),
-        ),
-        detected_line,
-        Line::raw(""),
+    vec![
         choice_row(
             form.field == 0,
             "Director driver ",
@@ -129,15 +141,61 @@ fn draw_daemon_config_modal(
             "restore workspaces on daemon boot",
             pal,
         ),
-        Line::raw(""),
-        Line::styled(footer_hint, Style::default().fg(pal.muted)),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .style(Style::default().bg(pal.modal_bg)),
-        popup,
-    );
+        limit_row(
+            form.field == 9,
+            "Max tabs / ws   ",
+            form.max_tabs_per_workspace,
+            "auto-prunes exited tabs before capping",
+            pal,
+        ),
+        limit_row(
+            form.field == 10,
+            "Max total tabs  ",
+            form.max_total_tabs,
+            "daemon-wide cap (0 = unlimited)",
+            pal,
+        ),
+    ]
+}
+
+fn limit_row(
+    active: bool,
+    label: &str,
+    limit: usize,
+    hint: &str,
+    pal: &MuxPalette,
+) -> Line<'static> {
+    let badge_text = if limit == 0 {
+        "[unlimited]".to_owned()
+    } else {
+        format!("[{limit} tabs]")
+    };
+    let badge_style = if active {
+        Style::default()
+            .fg(pal.pill_fg)
+            .bg(pal.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(pal.text).bg(pal.active_bg)
+    };
+    Line::from(vec![
+        Span::styled(
+            if active { "▎ " } else { "  " },
+            Style::default().fg(pal.accent),
+        ),
+        Span::styled(
+            label.to_owned(),
+            Style::default()
+                .fg(if active { pal.text } else { pal.muted })
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(badge_text, badge_style),
+        Span::styled(format!("  {hint}"), Style::default().fg(pal.muted)),
+    ])
 }
 
 fn build_detected_drivers_line(
@@ -531,7 +589,7 @@ fn draw_new_workspace_modal(
 }
 
 fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
-    let popup = centered_rect(area, 78, 24);
+    let popup = centered_rect(area, 78, 25);
     frame.render_widget(Clear, popup);
     let block = modal_block(
         " hrn Daemon · Shortcuts & Hierarchy ",
@@ -561,7 +619,7 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
             "Start or attach L3 Global Director (all workspaces)",
         ),
         row("s", "Start or attach L2 Workspace Sub-director (scoped)"),
-        row("c", "Open Daemon Config (drivers, models, auto-start)"),
+        row("c", "Open Daemon Config (drivers, models, limits)"),
         Line::raw(""),
         section("ATTACHED PTY  &  CTRL+B PREFIX"),
         row("F12 / Ctrl+]", "Switch to Navigation mode (also Alt+Esc)"),
@@ -576,6 +634,10 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
         row(
             "Ctrl+b r / x / d",
             "Rename active session / Close session / Detach TUI",
+        ),
+        row(
+            "Wheel / S-PgUp",
+            "Scroll PTY app or local scrollback (End/Esc returns to live)",
         ),
         Line::raw(""),
         section("NAVIGATION & MONITOR MODE"),

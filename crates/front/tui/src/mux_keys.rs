@@ -194,6 +194,73 @@ pub(crate) fn encode_bracketed_paste(text: &str) -> Vec<u8> {
     out
 }
 
+/// Encode a vertical mouse wheel event for a PTY whose child enabled VT mouse reporting.
+///
+/// `col_1based` and `row_1based` are 1-based coordinates relative to the PTY viewport.
+pub(crate) fn encode_mouse_wheel_for_pty(
+    up: bool,
+    col_1based: u16,
+    row_1based: u16,
+    modifiers: KeyModifiers,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Vec<u8> {
+    let mut cb: u8 = if up { 64 } else { 65 };
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        cb |= 4;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        cb |= 8;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        cb |= 16;
+    }
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{cb};{col};{row}M").into_bytes(),
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let mut out = vec![0x1b, b'[', b'M'];
+            let mut buf = [0u8; 4];
+            for code in [
+                u32::from(cb) + 32,
+                u32::from(col.min(2015)) + 32,
+                u32::from(row.min(2015)) + 32,
+            ] {
+                if let Some(ch) = char::from_u32(code) {
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            out
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            let x = u8::try_from(col.min(223)).unwrap_or(223).saturating_add(32);
+            let y = u8::try_from(row.min(223)).unwrap_or(223).saturating_add(32);
+            vec![0x1b, b'[', b'M', cb.saturating_add(32), x, y]
+        }
+    }
+}
+
+/// Encode synthetic Up/Down cursor arrow sequences for alternate-screen apps that do not enable
+/// VT mouse reporting (e.g., `less` or `man`).
+pub(crate) fn encode_alt_scroll_arrows(
+    up: bool,
+    lines: usize,
+    application_cursor: bool,
+) -> Vec<u8> {
+    let seq: &[u8] = match (up, application_cursor) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    };
+    let count = lines.clamp(1, 20);
+    let mut out = Vec::with_capacity(seq.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(seq);
+    }
+    out
+}
+
 fn encode_char(out: &mut Vec<u8>, c: char, ctrl: bool, alt: bool) {
     // Windows AltGr arrives as `CONTROL | ALT` — pass the produced Unicode character verbatim.
     if ctrl && alt {
@@ -442,5 +509,44 @@ mod tests {
             encode_bracketed_paste("hi\nthere"),
             b"\x1b[200~hi\nthere\x1b[201~"
         );
+    }
+
+    #[test]
+    fn mouse_wheel_and_alt_scroll_encoders_format_vt_sequences() {
+        assert_eq!(
+            encode_mouse_wheel_for_pty(
+                true,
+                12,
+                5,
+                KeyModifiers::NONE,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            b"\x1b[<64;12;5M"
+        );
+        assert_eq!(
+            encode_mouse_wheel_for_pty(
+                false,
+                12,
+                5,
+                KeyModifiers::CONTROL,
+                vt100::MouseProtocolEncoding::Sgr,
+            ),
+            b"\x1b[<81;12;5M"
+        );
+        assert_eq!(
+            encode_mouse_wheel_for_pty(
+                true,
+                1,
+                2,
+                KeyModifiers::NONE,
+                vt100::MouseProtocolEncoding::Default,
+            ),
+            vec![0x1b, b'[', b'M', 96, 33, 34]
+        );
+        assert_eq!(
+            encode_alt_scroll_arrows(true, 3, false),
+            b"\x1b[A\x1b[A\x1b[A"
+        );
+        assert_eq!(encode_alt_scroll_arrows(false, 2, true), b"\x1bOB\x1bOB");
     }
 }

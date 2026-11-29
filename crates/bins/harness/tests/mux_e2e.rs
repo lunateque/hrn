@@ -2,8 +2,8 @@
 //! daemon startup/shutdown lifecycle, and live external agent drivers (`claude`, `codex`, `agy`).
 
 use hrn_edge_ipc::{
-    AgentDriverKind, IpcClient, MuxConfigDto, MuxStartupView, PtyInputRequest, TabDto, TabRole,
-    TabStatus, WorkspaceDto, read_run_file,
+    AgentDriverKind, IpcClient, MuxConfigDto, MuxStartupView, PruneTabsResponse, PtyInputRequest,
+    TabDto, TabRole, TabStatus, WorkspaceDto, read_run_file,
 };
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
@@ -1178,6 +1178,7 @@ async fn verify_subdirector_cli_and_http_isolation(
             .success()
     );
     assert!(run_as_sub(&["mux", "screen", &tab_a.id])?.status.success());
+    assert!(run_as_sub(&["mux", "prune", "--json"])?.status.success());
     assert!(
         run_as_sub(&["mux", "close", "from-sd-v2"])?
             .status
@@ -1213,8 +1214,180 @@ async fn verify_subdirector_cli_and_http_isolation(
     let ws_client =
         IpcClient::new(addr, ws_token, None).map_err(|e| format!("create ws IpcClient: {e}"))?;
     assert!(ws_client.ws_list_tabs(&ws_b.id).await.is_err());
+    assert!(ws_client.ws_prune_tabs(&ws_b.id).await.is_err());
     assert!(ws_client.list_tabs().await.is_err());
     assert!(ws_client.get_mux_config().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn tab_limits_auto_prune_and_manual_prune_e2e() -> Result<(), String> {
+    let env = E2eEnv::hermetic("caps")?;
+    let cfg_raw = env.run_hrn_ok(&[
+        "mux",
+        "config",
+        "--max-tabs-per-workspace",
+        "2",
+        "--max-total-tabs",
+        "3",
+        "--json",
+    ])?;
+    let cfg: MuxConfigDto = serde_json::from_str(&cfg_raw)
+        .map_err(|e| format!("parse caps config `{cfg_raw}`: {e}"))?;
+    assert_eq!(cfg.max_tabs_per_workspace, 2);
+    assert_eq!(cfg.max_total_tabs, 3);
+
+    let dir_a = env.work_dir.join("alpha");
+    let dir_b = env.work_dir.join("beta");
+    std::fs::create_dir_all(&dir_a).map_err(|e| format!("mkdir alpha: {e}"))?;
+    std::fs::create_dir_all(&dir_b).map_err(|e| format!("mkdir beta: {e}"))?;
+    env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_a.to_string_lossy(),
+        "--name",
+        "alpha",
+    ])?;
+    env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_b.to_string_lossy(),
+        "--name",
+        "beta",
+    ])?;
+
+    let tab1 = spawn_shell_tab(&env, "alpha", "sh-1")?;
+    let tab2 = spawn_shell_tab(&env, "alpha", "sh-2")?;
+    let client = env.ipc_client()?;
+    wait_for_tab_status(
+        &client,
+        &tab1.id,
+        Duration::from_secs(15),
+        "sh-1 Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    // Per-workspace cap (2 live sessions): 3rd live session in alpha must be rejected.
+    let cap_err = env.run_hrn(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "sh-3",
+    ])?;
+    assert!(
+        !cap_err.status.success(),
+        "3rd live session in workspace alpha must be rejected by max_tabs_per_workspace=2"
+    );
+    let err_txt = String::from_utf8_lossy(&cap_err.stderr);
+    assert!(
+        err_txt.contains("session limit") && err_txt.contains("max-tabs-per-workspace"),
+        "expected helpful cap message, got: {err_txt}"
+    );
+
+    // Exit sh-1 cleanly -> spawning sh-3 auto-prunes sh-1 and succeeds.
+    exit_shell_tab(&client, &tab1).await?;
+    let tab3 = spawn_shell_tab(&env, "alpha", "sh-3")?;
+    let live_list = client
+        .list_tabs()
+        .await
+        .map_err(|e| format!("list_tabs after auto-prune: {e}"))?;
+    assert!(
+        live_list.iter().all(|t| t.id != tab1.id),
+        "exited tab1 should have been auto-pruned when spawning tab3"
+    );
+    assert!(live_list.iter().any(|t| t.id == tab2.id));
+    assert!(live_list.iter().any(|t| t.id == tab3.id));
+
+    verify_daemon_cap_and_manual_prune(&env, &client).await?;
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    diag("tab_limits_auto_prune_and_manual_prune_e2e PASSED");
+    Ok(())
+}
+
+async fn verify_daemon_cap_and_manual_prune(
+    env: &E2eEnv,
+    client: &IpcClient,
+) -> Result<(), String> {
+    // Daemon-wide cap (3 total tabs): beta gets 1 session (total=3), 4th fails.
+    let beta_tab = spawn_shell_tab(env, "beta", "b-1")?;
+    wait_for_tab_status(
+        client,
+        &beta_tab.id,
+        Duration::from_secs(15),
+        "b-1 Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    let total_err = env.run_hrn(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "beta",
+        "--title",
+        "b-2",
+    ])?;
+    assert!(
+        !total_err.status.success(),
+        "4th live session across daemon must be rejected by max_total_tabs=3"
+    );
+    let total_txt = String::from_utf8_lossy(&total_err.stderr);
+    assert!(
+        total_txt.contains("total tab limit") && total_txt.contains("max-total-tabs"),
+        "expected helpful daemon cap message, got: {total_txt}"
+    );
+
+    // Manual `hrn mux prune --json` removes exited beta tab while keeping live alpha tabs.
+    exit_shell_tab(client, &beta_tab).await?;
+    let prune_raw = env.run_hrn_ok(&["mux", "prune", "--json"])?;
+    let pruned: PruneTabsResponse = serde_json::from_str(&prune_raw)
+        .map_err(|e| format!("parse prune JSON `{prune_raw}`: {e}"))?;
+    assert_eq!(pruned.pruned_tab_ids, vec![beta_tab.id]);
+    Ok(())
+}
+
+fn spawn_shell_tab(env: &E2eEnv, workspace: &str, title: &str) -> Result<TabDto, String> {
+    let raw = env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        workspace,
+        "--title",
+        title,
+        "--json",
+    ])?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse shell tab `{title}`: {e}"))
+}
+
+async fn exit_shell_tab(client: &IpcClient, tab: &TabDto) -> Result<(), String> {
+    client
+        .pane_input(
+            &tab.pane_id,
+            &PtyInputRequest {
+                data_base64: None,
+                text: Some("exit\r".to_owned()),
+                bracketed_paste: false,
+                submit_enter: false,
+            },
+        )
+        .await
+        .map_err(|e| format!("send exit to `{}`: {e}", tab.id))?;
+    wait_for_tab_status(
+        client,
+        &tab.id,
+        Duration::from_secs(15),
+        "shell tab Exited",
+        |t| matches!(t.status, TabStatus::Exited | TabStatus::Error),
+    )
+    .await?;
     Ok(())
 }
 

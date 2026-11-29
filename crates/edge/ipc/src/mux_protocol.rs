@@ -251,12 +251,25 @@ pub struct DriverAvailabilityDto {
     pub detail: String,
 }
 
+/// Default maximum live L1 sessions per workspace (`0` = unlimited).
+pub const DEFAULT_MAX_TABS_PER_WORKSPACE: usize = 8;
+/// Default maximum total tabs across the daemon (`0` = unlimited).
+pub const DEFAULT_MAX_TOTAL_TABS: usize = 24;
+
 const fn default_session_driver() -> AgentDriverKind {
     AgentDriverKind::Hrn
 }
 
 const fn default_persist_workspaces() -> bool {
     true
+}
+
+const fn default_max_tabs_per_workspace() -> usize {
+    DEFAULT_MAX_TABS_PER_WORKSPACE
+}
+
+const fn default_max_total_tabs() -> usize {
+    DEFAULT_MAX_TOTAL_TABS
 }
 
 /// Live daemon `[mux]` configuration exchanged over `GET/PUT /v1/mux/config`.
@@ -280,6 +293,12 @@ pub struct MuxConfigDto {
     /// Whether workspace create/rename/close updates `[[mux.workspaces]]` in `config.toml`.
     #[serde(default = "default_persist_workspaces")]
     pub persist_workspaces: bool,
+    /// Maximum concurrent L1 sessions per workspace (`0` = unlimited, default `8`).
+    #[serde(default = "default_max_tabs_per_workspace")]
+    pub max_tabs_per_workspace: usize,
+    /// Maximum total tabs across all workspaces (`0` = unlimited, default `24`).
+    #[serde(default = "default_max_total_tabs")]
+    pub max_total_tabs: usize,
     /// Persisted workspaces restored when `hrn daemon` starts.
     #[serde(default)]
     pub workspaces: Vec<SavedWorkspaceDto>,
@@ -297,6 +316,8 @@ impl Default for MuxConfigDto {
             subdirector: RoleAgentConfigDto::default_subdirector(),
             default_session_driver: default_session_driver(),
             persist_workspaces: default_persist_workspaces(),
+            max_tabs_per_workspace: default_max_tabs_per_workspace(),
+            max_total_tabs: default_max_total_tabs(),
             workspaces: Vec::new(),
             detected_drivers: Vec::new(),
         }
@@ -345,6 +366,13 @@ pub struct RenameWorkspaceRequest {
 pub struct RenameTabRequest {
     /// New tab display title.
     pub title: String,
+}
+
+/// Response body for `POST /v1/mux/tabs/prune` and `POST /v1/ws/{ws_id}/tabs/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneTabsResponse {
+    /// Identifiers of exited or errored non-orchestrator sessions closed by the prune call.
+    pub pruned_tab_ids: Vec<String>,
 }
 
 /// Lifecycle state of a top-level `hrn-mux` tab.
@@ -873,6 +901,10 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>>;
     /// Gracefully close `tab_id`, terminate its `ProcessJob`, and clean up ephemeral resources.
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>>;
+    /// Prune exited/errored non-orchestrator tabs across the daemon.
+    fn prune_tabs(&self) -> BoxFuture<Result<PruneTabsResponse>> {
+        Box::pin(async { Ok(PruneTabsResponse::default()) })
+    }
     /// Capture a text + formatted ANSI snapshot of any live PTY pane (`pane_id`).
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>>;
     /// Write raw input or bracketed-paste text into `pane_id`.
@@ -1000,6 +1032,14 @@ pub trait MuxBackend: Send + Sync + 'static {
     }
     /// Close a tab strictly belonging to `workspace_id`.
     fn close_workspace_tab(&self, _workspace_id: String, _tab_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Prune exited/errored non-orchestrator tabs strictly belonging to `workspace_id`.
+    fn prune_workspace_tabs(&self, _workspace_id: String) -> BoxFuture<Result<PruneTabsResponse>> {
         Box::pin(async {
             Err(hrn_kernel::HrnError::Auth(
                 "workspace-scoped routes are not supported by this backend".to_owned(),
