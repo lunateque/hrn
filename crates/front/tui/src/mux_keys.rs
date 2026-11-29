@@ -7,12 +7,51 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub(crate) enum AttachedShortcut {
     /// `F12`, `Alt+Esc`, or `Ctrl+]` (including Cyrillic `Ctrl+ъ`) returns focus to Navigation mode.
     DetachToNav,
+    /// `Ctrl+b` (including Cyrillic `Ctrl+и`) arms one-shot Herdr/tmux prefix mode.
+    EnterPrefix,
     /// `Alt+0`..`Alt+9` switches directly to the corresponding tab index (or Conductor for `0`).
     SwitchTabIndex(usize),
     /// `Alt+n` opens the New Tab modal directly from Attached mode.
     NewTab,
     /// `Alt+q` detaches the fullscreen TUI cleanly while keeping the daemon alive.
     DetachTui,
+}
+
+/// One-shot action dispatched on the key immediately following `Ctrl+b` in Attached mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixAction {
+    /// Open New Tab modal (`c` / `n`).
+    NewTab,
+    /// Instantly open a Shell terminal in the active workspace (`t`).
+    QuickShell,
+    /// Open New Workspace modal (`W`).
+    NewWorkspace,
+    /// Return to Nav mode with cursor on the active workspace (`w`).
+    FocusSpaces,
+    /// Return to Nav mode (`Enter` / `Tab` / `Space`).
+    DetachToNav,
+    /// Cycle to the next tab in the active workspace (`]` / `l` / `Right`).
+    NextTab,
+    /// Cycle to the previous tab in the active workspace (`[` / `h` / `Left` / `p`).
+    PrevTab,
+    /// Switch directly to the 1-based tab within the active workspace (`1`..`9`).
+    SwitchWorkspaceTab(usize),
+    /// Focus or launch Tab `#0` Conductor (`0`).
+    Conductor,
+    /// Open inline Rename modal for the active tab (`r`).
+    RenameActive,
+    /// Close the active tab (`x`).
+    CloseActiveTab,
+    /// Cycle sidebar mode Full -> Compact -> Hidden (`b`).
+    ToggleSidebar,
+    /// Detach the TUI cleanly (`d` / `q`).
+    DetachTui,
+    /// Show the keyboard shortcuts help modal (`?`).
+    ShowHelp,
+    /// Forward a literal `Ctrl+b` (`0x02`) byte to the attached PTY (`Ctrl+b Ctrl+b`).
+    SendLiteralCtrlB,
+    /// Cancel prefix mode without side effects (`Esc` or unmapped key).
+    Cancel,
 }
 
 /// Check whether `key` is a reserved multiplexer shortcut in Attached PTY mode.
@@ -31,6 +70,12 @@ pub(crate) fn classify_attached_shortcut(key: KeyEvent) -> Option<AttachedShortc
     if !ctrl && !alt && matches!(key.code, KeyCode::Char('\x1d')) {
         return Some(AttachedShortcut::DetachToNav);
     }
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('b' | 'B' | '\x02' | 'и' | 'И')) {
+        return Some(AttachedShortcut::EnterPrefix);
+    }
+    if !ctrl && !alt && matches!(key.code, KeyCode::Char('\x02')) {
+        return Some(AttachedShortcut::EnterPrefix);
+    }
     if alt && !ctrl {
         match key.code {
             KeyCode::Char(ch @ '0'..='9') => {
@@ -43,6 +88,43 @@ pub(crate) fn classify_attached_shortcut(key: KeyEvent) -> Option<AttachedShortc
         }
     }
     None
+}
+
+/// Classify the follow-up key pressed after `Ctrl+b` armed prefix mode.
+pub(crate) fn classify_prefix_key(key: KeyEvent) -> PrefixAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('b' | 'B' | '\x02' | 'и' | 'И')) {
+        return PrefixAction::SendLiteralCtrlB;
+    }
+    if !ctrl && !alt && matches!(key.code, KeyCode::Char('\x02')) {
+        return PrefixAction::SendLiteralCtrlB;
+    }
+    if ctrl || alt {
+        return PrefixAction::Cancel;
+    }
+    match key.code {
+        KeyCode::Char('c' | 'n' | 'с' | 'т') => PrefixAction::NewTab,
+        KeyCode::Char('t' | 'е') => PrefixAction::QuickShell,
+        KeyCode::Char('W' | 'Ц') => PrefixAction::NewWorkspace,
+        KeyCode::Char('w' | 'ц') => PrefixAction::FocusSpaces,
+        KeyCode::Char(']' | 'l' | 'ъ' | 'д') | KeyCode::Right => PrefixAction::NextTab,
+        KeyCode::Char('[' | 'h' | 'p' | 'х' | 'р' | 'з') | KeyCode::Left => {
+            PrefixAction::PrevTab
+        }
+        KeyCode::Char('0') => PrefixAction::Conductor,
+        KeyCode::Char(ch @ '1'..='9') => {
+            let idx = usize::from(u8::try_from(ch as u32 - '0' as u32).unwrap_or(1));
+            PrefixAction::SwitchWorkspaceTab(idx)
+        }
+        KeyCode::Char('r' | 'к') => PrefixAction::RenameActive,
+        KeyCode::Char('x' | 'ч') => PrefixAction::CloseActiveTab,
+        KeyCode::Char('b' | 'и') => PrefixAction::ToggleSidebar,
+        KeyCode::Char('d' | 'q' | 'в' | 'й') => PrefixAction::DetachTui,
+        KeyCode::Char('?') => PrefixAction::ShowHelp,
+        KeyCode::Enter | KeyCode::Tab | KeyCode::Char(' ') => PrefixAction::DetachToNav,
+        _ => PrefixAction::Cancel,
+    }
 }
 
 /// Encode a crossterm [`KeyEvent`] into raw VT100/xterm bytes suitable for writing to a PTY.
@@ -225,8 +307,72 @@ mod tests {
             Some(AttachedShortcut::DetachTui)
         );
         assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            Some(AttachedShortcut::EnterPrefix)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('и'), KeyModifiers::CONTROL)),
+            Some(AttachedShortcut::EnterPrefix)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('\x02'), KeyModifiers::NONE)),
+            Some(AttachedShortcut::EnterPrefix)
+        );
+        assert_eq!(
             classify_attached_shortcut(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             None
+        );
+    }
+
+    #[test]
+    fn prefix_keys_map_tmux_and_herdr_actions() {
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('t'), KeyModifiers::NONE)),
+            PrefixAction::QuickShell
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('c'), KeyModifiers::NONE)),
+            PrefixAction::NewTab
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('W'), KeyModifiers::SHIFT)),
+            PrefixAction::NewWorkspace
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('w'), KeyModifiers::NONE)),
+            PrefixAction::FocusSpaces
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char(']'), KeyModifiers::NONE)),
+            PrefixAction::NextTab
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('['), KeyModifiers::NONE)),
+            PrefixAction::PrevTab
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('3'), KeyModifiers::NONE)),
+            PrefixAction::SwitchWorkspaceTab(3)
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('0'), KeyModifiers::NONE)),
+            PrefixAction::Conductor
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('r'), KeyModifiers::NONE)),
+            PrefixAction::RenameActive
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('d'), KeyModifiers::NONE)),
+            PrefixAction::DetachTui
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            PrefixAction::SendLiteralCtrlB
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            PrefixAction::Cancel
         );
     }
 

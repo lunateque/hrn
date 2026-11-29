@@ -7,9 +7,9 @@ use crate::http_util::{
     json_error, json_ok, read_json, sse_stream_response, upgrade_websocket,
 };
 use crate::mux_protocol::{
-    CreateTabRequest, HookIngestBody, MuxBackend, MuxPtyAttachment, PtyInputRequest,
-    PtyResizeRequest, PtyWsControl, SendPromptRequest, SubBatchRequest, SubSpawnRequest,
-    SubWaitRequest,
+    CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxPtyAttachment,
+    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -169,8 +169,52 @@ pub(crate) async fn handle_tab_sub_request(
     }
 }
 
-/// Handle admin-authenticated `/v1/mux/*` routes (tabs, panes, snapshots, SSE events, PTY WS).
-pub(crate) async fn handle_mux_admin_request(
+async fn handle_mux_workspace_request(
+    mux: &Arc<dyn MuxBackend>,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match (method, segs) {
+        (&Method::GET, ["v1", "mux", "workspaces"]) => match mux.list_workspaces().await {
+            Ok(list) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &list),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        (&Method::POST, ["v1", "mux", "workspaces"]) => {
+            match read_json::<CreateWorkspaceRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.create_workspace(body).await {
+                    Ok(ws) => json_ok(LOOPBACK_PROFILE, StatusCode::CREATED, &ws),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "mux", "workspaces", id, "rename"]) => {
+            match read_json::<RenameWorkspaceRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.rename_workspace((*id).to_owned(), body.name).await {
+                    Ok(ws) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &ws),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "mux", "workspaces", id, "close"])
+        | (&Method::DELETE, ["v1", "mux", "workspaces", id]) => {
+            match mux.close_workspace((*id).to_owned()).await {
+                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        _ => json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::NOT_FOUND,
+            "unknown mux workspace route",
+        ),
+    }
+}
+
+/// Handle `/v1/mux/panes/*` routes (snapshot, input, resize, PTY WebSocket).
+async fn handle_mux_pane_request(
     mux: &Arc<dyn MuxBackend>,
     shutdown_rx: &watch::Receiver<bool>,
     method: &Method,
@@ -178,43 +222,6 @@ pub(crate) async fn handle_mux_admin_request(
     req: Request<Incoming>,
 ) -> Response<RespBody> {
     match (method, segs) {
-        (&Method::GET, ["v1", "mux", "tabs"]) => match mux.list_tabs().await {
-            Ok(tabs) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tabs),
-            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-        },
-        (&Method::GET, ["v1", "mux", "tabs", id]) => match mux.get_tab((*id).to_owned()).await {
-            Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
-            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-        },
-        (&Method::POST, ["v1", "mux", "tabs"]) => {
-            match read_json::<CreateTabRequest>(req, LOOPBACK_PROFILE).await {
-                Ok(body) => match mux.create_tab(body).await {
-                    Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::CREATED, &tab),
-                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-                },
-                Err(resp) => *resp,
-            }
-        }
-        (&Method::POST, ["v1", "mux", "tabs", id, "prompt"]) => {
-            match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
-                Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
-                    Ok(()) => json_ok(
-                        LOOPBACK_PROFILE,
-                        StatusCode::ACCEPTED,
-                        &OkResponse { ok: true },
-                    ),
-                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-                },
-                Err(resp) => *resp,
-            }
-        }
-        (&Method::POST, ["v1", "mux", "tabs", id, "close"])
-        | (&Method::DELETE, ["v1", "mux", "tabs", id]) => {
-            match mux.close_tab((*id).to_owned()).await {
-                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-            }
-        }
         (&Method::GET, ["v1", "mux", "panes", pane_id, "snapshot"]) => {
             match mux.pane_snapshot((*pane_id).to_owned()).await {
                 Ok(snap) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &snap),
@@ -252,6 +259,75 @@ pub(crate) async fn handle_mux_admin_request(
                 shutdown_rx.clone(),
             )
             .await
+        }
+        _ => json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::NOT_FOUND,
+            "unknown mux pane route",
+        ),
+    }
+}
+
+/// Handle admin-authenticated `/v1/mux/*` routes (workspaces, tabs, panes, SSE events, PTY WS).
+pub(crate) async fn handle_mux_admin_request(
+    mux: &Arc<dyn MuxBackend>,
+    shutdown_rx: &watch::Receiver<bool>,
+    method: &Method,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    if matches!(segs, ["v1", "mux", "workspaces", ..]) {
+        return handle_mux_workspace_request(mux, method, segs, req).await;
+    }
+    if matches!(segs, ["v1", "mux", "panes", ..]) {
+        return handle_mux_pane_request(mux, shutdown_rx, method, segs, req).await;
+    }
+    match (method, segs) {
+        (&Method::GET, ["v1", "mux", "tabs"]) => match mux.list_tabs().await {
+            Ok(tabs) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tabs),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        (&Method::GET, ["v1", "mux", "tabs", id]) => match mux.get_tab((*id).to_owned()).await {
+            Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        (&Method::POST, ["v1", "mux", "tabs"]) => {
+            match read_json::<CreateTabRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.create_tab(body).await {
+                    Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::CREATED, &tab),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "rename"]) => {
+            match read_json::<RenameTabRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.rename_tab((*id).to_owned(), body.title).await {
+                    Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "prompt"]) => {
+            match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
+                    Ok(()) => json_ok(
+                        LOOPBACK_PROFILE,
+                        StatusCode::ACCEPTED,
+                        &OkResponse { ok: true },
+                    ),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "close"])
+        | (&Method::DELETE, ["v1", "mux", "tabs", id]) => {
+            match mux.close_tab((*id).to_owned()).await {
+                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
         }
         (&Method::GET, ["v1", "mux", "events"]) => match mux.subscribe_mux_events().await {
             Ok(rx) => sse_stream_response(

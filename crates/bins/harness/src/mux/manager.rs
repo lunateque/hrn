@@ -16,10 +16,10 @@ use crate::session_hub::lock_unpoisoned;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
-    AgentDriverKind, ChatTurnEntry, CreateTabRequest, HookIngestBody, MuxBackend, MuxEvent,
-    MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest, SendPromptRequest,
-    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
-    SubagentStatus, SubagentTier, TabDto, TabStatus, generate_token,
+    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
+    MuxBackend, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
+    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabStatus, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
 use hrn_harness::AgentRuntime;
@@ -81,6 +81,8 @@ impl TabEntry {
 
 struct MuxState {
     next_tab_index: usize,
+    next_workspace_index: usize,
+    workspaces: HashMap<String, WorkspaceDto>,
     tabs: HashMap<String, TabEntry>,
     panes: HashMap<String, Arc<PtyPane>>,
 }
@@ -89,6 +91,8 @@ impl MuxState {
     fn new() -> Self {
         Self {
             next_tab_index: 1,
+            next_workspace_index: 1,
+            workspaces: HashMap::new(),
             tabs: HashMap::new(),
             panes: HashMap::new(),
         }
@@ -163,6 +167,165 @@ impl MuxManager {
         while set.join_next().await.is_some() {}
     }
 
+    fn list_workspaces_inner(&self) -> Vec<WorkspaceDto> {
+        let mut guard = lock_unpoisoned(&self.state);
+        for ws in guard.workspaces.values_mut() {
+            ws.git_branch = detect_git_branch(Path::new(&ws.cwd));
+        }
+        let mut list: Vec<WorkspaceDto> = guard.workspaces.values().cloned().collect();
+        list.sort_by_key(|w| w.index);
+        list
+    }
+
+    fn create_workspace_inner(&self, req: &CreateWorkspaceRequest) -> Result<WorkspaceDto> {
+        let cwd = PathBuf::from(&req.cwd);
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        let dto = {
+            let mut guard = lock_unpoisoned(&self.state);
+            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref())
+        };
+        self.emit(MuxEvent::WorkspaceCreated {
+            workspace: dto.clone(),
+        });
+        Ok(dto)
+    }
+
+    fn rename_workspace_inner(&self, workspace_id: &str, name: &str) -> Result<WorkspaceDto> {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(HrnError::Config(
+                "workspace name cannot be empty".to_owned(),
+            ));
+        }
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let ws = guard
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?;
+            ws.name = trimmed;
+            ws.git_branch = detect_git_branch(Path::new(&ws.cwd));
+            ws.updated_at_ms = now_unix_ms();
+            ws.clone()
+        };
+        self.emit(MuxEvent::WorkspaceUpdated {
+            workspace: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    async fn close_workspace_inner(self: Arc<Self>, workspace_id: String) -> Result<()> {
+        let tab_ids: Vec<String> = {
+            let guard = lock_unpoisoned(&self.state);
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )));
+            }
+            guard
+                .tabs
+                .values()
+                .filter(|t| t.dto.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                .map(|t| t.dto.id.clone())
+                .collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for tab_id in tab_ids {
+            let mgr = Arc::clone(&self);
+            set.spawn(async move {
+                let _ = mgr.close_tab_inner(tab_id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+
+        let removed = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.workspaces.remove(&workspace_id).is_some()
+        };
+        if removed {
+            self.emit(MuxEvent::WorkspaceClosed { workspace_id });
+        }
+        Ok(())
+    }
+
+    fn rename_tab_inner(&self, tab_id: &str, title: &str) -> Result<TabDto> {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(HrnError::Config("tab title cannot be empty".to_owned()));
+        }
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get_mut(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            tab.dto.title = trimmed;
+            tab.dto.updated_at_ms = now_unix_ms();
+            tab.snapshot_dto()
+        };
+        self.emit(MuxEvent::TabUpdated {
+            tab: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    fn validate_requested_workspace(
+        &self,
+        requested: Option<&str>,
+        is_conductor: bool,
+    ) -> Result<Option<String>> {
+        if is_conductor {
+            return Ok(None);
+        }
+        let Some(ws_id) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let guard = lock_unpoisoned(&self.state);
+        if !guard.workspaces.contains_key(ws_id) {
+            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+        }
+        Ok(Some(ws_id.to_owned()))
+    }
+
+    fn resolve_or_create_workspace_for_tab(
+        &self,
+        explicit_ws: Option<String>,
+        cwd: &Path,
+        is_conductor: bool,
+    ) -> Option<String> {
+        if is_conductor {
+            return None;
+        }
+        if explicit_ws.is_some() {
+            return explicit_ws;
+        }
+        let target_key = normalize_cwd_key(cwd);
+        let (ws_id, created) = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let existing = guard
+                .workspaces
+                .values()
+                .filter(|ws| normalize_cwd_key(Path::new(&ws.cwd)) == target_key)
+                .min_by_key(|ws| ws.index)
+                .map(|ws| ws.id.clone());
+            if let Some(id) = existing {
+                (id, None)
+            } else {
+                let dto = allocate_workspace_locked(&mut guard, cwd, None);
+                (dto.id.clone(), Some(dto))
+            }
+        };
+        if let Some(workspace) = created {
+            self.emit(MuxEvent::WorkspaceCreated { workspace });
+        }
+        Some(ws_id)
+    }
+
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
         let cwd = PathBuf::from(&req.cwd);
         if !cwd.is_dir() {
@@ -171,6 +334,8 @@ impl MuxManager {
                 cwd.display()
             )));
         }
+        let explicit_ws =
+            self.validate_requested_workspace(req.workspace_id.as_deref(), req.is_conductor)?;
         if req.is_conductor {
             if let Some(dto) = self.existing_alive_conductor() {
                 return Ok(dto);
@@ -204,28 +369,21 @@ impl MuxManager {
             }
         };
 
-        let now = now_unix_ms();
-        let dto = TabDto {
-            id: tab_id.clone(),
+        let workspace_id =
+            self.resolve_or_create_workspace_for_tab(explicit_ws, &cwd, req.is_conductor);
+        let dto = build_initial_tab_dto(InitialTabDtoSpec {
+            tab_id: &tab_id,
             index,
-            title: default_tab_title(req.title.as_deref(), &cwd, req.is_conductor),
+            workspace_id,
+            title: req.title.as_deref(),
             driver: req.driver,
-            cwd: cwd.to_string_lossy().into_owned(),
-            pane_id: pane_id.clone(),
+            cwd: &cwd,
+            pane_id: &pane_id,
             is_conductor: req.is_conductor,
-            status: TabStatus::Starting,
             model: req.model,
-            cli_session_id: None,
-            transcript_path: None,
-            last_message: None,
-            chat_history: Vec::new(),
             cols,
             rows,
-            created_at_ms: now,
-            updated_at_ms: now,
-            exit_code: None,
-            subagents: Vec::new(),
-        };
+        });
         let entry = TabEntry {
             dto: dto.clone(),
             cwd,
@@ -349,7 +507,9 @@ impl MuxManager {
             }
             let use_queue = tab.prompt_count > 0;
             tab.prompt_count = tab.prompt_count.saturating_add(1);
-            tab.dto.status = TabStatus::Working;
+            if tab.dto.driver != AgentDriverKind::Shell {
+                tab.dto.status = TabStatus::Working;
+            }
             tab.dto.updated_at_ms = now_unix_ms();
             let entry = ChatTurnEntry {
                 role: "user".to_owned(),
@@ -835,6 +995,30 @@ impl MuxManager {
 pub(crate) struct MuxBackendHandle(pub(crate) Arc<MuxManager>);
 
 impl MuxBackend for MuxBackendHandle {
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        let list = self.0.list_workspaces_inner();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn create_workspace(&self, req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        let res = self.0.create_workspace_inner(&req);
+        Box::pin(async move { res })
+    }
+
+    fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        let res = self.0.rename_workspace_inner(&workspace_id, &name);
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace(&self, workspace_id: String) -> BoxFuture<Result<()>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.close_workspace_inner(workspace_id).await })
+    }
+
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
         let guard = lock_unpoisoned(&self.0.state);
         let mut list: Vec<TabDto> = guard.tabs.values().map(TabEntry::snapshot_dto).collect();
@@ -857,6 +1041,11 @@ impl MuxBackend for MuxBackendHandle {
     fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>> {
         let this = Arc::clone(&self.0);
         Box::pin(async move { this.create_tab_inner(req).await })
+    }
+
+    fn rename_tab(&self, tab_id: String, title: String) -> BoxFuture<Result<TabDto>> {
+        let res = self.0.rename_tab_inner(&tab_id, &title);
+        Box::pin(async move { res })
     }
 
     fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
@@ -1163,18 +1352,165 @@ async fn wait_for_tab_ready(mgr: &MuxManager, tab_id: &str) {
     }
 }
 
-fn default_tab_title(explicit: Option<&str>, cwd: &Path, is_conductor: bool) -> String {
+struct InitialTabDtoSpec<'a> {
+    tab_id: &'a str,
+    index: usize,
+    workspace_id: Option<String>,
+    title: Option<&'a str>,
+    driver: AgentDriverKind,
+    cwd: &'a Path,
+    pane_id: &'a str,
+    is_conductor: bool,
+    model: Option<String>,
+    cols: u16,
+    rows: u16,
+}
+
+fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
+    let now = now_unix_ms();
+    TabDto {
+        id: spec.tab_id.to_owned(),
+        index: spec.index,
+        workspace_id: spec.workspace_id,
+        title: default_tab_title(spec.title, spec.driver, spec.is_conductor),
+        driver: spec.driver,
+        cwd: spec.cwd.to_string_lossy().into_owned(),
+        pane_id: spec.pane_id.to_owned(),
+        is_conductor: spec.is_conductor,
+        status: TabStatus::Starting,
+        model: spec.model,
+        cli_session_id: None,
+        transcript_path: None,
+        last_message: None,
+        chat_history: Vec::new(),
+        cols: spec.cols,
+        rows: spec.rows,
+        created_at_ms: now,
+        updated_at_ms: now,
+        exit_code: None,
+        subagents: Vec::new(),
+    }
+}
+
+fn default_tab_title(
+    explicit: Option<&str>,
+    driver: AgentDriverKind,
+    is_conductor: bool,
+) -> String {
     if let Some(title) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return title.to_owned();
     }
     if is_conductor {
         return "Дирижёр".to_owned();
     }
+    driver.as_str().to_owned()
+}
+
+fn default_workspace_name(cwd: &Path) -> String {
     cwd.file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("tab")
+        .unwrap_or("workspace")
         .to_owned()
+}
+
+fn allocate_workspace_locked(
+    state: &mut MuxState,
+    cwd: &Path,
+    explicit_name: Option<&str>,
+) -> WorkspaceDto {
+    let index = state.next_workspace_index;
+    state.next_workspace_index = index.saturating_add(1);
+    let id = format!("ws_{index}");
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| default_workspace_name(cwd), ToOwned::to_owned);
+    let now = now_unix_ms();
+    let dto = WorkspaceDto {
+        id: id.clone(),
+        index,
+        name,
+        cwd: cwd.to_string_lossy().into_owned(),
+        git_branch: detect_git_branch(cwd),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    state.workspaces.insert(id, dto.clone());
+    dto
+}
+
+fn normalize_cwd_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+/// Detect the current git branch (or 7-char detached HEAD sha) by reading `.git/HEAD` directly
+/// without spawning a `git` subprocess.
+fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let head_path = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            resolve_gitdir_head(dir, &dot_git)
+        } else {
+            None
+        };
+        if let Some(head) = head_path
+            && let Ok(content) = std::fs::read_to_string(head)
+        {
+            return parse_git_head(&content);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_gitdir_head(repo_dir: &Path, dot_git_file: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(dot_git_file).ok()?;
+    let gitdir = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if gitdir.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(gitdir);
+    let full = if path.is_absolute() {
+        path
+    } else {
+        repo_dir.join(path)
+    };
+    Some(full.join("HEAD"))
+}
+
+fn parse_git_head(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+        let r = ref_name.trim();
+        return (!r.is_empty()).then(|| r.to_owned());
+    }
+    if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(trimmed.chars().take(7).collect());
+    }
+    None
 }
 
 struct SubagentSlot {
@@ -1347,6 +1683,7 @@ fn is_screen_interactive_ready(driver: AgentDriverKind, screen: &str) -> bool {
             screen.contains("new session")
                 || (screen.contains("hrn") && (screen.contains("❯") || screen.contains("> ")))
         }
+        AgentDriverKind::Shell => !screen.trim().is_empty(),
     }
 }
 
@@ -1389,5 +1726,56 @@ mod tests {
             AgentDriverKind::Hrn,
             "hrn v0.1.0\nnew session\n> \n"
         ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Shell,
+            "PS C:\\Users\\Anek> "
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Shell,
+            "   \n"
+        ));
+    }
+
+    #[test]
+    fn parse_git_head_extracts_branch_and_detached_sha() {
+        assert_eq!(
+            parse_git_head("ref: refs/heads/feat/hrn-mux\n").as_deref(),
+            Some("feat/hrn-mux")
+        );
+        assert_eq!(
+            parse_git_head("810e9c61234567890abcdef1234567890abcdef1\n").as_deref(),
+            Some("810e9c6")
+        );
+        assert_eq!(parse_git_head("   "), None);
+    }
+
+    #[test]
+    fn detect_git_branch_reads_standard_and_worktree_git_dirs() {
+        let base = std::env::temp_dir().join(format!("hrn-mux-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let nested = repo.join("crates").join("sub");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n")
+            .expect("write HEAD");
+        assert_eq!(detect_git_branch(&nested).as_deref(), Some("main"));
+
+        let wt_git = base.join("wt-git");
+        let wt_dir = base.join("wt");
+        std::fs::create_dir_all(&wt_git).expect("mkdir wt_git");
+        std::fs::create_dir_all(&wt_dir).expect("mkdir wt");
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/workspaces\n")
+            .expect("write wt HEAD");
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .expect("write .git file");
+        assert_eq!(
+            detect_git_branch(&wt_dir).as_deref(),
+            Some("feat/workspaces")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

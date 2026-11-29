@@ -255,23 +255,32 @@ pub(crate) enum CompletionShell {
 /// `hrn mux <command>`: control the multi-agent `ConPTY` multiplexer daemon.
 #[derive(Debug, Subcommand)]
 pub(crate) enum MuxCommand {
+    /// Manage project workspaces that group terminals and agent tabs.
+    #[command(visible_alias = "workspace")]
+    Ws {
+        #[command(subcommand)]
+        command: MuxWorkspaceCommand,
+    },
     /// List active top-level mux tabs and their subagent counts.
     Ls {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Spawn a new top-level agent tab (`claude`, `codex`, `agy`, or `hrn`).
+    /// Spawn a new top-level tab (`claude`, `codex`, `agy`, `hrn`, or `shell`).
     New {
-        /// Optional positional agent driver alias (`claude`, `codex`, `agy`, `hrn`).
+        /// Optional positional driver alias (`claude`, `codex`, `agy`, `hrn`, `shell`).
         #[arg(value_name = "DRIVER")]
         driver_pos: Option<String>,
-        /// Agent driver (`claude`, `codex`, `agy`, `hrn`).
+        /// Driver (`claude`, `codex`, `agy`, `hrn`, `shell`).
         #[arg(long)]
         driver: Option<String>,
-        /// Working directory for the tab (default: current directory).
+        /// Working directory for the tab (default: workspace dir or current directory).
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
+        /// Target workspace id, index, or name (default: match/create by `cwd`).
+        #[arg(long, value_name = "WS")]
+        workspace: Option<String>,
         /// Optional tab title.
         #[arg(long)]
         title: Option<String>,
@@ -284,6 +293,13 @@ pub(crate) enum MuxCommand {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Rename an existing tab (`1`, `tab_1`, or title).
+    Rename {
+        /// Tab index, id, `conductor`, or unique prefix.
+        tab: String,
+        /// New tab title.
+        title: String,
     },
     /// Send a prompt to an existing tab (`#0`/`conductor`, `1`, `tab_1`, or title).
     Send {
@@ -325,6 +341,41 @@ pub(crate) enum MuxCommand {
     },
     /// Gracefully shut down the local `hrn` daemon and all active tabs.
     Stop,
+}
+
+/// `hrn mux ws <command>`: create, list, rename, and close project workspaces.
+#[derive(Debug, Subcommand)]
+pub(crate) enum MuxWorkspaceCommand {
+    /// List workspaces, their git branch, and active tab counts.
+    Ls {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new workspace bound to a directory (default: current directory).
+    New {
+        /// Directory for the workspace (default: current directory).
+        #[arg(value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Display name for the workspace (default: directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an existing workspace.
+    Rename {
+        /// Workspace index, id (`ws_1`), or unique name.
+        workspace: String,
+        /// New display name.
+        name: String,
+    },
+    /// Close a workspace and terminate all of its tabs.
+    Close {
+        /// Workspace index, id (`ws_1`), or unique name.
+        workspace: String,
+    },
 }
 
 /// `hrn sub <command>`: flat (`depth = 1`) leaf subagents scoped horizontally to the calling tab.

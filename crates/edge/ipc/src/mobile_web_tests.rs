@@ -645,6 +645,7 @@ impl MockMuxBackend {
         let tab = TabDto {
             id: "tab_1".to_owned(),
             index: 1,
+            workspace_id: None,
             pane_id: "pane_1".to_owned(),
             driver: AgentDriverKind::Claude,
             title: "backend".to_owned(),
@@ -706,6 +707,7 @@ impl MuxBackend for MockMuxBackend {
         let tab = TabDto {
             id: format!("tab_{idx}"),
             index: idx,
+            workspace_id: req.workspace_id,
             pane_id: format!("pane_{idx}"),
             driver: req.driver,
             title: req.title.unwrap_or_else(|| format!("tab-{idx}")),

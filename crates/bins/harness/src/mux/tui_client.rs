@@ -6,7 +6,10 @@
 
 use crate::term::out;
 use hrn_edge_http::WsEvent;
-use hrn_edge_ipc::{CreateTabRequest, IpcClient, PtyWsControl, SubResultDto, TabDto};
+use hrn_edge_ipc::{
+    CreateTabRequest, CreateWorkspaceRequest, IpcClient, PtyWsControl, SubResultDto, TabDto,
+    WorkspaceDto,
+};
 use hrn_kernel::{HrnError, Result};
 use hrn_tui::{MuxExitAction, MuxTuiOptions, MuxUiBackend, MuxUiUpdate, run_mux_tui};
 use std::path::PathBuf;
@@ -74,6 +77,37 @@ impl Drop for IpcMuxUiBackend {
 }
 
 impl MuxUiBackend for IpcMuxUiBackend {
+    fn list_workspaces(&self) -> std::result::Result<Vec<WorkspaceDto>, String> {
+        self.rt
+            .block_on(self.client.list_workspaces())
+            .map_err(|e| e.to_string())
+    }
+
+    fn create_workspace(
+        &self,
+        req: CreateWorkspaceRequest,
+    ) -> std::result::Result<WorkspaceDto, String> {
+        self.rt
+            .block_on(self.client.create_workspace(&req))
+            .map_err(|e| e.to_string())
+    }
+
+    fn rename_workspace(
+        &self,
+        workspace_id: &str,
+        name: String,
+    ) -> std::result::Result<WorkspaceDto, String> {
+        self.rt
+            .block_on(self.client.rename_workspace(workspace_id, name))
+            .map_err(|e| e.to_string())
+    }
+
+    fn close_workspace(&self, workspace_id: &str) -> std::result::Result<(), String> {
+        self.rt
+            .block_on(self.client.close_workspace(workspace_id))
+            .map_err(|e| e.to_string())
+    }
+
     fn list_tabs(&self) -> std::result::Result<Vec<TabDto>, String> {
         self.rt
             .block_on(self.client.list_tabs())
@@ -83,6 +117,12 @@ impl MuxUiBackend for IpcMuxUiBackend {
     fn create_tab(&self, req: CreateTabRequest) -> std::result::Result<TabDto, String> {
         self.rt
             .block_on(self.client.create_tab(&req))
+            .map_err(|e| e.to_string())
+    }
+
+    fn rename_tab(&self, tab_id: &str, title: String) -> std::result::Result<TabDto, String> {
+        self.rt
+            .block_on(self.client.rename_tab(tab_id, title))
             .map_err(|e| e.to_string())
     }
 
@@ -266,6 +306,13 @@ pub(crate) async fn run_mux_tui_client(client: IpcClient, default_cwd: PathBuf) 
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+            if let Ok(workspaces) = sse_client.list_workspaces().await
+                && sse_tx
+                    .send(MuxUiUpdate::WorkspacesSnapshot(workspaces))
+                    .is_err()
+            {
+                return;
+            }
             if let Ok(tabs) = sse_client.list_tabs().await
                 && sse_tx.send(MuxUiUpdate::TabsSnapshot(tabs)).is_err()
             {

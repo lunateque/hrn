@@ -9,11 +9,12 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
-    AgentDriverKind, ApproveRequest, CreateSessionRequest, CreateTabRequest, DaemonBackend,
-    DaemonEvent, DaemonServer, HookIngestBody, IpcClient, MuxBackend, MuxEvent, MuxEventEnvelope,
-    MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest, SendPromptRequest, SessionSummaryDto,
-    StartTurnRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabStatus, ct_eq, post_hook_sync,
+    AgentDriverKind, ApproveRequest, CreateSessionRequest, CreateTabRequest,
+    CreateWorkspaceRequest, DaemonBackend, DaemonEvent, DaemonServer, HookIngestBody, IpcClient,
+    MuxBackend, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
+    SendPromptRequest, SessionSummaryDto, StartTurnRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
+    TabStatus, WorkspaceDto, ct_eq, post_hook_sync,
 };
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::collections::HashMap;
@@ -61,6 +62,7 @@ struct MockMuxBackend {
     hooks_seen: Mutex<Vec<HookRecord>>,
     inputs_seen: Mutex<Vec<Vec<u8>>>,
     resizes_seen: Mutex<Vec<(u16, u16)>>,
+    workspaces: Mutex<Vec<WorkspaceDto>>,
     pty_tx: broadcast::Sender<Vec<u8>>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
 }
@@ -81,6 +83,7 @@ impl MockMuxBackend {
             hooks_seen: Mutex::new(Vec::new()),
             inputs_seen: Mutex::new(Vec::new()),
             resizes_seen: Mutex::new(Vec::new()),
+            workspaces: Mutex::new(Vec::new()),
             pty_tx,
             events_tx,
         }
@@ -90,6 +93,7 @@ impl MockMuxBackend {
         TabDto {
             id: id.to_owned(),
             index,
+            workspace_id: None,
             title: format!("Project {index}"),
             driver: AgentDriverKind::Hrn,
             cwd: ".".to_owned(),
@@ -112,6 +116,84 @@ impl MockMuxBackend {
 }
 
 impl MuxBackend for MockMuxBackend {
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        let list = self.workspaces.lock().unwrap().clone();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn create_workspace(&self, req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        let mut guard = self.workspaces.lock().unwrap();
+        let idx = guard.len() + 1;
+        let ws = WorkspaceDto {
+            id: format!("ws_{idx}"),
+            index: idx,
+            name: req.name.unwrap_or_else(|| format!("space-{idx}")),
+            cwd: req.cwd,
+            git_branch: Some("main".to_owned()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        guard.push(ws.clone());
+        drop(guard);
+        let _ = self.events_tx.send(MuxEventEnvelope {
+            seq: 10,
+            timestamp_ms: 10,
+            event: MuxEvent::WorkspaceCreated {
+                workspace: ws.clone(),
+            },
+        });
+        Box::pin(async move { Ok(ws) })
+    }
+
+    fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        let mut guard = self.workspaces.lock().unwrap();
+        let res = guard
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .map(|w| {
+                w.name = name;
+                w.clone()
+            })
+            .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")));
+        drop(guard);
+        if let Ok(ws) = &res {
+            let _ = self.events_tx.send(MuxEventEnvelope {
+                seq: 11,
+                timestamp_ms: 11,
+                event: MuxEvent::WorkspaceUpdated {
+                    workspace: ws.clone(),
+                },
+            });
+        }
+        Box::pin(async move { res })
+    }
+
+    fn close_workspace(&self, workspace_id: String) -> BoxFuture<Result<()>> {
+        let mut guard = self.workspaces.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|w| w.id != workspace_id);
+        let removed = guard.len() != before;
+        drop(guard);
+        if removed {
+            let _ = self.events_tx.send(MuxEventEnvelope {
+                seq: 12,
+                timestamp_ms: 12,
+                event: MuxEvent::WorkspaceClosed { workspace_id },
+            });
+            Box::pin(async { Ok(()) })
+        } else {
+            Box::pin(async move {
+                Err(HrnError::Store(format!(
+                    "unknown workspace `{workspace_id}`"
+                )))
+            })
+        }
+    }
+
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
         Box::pin(async {
             Ok(vec![
@@ -130,10 +212,25 @@ impl MuxBackend for MockMuxBackend {
         Box::pin(async move {
             let mut tab = Self::sample_tab("tab_3", 3);
             tab.driver = req.driver;
+            tab.workspace_id = req.workspace_id;
             let _ = tx.send(MuxEventEnvelope {
                 seq: 1,
                 timestamp_ms: 10,
                 event: MuxEvent::TabCreated { tab: tab.clone() },
+            });
+            Ok(tab)
+        })
+    }
+
+    fn rename_tab(&self, tab_id: String, title: String) -> BoxFuture<Result<TabDto>> {
+        let tx = self.events_tx.clone();
+        Box::pin(async move {
+            let mut tab = Self::sample_tab(&tab_id, 1);
+            tab.title = title;
+            let _ = tx.send(MuxEventEnvelope {
+                seq: 13,
+                timestamp_ms: 13,
+                event: MuxEvent::TabUpdated { tab: tab.clone() },
             });
             Ok(tab)
         })
@@ -408,5 +505,100 @@ async fn mux_hooks_horizontal_isolation_and_binary_pty_ws_roundtrip() {
         .await
         .expect("shutdown signal");
     assert!(*shutdown_rx.borrow());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mux_workspaces_and_rename_http_and_sse_roundtrip() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = DaemonServer::bind_with_mux(
+        listen,
+        "admin-secret".to_owned(),
+        "host-fp".to_owned(),
+        Arc::new(DummyDaemonBackend),
+        Some(Arc::clone(&mux) as Arc<dyn MuxBackend>),
+    )
+    .await
+    .expect("bind daemon with mux");
+    let addr = handle.addr();
+
+    let admin = IpcClient::new(addr, "admin-secret".to_owned(), Some("host-fp".to_owned()))
+        .expect("admin client");
+    let tab1_client = IpcClient::new(addr, "tab-tok-1".to_owned(), None).expect("tab client");
+
+    // Tab-scoped bearer cannot access admin workspace routes.
+    assert!(matches!(
+        tab1_client.list_workspaces().await.expect_err("denied"),
+        HrnError::Auth(_)
+    ));
+
+    let mut sse = admin
+        .subscribe_mux_events()
+        .await
+        .expect("subscribe mux SSE");
+
+    // Create -> list -> rename -> close workspace + rename tab.
+    let ws = admin
+        .create_workspace(&CreateWorkspaceRequest {
+            cwd: "/proj/harness".to_owned(),
+            name: Some("harness".to_owned()),
+        })
+        .await
+        .expect("create workspace");
+    assert_eq!(ws.id, "ws_1");
+    assert_eq!(ws.name, "harness");
+    let ev1 = tokio::time::timeout(Duration::from_secs(5), sse.next_event())
+        .await
+        .expect("ws created timeout")
+        .expect("ws created ok")
+        .expect("ws created event");
+    assert!(matches!(ev1.event, MuxEvent::WorkspaceCreated { .. }));
+
+    let spaces = admin.list_workspaces().await.expect("list workspaces");
+    assert_eq!(spaces.len(), 1);
+
+    let renamed = admin
+        .rename_workspace(&ws.id, "harness-core".to_owned())
+        .await
+        .expect("rename workspace");
+    assert_eq!(renamed.name, "harness-core");
+    let ev2 = tokio::time::timeout(Duration::from_secs(5), sse.next_event())
+        .await
+        .expect("ws updated timeout")
+        .expect("ws updated ok")
+        .expect("ws updated event");
+    assert!(matches!(ev2.event, MuxEvent::WorkspaceUpdated { .. }));
+
+    let renamed_tab = admin
+        .rename_tab("tab_1", "dev-shell".to_owned())
+        .await
+        .expect("rename tab");
+    assert_eq!(renamed_tab.title, "dev-shell");
+    let ev3 = tokio::time::timeout(Duration::from_secs(5), sse.next_event())
+        .await
+        .expect("tab updated timeout")
+        .expect("tab updated ok")
+        .expect("tab updated event");
+    assert!(matches!(ev3.event, MuxEvent::TabUpdated { .. }));
+
+    admin
+        .close_workspace(&ws.id)
+        .await
+        .expect("close workspace");
+    let ev4 = tokio::time::timeout(Duration::from_secs(5), sse.next_event())
+        .await
+        .expect("ws closed timeout")
+        .expect("ws closed ok")
+        .expect("ws closed event");
+    assert!(matches!(ev4.event, MuxEvent::WorkspaceClosed { .. }));
+    assert!(
+        admin
+            .list_workspaces()
+            .await
+            .expect("list empty")
+            .is_empty()
+    );
+
     handle.shutdown().await;
 }

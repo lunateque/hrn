@@ -4,9 +4,10 @@
 use crate::auth::ct_eq;
 use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
-    CreateTabRequest, MuxEventEnvelope, PaneSnapshotDto, PtyInputRequest, PtyResizeRequest,
-    PtyWsControl, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, TabDto,
+    CreateTabRequest, CreateWorkspaceRequest, MuxEventEnvelope, PaneSnapshotDto, PtyInputRequest,
+    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, SendPromptRequest,
+    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto,
+    WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -118,6 +119,50 @@ impl IpcClient {
             .request_json(Method::POST, "/v1/shutdown", Option::<&()>::None)
             .await?;
         Ok(())
+    }
+
+    /// List all `hrn-mux` workspaces (`GET /v1/mux/workspaces`).
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceDto>> {
+        self.request_json(Method::GET, "/v1/mux/workspaces", Option::<&()>::None)
+            .await
+    }
+
+    /// Create a new `hrn-mux` workspace (`POST /v1/mux/workspaces`).
+    pub async fn create_workspace(&self, req: &CreateWorkspaceRequest) -> Result<WorkspaceDto> {
+        self.request_json(Method::POST, "/v1/mux/workspaces", Some(req))
+            .await
+    }
+
+    /// Rename an existing workspace (`POST /v1/mux/workspaces/{id}/rename`).
+    pub async fn rename_workspace(&self, workspace_id: &str, name: String) -> Result<WorkspaceDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/mux/workspaces/{workspace_id}/rename"),
+            Some(&RenameWorkspaceRequest { name }),
+        )
+        .await
+    }
+
+    /// Close a workspace and all its tabs (`POST /v1/mux/workspaces/{id}/close`).
+    pub async fn close_workspace(&self, workspace_id: &str) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/workspaces/{workspace_id}/close"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Rename an existing tab (`POST /v1/mux/tabs/{id}/rename`).
+    pub async fn rename_tab(&self, tab_id: &str, title: String) -> Result<TabDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/rename"),
+            Some(&RenameTabRequest { title }),
+        )
+        .await
     }
 
     /// List all active `hrn-mux` tabs (`GET /v1/mux/tabs`).

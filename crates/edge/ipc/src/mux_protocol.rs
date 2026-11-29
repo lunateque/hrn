@@ -7,7 +7,7 @@ use std::fmt;
 use std::str::FromStr;
 use tokio::sync::broadcast;
 
-/// Supported native agent CLI drivers managed by `hrn-mux`.
+/// Supported native CLI drivers managed by `hrn-mux` (AI coding agents + plain interactive shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentDriverKind {
@@ -19,6 +19,8 @@ pub enum AgentDriverKind {
     Agy,
     /// `hrn` interactive TUI (`hrn chat`) or in-process `NativeLoop`.
     Hrn,
+    /// Plain interactive OS shell (`pwsh` / `powershell` / `$SHELL`) inside a workspace.
+    Shell,
 }
 
 impl AgentDriverKind {
@@ -30,6 +32,7 @@ impl AgentDriverKind {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::Hrn => "hrn",
+            Self::Shell => "shell",
         }
     }
 
@@ -41,13 +44,14 @@ impl AgentDriverKind {
             Self::Codex => "CODEX",
             Self::Agy => "AGY",
             Self::Hrn => "HRN",
+            Self::Shell => "SH",
         }
     }
 
     /// All supported drivers in standard picker order.
     #[must_use]
-    pub const fn all() -> [Self; 4] {
-        [Self::Claude, Self::Codex, Self::Agy, Self::Hrn]
+    pub const fn all() -> [Self; 5] {
+        [Self::Claude, Self::Codex, Self::Agy, Self::Hrn, Self::Shell]
     }
 }
 
@@ -66,11 +70,58 @@ impl FromStr for AgentDriverKind {
             "codex" => Ok(Self::Codex),
             "agy" | "antigravity" => Ok(Self::Agy),
             "hrn" | "harness" | "local" | "native" => Ok(Self::Hrn),
+            "shell" | "sh" | "term" | "terminal" | "pwsh" | "powershell" | "bash" => {
+                Ok(Self::Shell)
+            }
             other => Err(format!(
-                "unknown driver `{other}` (expected one of: claude, codex, agy, hrn)"
+                "unknown driver `{other}` (expected one of: claude, codex, agy, hrn, shell)"
             )),
         }
     }
+}
+
+/// Top-level Herdr-style workspace grouping project terminals and AI agent tabs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDto {
+    /// Stable workspace identifier (`ws_1`, `ws_2`, ...).
+    pub id: String,
+    /// Numeric display index (`1..`).
+    pub index: usize,
+    /// Human-readable workspace name (defaults to directory basename).
+    pub name: String,
+    /// Root working directory of the workspace.
+    pub cwd: String,
+    /// Detected git branch name if `cwd` resides inside a git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Last update timestamp in Unix milliseconds.
+    pub updated_at_ms: u64,
+}
+
+/// Request body for `POST /v1/mux/workspaces`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    /// Working directory path for the new workspace.
+    pub cwd: String,
+    /// Optional explicit workspace name (defaults to directory basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Request body for `POST /v1/mux/workspaces/{id}/rename`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameWorkspaceRequest {
+    /// New workspace display name.
+    pub name: String,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/rename`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameTabRequest {
+    /// New tab display title.
+    pub title: String,
 }
 
 /// Lifecycle state of a top-level `hrn-mux` tab.
@@ -187,6 +238,9 @@ pub struct TabDto {
     pub id: String,
     /// Numeric display slot (`0` for Conductor, `1..` for isolated project tabs).
     pub index: usize,
+    /// Owning workspace identifier (`ws_1`, ...) for project tabs (`None` for Conductor `#0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Human-readable tab title.
     pub title: String,
     /// CLI driver backing this tab's main `ConPTY`.
@@ -238,6 +292,9 @@ pub struct CreateTabRequest {
     pub driver: AgentDriverKind,
     /// Working directory path.
     pub cwd: String,
+    /// Optional target workspace identifier (auto-matched/created from `cwd` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Optional explicit tab title (defaults to directory basename or `"Conductor"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -423,6 +480,21 @@ pub enum PtyWsControl {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MuxEvent {
+    /// A new workspace was created.
+    WorkspaceCreated {
+        /// Full snapshot of the created workspace.
+        workspace: WorkspaceDto,
+    },
+    /// An existing workspace was renamed or updated.
+    WorkspaceUpdated {
+        /// Updated workspace snapshot.
+        workspace: WorkspaceDto,
+    },
+    /// A workspace and its owned tabs were closed.
+    WorkspaceClosed {
+        /// Identifier of the closed workspace.
+        workspace_id: String,
+    },
     /// A new top-level tab was created.
     TabCreated {
         /// Full snapshot of the created tab.
@@ -493,6 +565,46 @@ pub struct MuxPtyAttachment {
 /// Backend port implemented by the `hrn` daemon's `MuxManager` to power `hrn-mux` HTTP, SSE,
 /// WebSocket PTY, hook ingestion, and horizontally-isolated subagent endpoints.
 pub trait MuxBackend: Send + Sync + 'static {
+    /// List all workspaces ordered by `index`.
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Create a new workspace rooted at `req.cwd`.
+    fn create_workspace(&self, _req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename an existing workspace.
+    fn rename_workspace(
+        &self,
+        _workspace_id: String,
+        _name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Close an existing workspace and all tabs belonging to it.
+    fn close_workspace(&self, _workspace_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "workspaces are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Rename an existing top-level tab.
+    fn rename_tab(&self, _tab_id: String, _title: String) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "tab rename is not supported by this backend".to_owned(),
+            ))
+        })
+    }
     /// List all active tabs ordered by `index` (Conductor `#0` first, then `1..N`).
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>>;
     /// Fetch a single tab snapshot by `tab_id`.

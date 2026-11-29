@@ -1,4 +1,4 @@
-//! Verified Windows 11 `ConPTY` launch drivers for `claude`, `codex`, `agy`, and `hrn`,
+//! Verified Windows 11 `ConPTY` launch drivers for `claude`, `codex`, `agy`, `hrn`, and `shell`,
 //! including refcounted multi-tab hook-file injection/restoration, bracketed-paste submission,
 //! `codex queue` Turn 2+ injection, and graceful exit sequences.
 
@@ -167,7 +167,7 @@ pub(crate) struct DriverLaunchSpec {
     pub(crate) cleanup_guards: Vec<CleanupGuard>,
 }
 
-/// Build the verified [`DriverLaunchSpec`] for a `claude`, `codex`, `agy`, or `hrn` pane.
+/// Build the verified [`DriverLaunchSpec`] for a `claude`, `codex`, `agy`, `hrn`, or `shell` pane.
 pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSpec> {
     let hrn_exe = resolve_hrn_binary()?;
     let env = build_common_env(ctx);
@@ -179,6 +179,7 @@ pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSp
         AgentDriverKind::Codex => build_codex_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
         AgentDriverKind::Agy => build_agy_spec(&hrn_exe, ctx)?,
         AgentDriverKind::Hrn => build_hrn_spec(&hrn_exe, ctx, &system_prompt, is_leaf),
+        AgentDriverKind::Shell => build_shell_spec(),
     };
 
     let mut pty_config = PtyPaneConfig::new(program, ctx.cwd.clone());
@@ -244,8 +245,9 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
         ),
         TabLaunchRole::Conductor { .. } => {
             "You are Tab #0 (Conductor / Дирижёр) inside `hrn-mux` with `HRN_HUB_ADMIN=1`. \
-             You can orchestrate all project tabs via `hrn mux`: \
-             `hrn mux ls`, `hrn mux new --driver <claude|codex|agy|hrn> --cwd <dir> [--title <name>]`, \
+             You can orchestrate workspaces and tabs via `hrn mux`: \
+             `hrn mux ws ls`, `hrn mux ws new <dir> [--name <name>]`, \
+             `hrn mux ls`, `hrn mux new --driver <claude|codex|agy|hrn|shell> --cwd <dir> [--workspace <ws>] [--title <name>]`, \
              `hrn mux send <tab_id> \"<prompt>\"`, `hrn mux screen <tab_id>`, `hrn mux close <tab_id>`. \
              You may also spawn your own flat leaf helpers via `hrn sub`."
                 .to_owned()
@@ -398,6 +400,43 @@ fn build_hrn_spec(
         ));
     }
     (hrn_exe.to_string_lossy().into_owned(), args, Vec::new())
+}
+
+fn build_shell_spec() -> (String, Vec<String>, Vec<CleanupGuard>) {
+    if let Ok(explicit) = std::env::var("HRN_SHELL_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return (explicit.trim().to_owned(), Vec::new(), Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pwsh) = resolve_on_path("pwsh.exe").or_else(|| resolve_on_path("pwsh")) {
+            return (
+                pwsh.to_string_lossy().into_owned(),
+                vec!["-NoLogo".to_owned()],
+                Vec::new(),
+            );
+        }
+        if let Some(ps) =
+            resolve_on_path("powershell.exe").or_else(|| resolve_on_path("powershell"))
+        {
+            return (
+                ps.to_string_lossy().into_owned(),
+                vec!["-NoLogo".to_owned()],
+                Vec::new(),
+            );
+        }
+        ("cmd.exe".to_owned(), Vec::new(), Vec::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        (shell, Vec::new(), Vec::new())
+    }
 }
 
 /// Resolve the currently running `hrn` executable path.
@@ -836,6 +875,10 @@ pub(crate) async fn submit_prompt_to_pane(
     use_codex_queue: bool,
     prompt: &str,
 ) -> Result<()> {
+    if driver == AgentDriverKind::Shell {
+        pane.write_input(prompt.as_bytes())?;
+        return pane.write_input(b"\r");
+    }
     if driver == AgentDriverKind::Codex
         && use_codex_queue
         && let Some(thread_id) = cli_session_id.filter(|s| !s.trim().is_empty())
@@ -880,6 +923,9 @@ pub(crate) async fn graceful_exit_pane(driver: AgentDriverKind, pane: &PtyPane) 
     match driver {
         AgentDriverKind::Claude | AgentDriverKind::Hrn => {
             let _ = pane.write_input(b"/exit\r");
+        }
+        AgentDriverKind::Shell => {
+            let _ = pane.write_input(b"exit\r");
         }
         AgentDriverKind::Agy => {
             let _ = pane.write_input(b"\x03");

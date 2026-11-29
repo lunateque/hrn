@@ -1,7 +1,7 @@
 //! End-to-end `ConPTY` integration tests for bare `hrn` fullscreen `hrn-mux`, CLI guards,
 //! daemon startup/shutdown lifecycle, and live external agent drivers (`claude`, `codex`, `agy`).
 
-use hrn_edge_ipc::{AgentDriverKind, IpcClient, TabDto, TabStatus, read_run_file};
+use hrn_edge_ipc::{AgentDriverKind, IpcClient, TabDto, TabStatus, WorkspaceDto, read_run_file};
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -312,23 +312,30 @@ async fn wait_for_file_gone(path: &Path, timeout: Duration) -> Result<(), String
 async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     let env = E2eEnv::hermetic("tui")?;
 
-    // 1. Launch bare `hrn` directly in a real 120x36 ConPTY — verifies auto-bootstrap + welcome UI.
+    // 1. Launch bare `hrn` directly in a real 120x36 ConPTY — verifies auto-bootstrap,
+    //    auto-created default workspace, and Herdr-style Catppuccin welcome UI.
     let tui = env.spawn_bare_tui(120, 36)?;
     wait_for_screen(&tui, Duration::from_secs(20), "welcome screen", |s| {
-        s.contains("hrn-mux") && s.contains("no active tabs")
+        s.contains("hrn-mux")
+            && s.contains("SPACES")
+            && s.contains("TERMINALS")
+            && s.contains("NAV")
     })
     .await?;
 
-    // 2. Open New Tab modal (`n`), cycle left from `[claude]` -> `[hrn]`, press Enter.
+    // 2. Press `t` to quick-spawn a native Shell terminal inside the auto-created workspace.
+    let (client, ws_id) = verify_quick_shell_and_workspace(&env, &tui).await?;
+
+    // 3. Open New Terminal / Agent modal (`n`), select `[hrn]` (shortcut `4`), press Enter.
     tui.write_input(b"n")
         .map_err(|e| format!("write `n`: {e}"))?;
     wait_for_screen(&tui, Duration::from_secs(5), "new tab modal", |s| {
-        s.contains("New Agent Tab") && s.contains("[claude]")
+        s.contains("New Terminal / Agent") && s.contains("[claude]") && s.contains("shell")
     })
     .await?;
 
-    tui.write_input(b"\x1b[D")
-        .map_err(|e| format!("write Left arrow: {e}"))?;
+    tui.write_input(b"4")
+        .map_err(|e| format!("write `4` for hrn driver: {e}"))?;
     wait_for_screen(&tui, Duration::from_secs(5), "hrn driver selected", |s| {
         s.contains("[hrn]")
     })
@@ -341,22 +348,22 @@ async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     })
     .await?;
 
-    // 3. Confirm tab #1 transitions `Starting -> Idle` via native HTTP MuxSink SessionStart hook.
-    let client = env.ipc_client()?;
+    // 4. Confirm tab #2 (`hrn`) joins the same workspace and reaches `Idle` via native MuxSink hook.
     let tabs = client
         .list_tabs()
         .await
-        .map_err(|e| format!("list_tabs after modal create: {e}"))?;
-    assert_eq!(tabs.len(), 1, "expected 1 created tab");
-    let first_tab = tabs
-        .first()
-        .ok_or_else(|| "missing tab #1".to_owned())?
+        .map_err(|e| format!("list_tabs after hrn modal create: {e}"))?;
+    assert_eq!(tabs.len(), 2, "expected 2 tabs in active workspace");
+    let hrn_tab = tabs
+        .iter()
+        .find(|t| t.driver == AgentDriverKind::Hrn)
+        .ok_or_else(|| "missing hrn tab #2".to_owned())?
         .clone();
-    assert_eq!(first_tab.index, 1);
-    assert_eq!(first_tab.driver, AgentDriverKind::Hrn);
+    assert_eq!(hrn_tab.index, 2);
+    assert_eq!(hrn_tab.workspace_id.as_deref(), Some(ws_id.as_str()));
     wait_for_tab_status(
         &client,
-        &first_tab.id,
+        &hrn_tab.id,
         Duration::from_secs(30),
         "hrn tab Idle",
         |t| t.status == TabStatus::Idle,
@@ -371,7 +378,7 @@ async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     )
     .await?;
 
-    // 4. Drive the embedded `hrn chat` PTY directly (`/help\r`) and verify output renders.
+    // 5. Drive the embedded `hrn chat` PTY directly (`/help\r`) and verify output renders.
     tui.write_input(b"/help\r")
         .map_err(|e| format!("write `/help` into attached PTY: {e}"))?;
     wait_for_screen(&tui, Duration::from_secs(10), "hrn /help output", |s| {
@@ -379,18 +386,89 @@ async fn bare_hrn_tui_conpty_full_lifecycle() -> Result<(), String> {
     })
     .await?;
 
-    // 5. Detach from Attached PTY back to Nav using F12 (universal non-layout shortcut).
+    // 6. Test Herdr/tmux `Ctrl+b` prefix right from Attached PTY, then detach via F12.
+    tui.write_input(b"\x02")
+        .map_err(|e| format!("write Ctrl+b prefix: {e}"))?;
+    wait_for_screen(&tui, Duration::from_secs(5), "Ctrl+b PREFIX pill", |s| {
+        s.contains("PREFIX")
+    })
+    .await?;
+    tui.write_input(b"[")
+        .map_err(|e| format!("write `[` to cycle prev tab: {e}"))?;
+    wait_for_screen(
+        &tui,
+        Duration::from_secs(5),
+        "switched to shell tab in PTY mode",
+        |s| s.contains("PTY") && !s.contains("PREFIX") && s.contains("[SH]"),
+    )
+    .await?;
     tui.write_input(b"\x1b[24~")
         .map_err(|e| format!("write F12 detach: {e}"))?;
     wait_for_screen(&tui, Duration::from_secs(5), "return to NAV via F12", |s| {
-        s.contains("NAV") && s.contains("[q] Detach")
+        s.contains("NAV") && s.contains("q detach")
     })
     .await?;
 
-    // 6. Spawn Tab #0 Conductor via `0` hotkey, toggle sidebar, detach (`q`), reattach, and stop (`Q`+`y`).
+    // 7. Spawn Tab #0 Conductor via `0`, cycle Full->Compact->Hidden->Full sidebar, detach, reattach, and stop.
     verify_conductor_detach_reattach_and_stop(&env, &client, &tui).await?;
     diag("bare_hrn_tui_conpty_full_lifecycle PASSED");
     Ok(())
+}
+
+async fn verify_quick_shell_and_workspace(
+    env: &E2eEnv,
+    tui: &PtyPane,
+) -> Result<(IpcClient, String), String> {
+    tui.write_input(b"t")
+        .map_err(|e| format!("write `t` quick shell: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(15), "attached shell tab", |s| {
+        s.contains("PTY") && s.contains("[SH]")
+    })
+    .await?;
+
+    let client = env.ipc_client()?;
+    let workspaces = client
+        .list_workspaces()
+        .await
+        .map_err(|e| format!("list_workspaces after shell create: {e}"))?;
+    assert_eq!(workspaces.len(), 1, "expected 1 auto-created workspace");
+    let ws_id = workspaces
+        .first()
+        .ok_or_else(|| "missing auto-created workspace".to_owned())?
+        .id
+        .clone();
+
+    let tabs_after_shell = client
+        .list_tabs()
+        .await
+        .map_err(|e| format!("list_tabs after quick shell: {e}"))?;
+    assert_eq!(tabs_after_shell.len(), 1, "expected 1 created shell tab");
+    let shell_tab = tabs_after_shell
+        .first()
+        .ok_or_else(|| "missing shell tab #1".to_owned())?
+        .clone();
+    assert_eq!(shell_tab.index, 1);
+    assert_eq!(shell_tab.driver, AgentDriverKind::Shell);
+    assert_eq!(shell_tab.workspace_id.as_deref(), Some(ws_id.as_str()));
+    wait_for_tab_status(
+        &client,
+        &shell_tab.id,
+        Duration::from_secs(20),
+        "shell tab Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    tui.write_input(b"\x1b[24~")
+        .map_err(|e| format!("write F12 detach from shell: {e}"))?;
+    wait_for_screen(
+        tui,
+        Duration::from_secs(5),
+        "return to NAV from shell",
+        |s| s.contains("NAV") && s.contains("q detach"),
+    )
+    .await?;
+    Ok((client, ws_id))
 }
 
 async fn verify_conductor_detach_reattach_and_stop(
@@ -403,8 +481,8 @@ async fn verify_conductor_detach_reattach_and_stop(
     wait_for_screen(
         tui,
         Duration::from_secs(15),
-        "Conductor #0 in sidebar",
-        |s| s.contains("#0"),
+        "Conductor #0 active in tab bar",
+        |s| s.contains("★#0"),
     )
     .await?;
 
@@ -426,16 +504,23 @@ async fn verify_conductor_detach_reattach_and_stop(
     )
     .await?;
 
+    // Cycle sidebar: Full -> Compact -> Hidden -> Full.
     tui.write_input(b"b")
-        .map_err(|e| format!("toggle sidebar off: {e}"))?;
-    wait_for_screen(tui, Duration::from_secs(5), "sidebar hidden", |s| {
-        !s.contains('│')
+        .map_err(|e| format!("cycle sidebar to compact: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "sidebar compact", |s| {
+        !s.contains("SPACES") && s.contains('◈')
     })
     .await?;
     tui.write_input(b"b")
-        .map_err(|e| format!("toggle sidebar on: {e}"))?;
+        .map_err(|e| format!("cycle sidebar to hidden: {e}"))?;
+    wait_for_screen(tui, Duration::from_secs(5), "sidebar hidden", |s| {
+        !s.contains("SPACES") && !s.contains('◈')
+    })
+    .await?;
+    tui.write_input(b"b")
+        .map_err(|e| format!("cycle sidebar back to full: {e}"))?;
     wait_for_screen(tui, Duration::from_secs(5), "sidebar restored", |s| {
-        s.contains('│')
+        s.contains("SPACES") && s.contains("TERMINALS")
     })
     .await?;
 
@@ -455,14 +540,17 @@ async fn verify_conductor_detach_reattach_and_stop(
         .map_err(|e| format!("daemon should stay alive after `q`: {e}"))?;
     assert_eq!(
         kept.len(),
-        2,
-        "daemon should retain both #0 and #1 after `q`"
+        3,
+        "daemon should retain #0 Conductor, #1 Shell, and #2 hrn after `q`"
     );
 
     let tui2 = env.spawn_bare_tui(120, 36)?;
-    wait_for_screen(&tui2, Duration::from_secs(10), "reattach #0 and #1", |s| {
-        s.contains("#0") && s.contains("#1")
-    })
+    wait_for_screen(
+        &tui2,
+        Duration::from_secs(10),
+        "reattach workspaces and tabs",
+        |s| s.contains("SPACES") && s.contains("#0") && s.contains("[SH]") && s.contains("[HRN]"),
+    )
     .await?;
 
     tui2.write_input(b"Q")
@@ -583,7 +671,10 @@ async fn mux_cli_guards_sub_isolation_and_rollback_on_spawn_error() -> Result<()
         .map_err(|e| format!("admin sub_list: {e}"))?;
     assert!(subs.is_empty());
 
-    // 6. `hrn mux stop` synchronously waits until `run.json` is gone before returning.
+    // 6. Workspace CRUD + Shell tab + rename CLI roundtrip.
+    verify_workspace_and_rename_cli(&env, &admin_client).await?;
+
+    // 7. `hrn mux stop` synchronously waits until `run.json` is gone before returning.
     let stop_out = env.run_hrn_ok(&["mux", "stop"])?;
     assert!(
         stop_out.contains("stopped"),
@@ -595,6 +686,61 @@ async fn mux_cli_guards_sub_isolation_and_rollback_on_spawn_error() -> Result<()
     );
 
     diag("mux_cli_guards_sub_isolation_and_rollback_on_spawn_error PASSED");
+    Ok(())
+}
+
+async fn verify_workspace_and_rename_cli(
+    env: &E2eEnv,
+    admin_client: &IpcClient,
+) -> Result<(), String> {
+    let sub_ws_dir = env.work_dir.join("space-alpha");
+    std::fs::create_dir_all(&sub_ws_dir).map_err(|e| format!("create space-alpha dir: {e}"))?;
+    let sub_ws_str = sub_ws_dir.to_string_lossy().into_owned();
+    let ws_out = env.run_hrn_ok(&["mux", "ws", "new", &sub_ws_str, "--name", "alpha", "--json"])?;
+    let ws: WorkspaceDto =
+        serde_json::from_str(&ws_out).map_err(|e| format!("parse ws JSON `{ws_out}`: {e}"))?;
+    assert_eq!(ws.name, "alpha");
+
+    env.run_hrn_ok(&["mux", "ws", "rename", "alpha", "beta"])?;
+    let sh_out = env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "beta",
+        "--title",
+        "devsh",
+        "--json",
+    ])?;
+    let sh_tab: TabDto =
+        serde_json::from_str(&sh_out).map_err(|e| format!("parse shell tab `{sh_out}`: {e}"))?;
+    assert_eq!(sh_tab.driver, AgentDriverKind::Shell);
+    assert_eq!(sh_tab.workspace_id.as_deref(), Some(ws.id.as_str()));
+
+    env.run_hrn_ok(&["mux", "rename", "devsh", "devsh-v2"])?;
+    let updated_sh = admin_client
+        .get_tab(&sh_tab.id)
+        .await
+        .map_err(|e| format!("get_tab renamed shell: {e}"))?;
+    assert_eq!(updated_sh.title, "devsh-v2");
+
+    env.run_hrn_ok(&["mux", "ws", "close", "beta"])?;
+    let ws_after = admin_client
+        .list_workspaces()
+        .await
+        .map_err(|e| format!("list_workspaces after close: {e}"))?;
+    assert!(
+        ws_after.iter().all(|w| w.id != ws.id),
+        "closed workspace `beta` must be removed"
+    );
+    let tabs_after = admin_client
+        .list_tabs()
+        .await
+        .map_err(|e| format!("list_tabs after ws close: {e}"))?;
+    assert!(
+        tabs_after.iter().all(|t| t.id != sh_tab.id),
+        "closing workspace `beta` must close its child shell tab"
+    );
     Ok(())
 }
 

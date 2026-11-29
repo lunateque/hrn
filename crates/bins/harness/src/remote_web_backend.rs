@@ -7,11 +7,11 @@ use crate::mux::bootstrap::connect_or_start_daemon;
 use crate::session_hub::{SessionHub, TurnIoOptions, load_session_transcript, session_summary_dto};
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
-    CreateSessionRequest, CreateTabRequest, DaemonEvent, HookIngestBody, IpcClient,
-    MobileApproveRequest, MobileAskAnswerRequest, MobileHostInfo, MobileWebBackend, MuxBackend,
-    MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest, SendPromptRequest,
-    SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto,
+    CreateSessionRequest, CreateTabRequest, CreateWorkspaceRequest, DaemonEvent, HookIngestBody,
+    IpcClient, MobileApproveRequest, MobileAskAnswerRequest, MobileHostInfo, MobileWebBackend,
+    MuxBackend, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
+    SendPromptRequest, SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WorkspaceDto,
 };
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{BoxFuture, HrnError, Result, SessionStore};
@@ -185,6 +185,43 @@ impl IpcMuxProxy {
 }
 
 impl MuxBackend for IpcMuxProxy {
+    fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
+        let run_file_path = self.run_file_path.clone();
+        Box::pin(async move {
+            let Ok(client) = IpcClient::from_run_file(&run_file_path) else {
+                return Ok(Vec::new());
+            };
+            Ok(client.list_workspaces().await.unwrap_or_default())
+        })
+    }
+
+    fn create_workspace(&self, req: CreateWorkspaceRequest) -> BoxFuture<Result<WorkspaceDto>> {
+        let run_file_path = self.run_file_path.clone();
+        Box::pin(async move {
+            let client = connect_or_start_daemon(&run_file_path).await?;
+            client.create_workspace(&req).await
+        })
+    }
+
+    fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: String,
+    ) -> BoxFuture<Result<WorkspaceDto>> {
+        let client = self.client();
+        Box::pin(async move { client?.rename_workspace(&workspace_id, name).await })
+    }
+
+    fn close_workspace(&self, workspace_id: String) -> BoxFuture<Result<()>> {
+        let client = self.client();
+        Box::pin(async move { client?.close_workspace(&workspace_id).await })
+    }
+
+    fn rename_tab(&self, tab_id: String, title: String) -> BoxFuture<Result<TabDto>> {
+        let client = self.client();
+        Box::pin(async move { client?.rename_tab(&tab_id, title).await })
+    }
+
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
         let run_file_path = self.run_file_path.clone();
         Box::pin(async move {

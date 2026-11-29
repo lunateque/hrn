@@ -1,10 +1,12 @@
 //! Detached daemon auto-bootstrap, admin scope enforcement, and `hrn mux` CLI commands.
 
-use crate::cli::MuxCommand;
+use crate::cli::{MuxCommand, MuxWorkspaceCommand};
 use crate::sub_cmd::{is_leaf_subagent_env, parse_loopback_url_addr};
 use crate::term::out;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use hrn_edge_ipc::{AgentDriverKind, CreateTabRequest, IpcClient, TabDto};
+use hrn_edge_ipc::{
+    AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, TabDto, WorkspaceDto,
+};
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -290,6 +292,7 @@ async fn run_stop(run_file_path: &Path) -> Result<()> {
 
 async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
     match cmd {
+        MuxCommand::Ws { command } => run_workspace_subcommand(client, command).await?,
         MuxCommand::Ls { json } => {
             let tabs = client.list_tabs().await?;
             print_tabs(&tabs, json)?;
@@ -298,14 +301,36 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
             driver_pos,
             driver,
             cwd,
+            workspace,
             title,
             model,
             prompt,
             json,
         } => {
             let resolved_driver = driver.or(driver_pos).unwrap_or_else(|| "hrn".to_owned());
-            let tab = spawn_tab(client, &resolved_driver, cwd, title, model, prompt, false).await?;
+            let tab = spawn_tab(
+                client,
+                SpawnTabArgs {
+                    driver_raw: &resolved_driver,
+                    cwd,
+                    workspace,
+                    title,
+                    model,
+                    initial_prompt: prompt,
+                    is_conductor: false,
+                },
+            )
+            .await?;
             print_tab_created(&tab, json)?;
+        }
+        MuxCommand::Rename { tab, title } => {
+            let tabs = client.list_tabs().await?;
+            let resolved = resolve_tab_target(&tabs, &tab)?;
+            let updated = client.rename_tab(&resolved.id, title).await?;
+            out(&format!(
+                "renamed #{} ({}) -> {}\n",
+                updated.index, updated.id, updated.title
+            ));
         }
         MuxCommand::Conductor {
             driver,
@@ -316,12 +341,15 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
         } => {
             let tab = spawn_tab(
                 client,
-                &driver,
-                cwd,
-                Some("Дирижёр".to_owned()),
-                model,
-                prompt,
-                true,
+                SpawnTabArgs {
+                    driver_raw: &driver,
+                    cwd,
+                    workspace: None,
+                    title: Some("Дирижёр".to_owned()),
+                    model,
+                    initial_prompt: prompt,
+                    is_conductor: true,
+                },
             )
             .await?;
             print_tab_created(&tab, json)?;
@@ -335,26 +363,7 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
                 resolved.index, resolved.id
             ));
         }
-        MuxCommand::Screen { tab, ansi } => {
-            let tabs = client.list_tabs().await?;
-            let resolved = resolve_tab_target(&tabs, &tab)?;
-            let snap = client.pane_snapshot(&resolved.pane_id).await?;
-            if ansi {
-                let bytes = B64
-                    .decode(snap.state_ansi_base64.as_bytes())
-                    .map_err(|e| HrnError::Io(format!("decode pane ansi state: {e}")))?;
-                let text = String::from_utf8_lossy(&bytes);
-                out(&text);
-                if !text.ends_with('\n') {
-                    out("\n");
-                }
-            } else {
-                out(&snap.screen_text);
-                if !snap.screen_text.ends_with('\n') {
-                    out("\n");
-                }
-            }
-        }
+        MuxCommand::Screen { tab, ansi } => print_tab_screen(client, &tab, ansi).await?,
         MuxCommand::Close { tab } => {
             let tabs = client.list_tabs().await?;
             let resolved = resolve_tab_target(&tabs, &tab)?;
@@ -366,17 +375,97 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
     Ok(())
 }
 
-async fn spawn_tab(
-    client: &IpcClient,
-    driver_raw: &str,
+async fn print_tab_screen(client: &IpcClient, tab: &str, ansi: bool) -> Result<()> {
+    let tabs = client.list_tabs().await?;
+    let resolved = resolve_tab_target(&tabs, tab)?;
+    let snap = client.pane_snapshot(&resolved.pane_id).await?;
+    if ansi {
+        let bytes = B64
+            .decode(snap.state_ansi_base64.as_bytes())
+            .map_err(|e| HrnError::Io(format!("decode pane ansi state: {e}")))?;
+        let text = String::from_utf8_lossy(&bytes);
+        out(&text);
+        if !text.ends_with('\n') {
+            out("\n");
+        }
+    } else {
+        out(&snap.screen_text);
+        if !snap.screen_text.ends_with('\n') {
+            out("\n");
+        }
+    }
+    Ok(())
+}
+
+async fn run_workspace_subcommand(client: &IpcClient, cmd: MuxWorkspaceCommand) -> Result<()> {
+    match cmd {
+        MuxWorkspaceCommand::Ls { json } => {
+            let workspaces = client.list_workspaces().await?;
+            let tabs = client.list_tabs().await?;
+            print_workspaces(&workspaces, &tabs, json)?;
+        }
+        MuxWorkspaceCommand::New { cwd, name, json } => {
+            let dir = match cwd {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            let ws = client
+                .create_workspace(&CreateWorkspaceRequest {
+                    cwd: dir.to_string_lossy().into_owned(),
+                    name,
+                })
+                .await?;
+            if json {
+                out(&format!("{}\n", serde_json::to_string_pretty(&ws)?));
+            } else {
+                out(&format!(
+                    "created workspace #{} ({}) `{}` in {}\n",
+                    ws.index, ws.id, ws.name, ws.cwd
+                ));
+            }
+        }
+        MuxWorkspaceCommand::Rename { workspace, name } => {
+            let workspaces = client.list_workspaces().await?;
+            let target = resolve_workspace_target(&workspaces, &workspace)?;
+            let updated = client.rename_workspace(&target.id, name).await?;
+            out(&format!(
+                "renamed workspace #{} ({}) -> {}\n",
+                updated.index, updated.id, updated.name
+            ));
+        }
+        MuxWorkspaceCommand::Close { workspace } => {
+            let workspaces = client.list_workspaces().await?;
+            let target = resolve_workspace_target(&workspaces, &workspace)?;
+            client.close_workspace(&target.id).await?;
+            out(&format!(
+                "closed workspace #{} ({}) `{}`\n",
+                target.index, target.id, target.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct SpawnTabArgs<'a> {
+    driver_raw: &'a str,
     cwd: Option<PathBuf>,
+    workspace: Option<String>,
     title: Option<String>,
     model: Option<String>,
     initial_prompt: Option<String>,
     is_conductor: bool,
-) -> Result<TabDto> {
-    let driver: AgentDriverKind = driver_raw.parse().map_err(HrnError::Config)?;
-    let dir = match cwd {
+}
+
+async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto> {
+    let driver: AgentDriverKind = args.driver_raw.parse().map_err(HrnError::Config)?;
+    let (workspace_id, ws_cwd) = if let Some(selector) = args.workspace.as_deref() {
+        let workspaces = client.list_workspaces().await?;
+        let target = resolve_workspace_target(&workspaces, selector)?;
+        (Some(target.id.clone()), Some(PathBuf::from(&target.cwd)))
+    } else {
+        (None, None)
+    };
+    let dir = match args.cwd.or(ws_cwd) {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
@@ -384,14 +473,74 @@ async fn spawn_tab(
         .create_tab(&CreateTabRequest {
             driver,
             cwd: dir.to_string_lossy().into_owned(),
-            title,
-            model,
-            initial_prompt,
-            is_conductor,
+            workspace_id,
+            title: args.title,
+            model: args.model,
+            initial_prompt: args.initial_prompt,
+            is_conductor: args.is_conductor,
             cols: None,
             rows: None,
         })
         .await
+}
+
+fn print_workspaces(workspaces: &[WorkspaceDto], tabs: &[TabDto], json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(workspaces)?));
+        return Ok(());
+    }
+    if workspaces.is_empty() {
+        out("(no workspaces — use `hrn mux ws new [dir]`)\n");
+        return Ok(());
+    }
+    for ws in workspaces {
+        let tab_count = tabs
+            .iter()
+            .filter(|t| t.workspace_id.as_deref() == Some(ws.id.as_str()))
+            .count();
+        let branch = ws.git_branch.as_deref().unwrap_or("-");
+        out(&format!(
+            "#{}\t{}\t{}\tbranch={}\ttabs={}\t{}\n",
+            ws.index, ws.id, ws.name, branch, tab_count, ws.cwd
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a user-supplied workspace selector (`"1"`, `"#1"`, `"ws_1"`, or unique id/name prefix).
+pub(crate) fn resolve_workspace_target<'a>(
+    workspaces: &'a [WorkspaceDto],
+    selector: &str,
+) -> Result<&'a WorkspaceDto> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(HrnError::Config(
+            "workspace selector must not be empty".to_owned(),
+        ));
+    }
+    if let Some(exact) = workspaces.iter().find(|w| w.id == trimmed) {
+        return Ok(exact);
+    }
+    let idx_str = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if let Ok(index) = idx_str.parse::<usize>()
+        && let Some(by_idx) = workspaces.iter().find(|w| w.index == index)
+    {
+        return Ok(by_idx);
+    }
+    let matches: Vec<&WorkspaceDto> = workspaces
+        .iter()
+        .filter(|w| w.id.starts_with(trimmed) || w.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => Err(HrnError::Store(format!(
+            "no workspace matching `{trimmed}`"
+        ))),
+        _ => Err(HrnError::Config(format!(
+            "ambiguous workspace selector `{trimmed}` ({} matches)",
+            matches.len()
+        ))),
+    }
 }
 
 fn print_tabs(tabs: &[TabDto], json: bool) -> Result<()> {
@@ -400,7 +549,7 @@ fn print_tabs(tabs: &[TabDto], json: bool) -> Result<()> {
         return Ok(());
     }
     if tabs.is_empty() {
-        out("(no active mux tabs — use `hrn mux new --driver <claude|codex|agy|hrn>`)\n");
+        out("(no active mux tabs — use `hrn mux new --driver <claude|codex|agy|hrn|shell>`)\n");
         return Ok(());
     }
     for tab in tabs {
@@ -484,6 +633,7 @@ mod tests {
         TabDto {
             id: id.to_owned(),
             index,
+            workspace_id: None,
             pane_id: format!("pane_{id}"),
             driver: AgentDriverKind::Hrn,
             title: title.to_owned(),

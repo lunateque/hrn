@@ -34,10 +34,11 @@ pub use mobile_web::{
 pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
 pub use mux_client::{MuxEventStream, MuxPtyWsReader, MuxPtyWsStream, MuxPtyWsWriter};
 pub use mux_protocol::{
-    AgentDriverKind, ChatTurnEntry, CreateTabRequest, HookIngestBody, MuxBackend, MuxEvent,
-    MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest, PtyResizeRequest,
-    PtyWsControl, SendPromptRequest, SubBatchItem, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabStatus,
+    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
+    MuxBackend, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
+    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, SendPromptRequest,
+    SubBatchItem, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
+    SubagentStatus, SubagentTier, TabDto, TabStatus, WorkspaceDto,
 };
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,
