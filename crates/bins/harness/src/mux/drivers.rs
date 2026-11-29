@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 /// Mandatory delay between bracketed-paste end (`\x1b[201~`) and `\r` submission so interactive
 /// TUI input editors commit pasted text before evaluating Enter.
 pub(crate) const PASTE_ENTER_DELAY: Duration = Duration::from_millis(200);
-const CLAUDE_TRUST_ARROW_DELAY: Duration = Duration::from_millis(150);
+const CLAUDE_TRUST_SETTLE_DELAY: Duration = Duration::from_millis(350);
+const CLAUDE_TRUST_ARROW_DELAY: Duration = Duration::from_millis(250);
+const CLAUDE_TRUST_CONFIRM_DELAY: Duration = Duration::from_millis(150);
 const CLAUDE_TRUST_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const CLAUDE_TRUST_WATCH_TIMEOUT: Duration = Duration::from_secs(5);
+const CLAUDE_TRUST_WATCH_TIMEOUT: Duration = Duration::from_secs(12);
 const CODEX_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
 const HRN_MUX_HOOK_TAG: &str = "hrn-mux";
 
@@ -243,7 +245,7 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
         TabLaunchRole::Conductor { .. } => {
             "You are Tab #0 (Conductor / Дирижёр) inside `hrn-mux` with `HRN_HUB_ADMIN=1`. \
              You can orchestrate all project tabs via `hrn mux`: \
-             `hrn mux ls`, `hrn mux new <claude|codex|agy|hrn> --cwd <dir> [--title <name>]`, \
+             `hrn mux ls`, `hrn mux new --driver <claude|codex|agy|hrn> --cwd <dir> [--title <name>]`, \
              `hrn mux send <tab_id> \"<prompt>\"`, `hrn mux screen <tab_id>`, `hrn mux close <tab_id>`. \
              You may also spawn your own flat leaf helpers via `hrn sub`."
                 .to_owned()
@@ -354,7 +356,16 @@ fn build_agy_spec(
     let settings = serde_json::to_string(&json!({
         "trustedWorkspaces": [clean_path]
     }))?;
-    let args = vec!["--settings".to_owned(), settings];
+    let mut args = vec!["--settings".to_owned(), settings];
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
     Ok((agy_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
@@ -432,28 +443,37 @@ pub(crate) fn resolve_native_codex_binary() -> Result<String> {
     }
 }
 
+fn codex_windows_candidate_paths(appdata: &Path) -> Vec<PathBuf> {
+    let npm_openai = appdata.join("npm").join("node_modules").join("@openai");
+    let roots = [
+        npm_openai
+            .join("codex")
+            .join("node_modules")
+            .join("@openai"),
+        npm_openai,
+    ];
+    let mut out = Vec::with_capacity(8);
+    for root in roots {
+        for (pkg, triple) in [
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        ] {
+            let vendor = root.join(pkg).join("vendor").join(triple);
+            // `@openai/codex-win32-*` packages ship the native binary under `vendor/<triple>/bin/`
+            // (and older layouts used `vendor/<triple>/codex/`).
+            out.push(vendor.join("bin").join("codex.exe"));
+            out.push(vendor.join("codex").join("codex.exe"));
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn find_windows_native_codex() -> Option<PathBuf> {
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.trim().is_empty()
     {
-        let base = PathBuf::from(appdata.trim())
-            .join("npm")
-            .join("node_modules")
-            .join("@openai")
-            .join("codex")
-            .join("node_modules")
-            .join("@openai");
-        for (pkg, triple) in [
-            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
-            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
-        ] {
-            let candidate = base
-                .join(pkg)
-                .join("vendor")
-                .join(triple)
-                .join("codex")
-                .join("codex.exe");
+        for candidate in codex_windows_candidate_paths(Path::new(appdata.trim())) {
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -553,39 +573,37 @@ pub(crate) fn merge_codex_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) ->
     Ok(serde_json::to_vec_pretty(&root)?)
 }
 
-/// Merge `hrn-mux` hook entries into `.agents/hooks.json`, preserving any existing user hooks.
+/// Merge `hrn-mux` hook entries into `.agents/hooks.json` using the official Antigravity
+/// top-level named-hook schema (`{"hrn-mux": {"SessionStart": [...], ...}}`), preserving any
+/// existing user named hooks.
 pub(crate) fn merge_agy_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) -> Result<Vec<u8>> {
     let mut root: Value = existing
         .and_then(|b| serde_json::from_slice(b).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    if let Some(map) = root.as_object_mut()
-        && !map.get("hooks").is_some_and(Value::is_object)
-    {
-        map.insert("hooks".to_owned(), json!({}));
-    }
-    let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Some(map) = root.as_object_mut() else {
         return Err(HrnError::Internal(
             "agy hooks root is not an object".to_owned(),
         ));
     };
+    let mut mux_events = serde_json::Map::new();
     for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
         let cmd = format!(
             "{} hook-sink --driver agy --event {event}",
             quote_shell_arg(&hrn_exe.to_string_lossy())
         );
-        let entry = json!({
-            "hooks": [
+        mux_events.insert(
+            event.to_owned(),
+            json!([
                 {
                     "type": "command",
                     "command": cmd,
-                    "tag": HRN_MUX_HOOK_TAG,
                     "timeout": 5
                 }
-            ]
-        });
-        upsert_hook_array(hooks_obj, event, entry, HRN_MUX_HOOK_TAG);
+            ]),
+        );
     }
+    map.insert(HRN_MUX_HOOK_TAG.to_owned(), Value::Object(mux_events));
     Ok(serde_json::to_vec_pretty(&root)?)
 }
 
@@ -696,23 +714,112 @@ fn quote_shell_arg(raw: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Spawn the Claude workspace-trust confirmation watcher. Only fires `\x1b[B` + `\r` when BOTH
-/// `"Yes, I trust"` and `"No, exit"` appear on screen within 5 seconds of startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaudeTrustChoice {
+    /// Cursor is currently positioned on the `Yes, I trust...` option.
+    Yes,
+    /// Cursor is currently positioned on `No, exit`, with `Yes, I trust...` above or below it.
+    No { yes_is_below: bool },
+    /// Both lines are visible, but the active selection marker could not be conclusively read.
+    Ambiguous,
+}
+
+fn line_has_selection_cursor(line: &str, option_needle: &str) -> bool {
+    let Some(pos) = line.find(option_needle) else {
+        return false;
+    };
+    let prefix = line.get(..pos).unwrap_or_default();
+    prefix.contains('❯')
+        || prefix.contains('>')
+        || prefix.contains('▸')
+        || prefix.contains('›')
+        || prefix.contains('●')
+}
+
+fn parse_claude_trust_dialog(screen: &str) -> Option<ClaudeTrustChoice> {
+    let mut yes_line: Option<(usize, &str)> = None;
+    let mut no_line: Option<(usize, &str)> = None;
+    for (idx, line) in screen.lines().enumerate() {
+        if yes_line.is_none() && line.contains("Yes, I trust") {
+            yes_line = Some((idx, line));
+        }
+        if no_line.is_none() && line.contains("No, exit") {
+            no_line = Some((idx, line));
+        }
+    }
+    let (yes_idx, yes_text) = yes_line?;
+    let (no_idx, no_text) = no_line?;
+    let yes_sel = line_has_selection_cursor(yes_text, "Yes, I trust");
+    let no_sel = line_has_selection_cursor(no_text, "No, exit");
+    match (yes_sel, no_sel) {
+        (true, false) => Some(ClaudeTrustChoice::Yes),
+        (false, true) => Some(ClaudeTrustChoice::No {
+            yes_is_below: yes_idx > no_idx,
+        }),
+        _ => Some(ClaudeTrustChoice::Ambiguous),
+    }
+}
+
+/// Spawn the closed-loop Claude workspace-trust confirmation watcher.
+///
+/// Inspects the live `vt100` screen to locate the selection cursor (`❯`/`>`) on `"Yes, I trust"`
+/// vs `"No, exit"`, moves the cursor onto `"Yes, I trust"` when `"No, exit"` is selected, and
+/// NEVER sends `\r` until the screen confirms `"Yes, I trust"` is highlighted.
 pub(crate) fn spawn_claude_trust_watcher(pane: Arc<PtyPane>) {
     tokio::spawn(async move {
         let deadline = Instant::now() + CLAUDE_TRUST_WATCH_TIMEOUT;
+        let mut seen_dialog = false;
+        let mut nav_attempt: usize = 0;
         while Instant::now() < deadline {
             if !pane.is_alive() {
                 return;
             }
             let screen = pane.screen_text();
-            if screen.contains("Yes, I trust") && screen.contains("No, exit") {
-                let _ = pane.write_input(b"\x1b[B");
-                tokio::time::sleep(CLAUDE_TRUST_ARROW_DELAY).await;
-                let _ = pane.write_input(b"\r");
-                return;
+            match parse_claude_trust_dialog(&screen) {
+                None => {
+                    if seen_dialog {
+                        return;
+                    }
+                    tokio::time::sleep(CLAUDE_TRUST_POLL_INTERVAL).await;
+                }
+                Some(choice) => {
+                    if !seen_dialog {
+                        seen_dialog = true;
+                        // Give Ink's raw stdin listener time to mount after initial paint.
+                        tokio::time::sleep(CLAUDE_TRUST_SETTLE_DELAY).await;
+                        continue;
+                    }
+                    match choice {
+                        ClaudeTrustChoice::Yes => {
+                            tokio::time::sleep(CLAUDE_TRUST_CONFIRM_DELAY).await;
+                            if !pane.is_alive() {
+                                return;
+                            }
+                            if parse_claude_trust_dialog(&pane.screen_text())
+                                == Some(ClaudeTrustChoice::Yes)
+                            {
+                                let _ = pane.write_input(b"\r");
+                                tokio::time::sleep(CLAUDE_TRUST_SETTLE_DELAY).await;
+                            }
+                        }
+                        ClaudeTrustChoice::No { yes_is_below } => {
+                            let keys: [&[u8]; 4] = if yes_is_below {
+                                [b"\x1b[B", b"\x1bOB", b"j", b"2"]
+                            } else {
+                                [b"\x1b[A", b"\x1bOA", b"k", b"1"]
+                            };
+                            if let Some(seq) = keys.get(nav_attempt % keys.len()) {
+                                nav_attempt = nav_attempt.saturating_add(1);
+                                let _ = pane.write_input(seq);
+                            }
+                            tokio::time::sleep(CLAUDE_TRUST_ARROW_DELAY).await;
+                        }
+                        ClaudeTrustChoice::Ambiguous => {
+                            tokio::time::sleep(CLAUDE_TRUST_POLL_INTERVAL).await;
+                        }
+                    }
+                }
             }
-            tokio::time::sleep(CLAUDE_TRUST_POLL_INTERVAL).await;
         }
     });
 }
@@ -884,5 +991,85 @@ mod tests {
         assert!(!hooks_file.exists());
         assert!(!dir.join(".agents").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_hooks_json_uses_named_top_level_key_and_preserves_user_hooks() {
+        let existing = br#"{"user-guard":{"PreToolUse":[{"type":"command","command":"echo ok"}]}}"#;
+        let merged = merge_agy_hooks_json(Some(existing), Path::new(r"C:\bin\hrn.exe"))
+            .expect("merge agy hooks");
+        let parsed: Value = serde_json::from_slice(&merged).expect("json");
+        assert!(parsed.get("user-guard").is_some(), "must keep user hooks");
+        assert!(parsed.get("hooks").is_none(), "agy uses named root keys");
+        let mux = parsed
+            .get(HRN_MUX_HOOK_TAG)
+            .and_then(Value::as_object)
+            .expect("hrn-mux key");
+        for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            let handlers = mux.get(ev).and_then(Value::as_array).expect("event array");
+            assert_eq!(handlers.len(), 1);
+            assert_eq!(handlers[0]["type"], "command");
+            assert!(
+                handlers[0]["command"]
+                    .as_str()
+                    .expect("cmd")
+                    .contains("hook-sink --driver agy")
+            );
+        }
+    }
+
+    #[test]
+    fn codex_windows_candidates_check_bin_and_hoisted_layouts() {
+        let candidates = codex_windows_candidate_paths(Path::new(r"C:\Users\Anek\AppData\Roaming"));
+        let joined: Vec<String> = candidates
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\"))
+            .collect();
+        assert!(
+            joined[0].ends_with(
+                r"npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe"
+            ),
+            "expected vendor/<triple>/bin/codex.exe first, got {}",
+            joined[0]
+        );
+        assert!(joined.iter().any(|p| p.ends_with(
+            r"npm\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe"
+        )));
+    }
+
+    #[test]
+    fn parse_claude_trust_dialog_detects_cursor_on_no_or_yes() {
+        let no_first =
+            "Do you trust the files in this folder?\n\n ❯ No, exit\n   Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(no_first),
+            Some(ClaudeTrustChoice::No { yes_is_below: true })
+        );
+
+        let yes_moved =
+            "Do you trust the files in this folder?\n\n   No, exit\n ❯ Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(yes_moved),
+            Some(ClaudeTrustChoice::Yes)
+        );
+
+        let yes_above_no = "  1. Yes, I trust this folder\n❯ 2. No, exit\n";
+        assert_eq!(
+            parse_claude_trust_dialog(yes_above_no),
+            Some(ClaudeTrustChoice::No {
+                yes_is_below: false
+            })
+        );
+
+        let no_cursor = "  No, exit\n  Yes, I trust this folder\n";
+        assert_eq!(
+            parse_claude_trust_dialog(no_cursor),
+            Some(ClaudeTrustChoice::Ambiguous)
+        );
+
+        assert_eq!(
+            parse_claude_trust_dialog("Welcome to Claude Code\n❯ "),
+            None
+        );
     }
 }

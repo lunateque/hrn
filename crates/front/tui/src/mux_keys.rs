@@ -5,28 +5,42 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// Special shortcut intercepted while attached directly to a live PTY pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttachedShortcut {
-    /// `Ctrl+]` returns focus from live PTY input back to mux Navigation mode.
+    /// `F12`, `Alt+Esc`, or `Ctrl+]` (including Cyrillic `Ctrl+ъ`) returns focus to Navigation mode.
     DetachToNav,
     /// `Alt+0`..`Alt+9` switches directly to the corresponding tab index (or Conductor for `0`).
     SwitchTabIndex(usize),
+    /// `Alt+n` opens the New Tab modal directly from Attached mode.
+    NewTab,
+    /// `Alt+q` detaches the fullscreen TUI cleanly while keeping the daemon alive.
+    DetachTui,
 }
 
 /// Check whether `key` is a reserved multiplexer shortcut in Attached PTY mode.
 pub(crate) fn classify_attached_shortcut(key: KeyEvent) -> Option<AttachedShortcut> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    if ctrl && !alt && matches!(key.code, KeyCode::Char(']' | '\x1d')) {
+    if !ctrl && !alt && key.code == KeyCode::F(12) {
+        return Some(AttachedShortcut::DetachToNav);
+    }
+    if alt && !ctrl && key.code == KeyCode::Esc {
+        return Some(AttachedShortcut::DetachToNav);
+    }
+    if ctrl && !alt && matches!(key.code, KeyCode::Char(']' | '\x1d' | 'ъ' | 'Ъ')) {
         return Some(AttachedShortcut::DetachToNav);
     }
     if !ctrl && !alt && matches!(key.code, KeyCode::Char('\x1d')) {
         return Some(AttachedShortcut::DetachToNav);
     }
-    if alt
-        && !ctrl
-        && let KeyCode::Char(ch @ '0'..='9') = key.code
-    {
-        let idx = usize::from(u8::try_from(ch as u32 - '0' as u32).unwrap_or(0));
-        return Some(AttachedShortcut::SwitchTabIndex(idx));
+    if alt && !ctrl {
+        match key.code {
+            KeyCode::Char(ch @ '0'..='9') => {
+                let idx = usize::from(u8::try_from(ch as u32 - '0' as u32).unwrap_or(0));
+                return Some(AttachedShortcut::SwitchTabIndex(idx));
+            }
+            KeyCode::Char('n' | 'N' | 'т' | 'Т') => return Some(AttachedShortcut::NewTab),
+            KeyCode::Char('q' | 'Q' | 'й' | 'Й') => return Some(AttachedShortcut::DetachTui),
+            _ => {}
+        }
     }
     None
 }
@@ -179,6 +193,18 @@ mod tests {
             Some(AttachedShortcut::DetachToNav)
         );
         assert_eq!(
+            classify_attached_shortcut(key(KeyCode::F(12), KeyModifiers::NONE)),
+            Some(AttachedShortcut::DetachToNav)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Esc, KeyModifiers::ALT)),
+            Some(AttachedShortcut::DetachToNav)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('ъ'), KeyModifiers::CONTROL)),
+            Some(AttachedShortcut::DetachToNav)
+        );
+        assert_eq!(
             classify_attached_shortcut(key(KeyCode::Char('\x1d'), KeyModifiers::NONE)),
             Some(AttachedShortcut::DetachToNav)
         );
@@ -189,6 +215,14 @@ mod tests {
         assert_eq!(
             classify_attached_shortcut(key(KeyCode::Char('3'), KeyModifiers::ALT)),
             Some(AttachedShortcut::SwitchTabIndex(3))
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('n'), KeyModifiers::ALT)),
+            Some(AttachedShortcut::NewTab)
+        );
+        assert_eq!(
+            classify_attached_shortcut(key(KeyCode::Char('q'), KeyModifiers::ALT)),
+            Some(AttachedShortcut::DetachTui)
         );
         assert_eq!(
             classify_attached_shortcut(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),

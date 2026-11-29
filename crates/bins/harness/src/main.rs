@@ -413,6 +413,14 @@ fn run_async(cli: Cli) -> Result<ExitCode> {
     rt.block_on(dispatch(cli))
 }
 
+fn record_daemon_startup_error(msg: &str) {
+    if let Ok(path) = std::env::var("HRN_DAEMON_STARTUP_LOG")
+        && !path.trim().is_empty()
+    {
+        let _ = std::fs::write(&path, format!("{msg}\n"));
+    }
+}
+
 fn main() -> ExitCode {
     update::cleanup_stale_old_binaries();
     // Every descendant dies with hrn, however it ends (see `hrn_edge_proc::guard_process_tree`).
@@ -424,14 +432,18 @@ fn main() -> ExitCode {
     if let Err(err) =
         paths::init_active_profile(cli.profile.as_deref(), env_string("HRN_PROFILE").as_deref())
     {
-        term::err_line(&format!("error: {err}"));
+        let line = format!("error: {err}");
+        record_daemon_startup_error(&line);
+        term::err_line(&line);
         return ExitCode::FAILURE;
     }
     let result = dispatch_sync::run(&cli).unwrap_or_else(|| run_async(cli));
     match result {
         Ok(code) => code,
         Err(err) => {
-            term::err_line(&format!("error: {err}"));
+            let line = format!("error: {err}");
+            record_daemon_startup_error(&line);
+            term::err_line(&line);
             ExitCode::FAILURE
         }
     }

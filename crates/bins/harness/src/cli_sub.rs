@@ -263,9 +263,12 @@ pub(crate) enum MuxCommand {
     },
     /// Spawn a new top-level agent tab (`claude`, `codex`, `agy`, or `hrn`).
     New {
+        /// Optional positional agent driver alias (`claude`, `codex`, `agy`, `hrn`).
+        #[arg(value_name = "DRIVER")]
+        driver_pos: Option<String>,
         /// Agent driver (`claude`, `codex`, `agy`, `hrn`).
-        #[arg(long, default_value = "hrn")]
-        driver: String,
+        #[arg(long)]
+        driver: Option<String>,
         /// Working directory for the tab (default: current directory).
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,

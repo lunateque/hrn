@@ -72,8 +72,10 @@ pub(crate) struct ChatBackend {
     last: Arc<Mutex<Option<String>>>,
     /// Discovered `commands/*.md` slash commands for `cwd`.
     custom_commands: BTreeMap<String, CustomCommand>,
-    /// Startup records per configured MCP server, for `/mcp`.
-    pub(super) mcp_statuses: Vec<hrn_edge_mcp::McpServerStatus>,
+    /// Startup records per configured MCP server, for `/mcp` (populated asynchronously).
+    pub(super) mcp_statuses: Arc<Mutex<Vec<hrn_edge_mcp::McpServerStatus>>>,
+    /// Pending MCP tool set populated by background warmup so `hrn chat` opens immediately.
+    mcp_warmup: reload::McpWarmupSlot,
     /// Live config reload slot populated by the background file watcher.
     reload: reload::ReloadSlot,
     /// Active in-TUI OAuth/device-code login paste channel and cancel flag.

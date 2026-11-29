@@ -6,7 +6,7 @@ use crate::mux_keys::{
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hrn_edge_ipc::{
-    AgentDriverKind, CreateTabRequest, MuxEvent, SubResultDto, SubagentPaneDto, TabDto,
+    AgentDriverKind, CreateTabRequest, MuxEvent, SubResultDto, SubagentPaneDto, TabDto, TabStatus,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -215,8 +215,27 @@ impl MuxAppState {
     fn apply_mux_event(&mut self, event: MuxEvent, backend: &dyn MuxUiBackend) {
         match event {
             MuxEvent::TabCreated { tab } | MuxEvent::TabUpdated { tab } => {
+                let exited_notice = if matches!(tab.status, TabStatus::Exited | TabStatus::Error)
+                    && self.selected_tab().is_some_and(|sel| sel.id == tab.id)
+                {
+                    let code_info = tab
+                        .exit_code
+                        .map_or_else(String::new, |c| format!(" (code {c})"));
+                    Some(format!(
+                        "Tab #{} {} exited{code_info} — press [x] to close or [n] for new tab",
+                        tab.index, tab.title
+                    ))
+                } else {
+                    None
+                };
                 self.upsert_tab(tab);
                 self.sync_attachment(backend);
+                if let Some(notice) = exited_notice {
+                    if self.mode == MuxMode::Attached {
+                        self.mode = MuxMode::Nav;
+                    }
+                    self.status_notice = Some(notice);
+                }
             }
             MuxEvent::TabClosed { tab_id } => {
                 self.tabs.retain(|t| t.id != tab_id);
@@ -404,6 +423,13 @@ impl MuxAppState {
                 AttachedShortcut::SwitchTabIndex(idx) => {
                     self.jump_or_spawn_index(idx, backend);
                 }
+                AttachedShortcut::NewTab => {
+                    let cwd = self.default_cwd.to_string_lossy().into_owned();
+                    self.modal = Some(MuxModal::NewTab(NewTabForm::new(&cwd)));
+                }
+                AttachedShortcut::DetachTui => {
+                    self.exit_action = Some(MuxExitAction::Detached);
+                }
             }
             return;
         }
@@ -438,7 +464,15 @@ impl MuxAppState {
             KeyCode::PageDown => self.artifact_scroll = self.artifact_scroll.saturating_add(10),
             KeyCode::PageUp => self.artifact_scroll = self.artifact_scroll.saturating_sub(10),
             KeyCode::Enter | KeyCode::Char('i') => {
-                if self.active_pane_id.is_some() {
+                let tab_exited = self.selected_subagent().is_none()
+                    && self
+                        .selected_tab()
+                        .is_some_and(|t| matches!(t.status, TabStatus::Exited | TabStatus::Error));
+                if tab_exited {
+                    self.status_notice = Some(
+                        "Tab has exited — press [x] to close or [n] to create a new tab".to_owned(),
+                    );
+                } else if self.active_pane_id.is_some() {
                     self.mode = MuxMode::Attached;
                 } else {
                     self.status_notice =
@@ -868,5 +902,56 @@ mod tests {
             &backend,
         );
         assert_eq!(state.exit_action, Some(MuxExitAction::Detached));
+    }
+
+    #[test]
+    fn f12_detaches_and_exited_tab_returns_to_nav() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("."), 120, 36);
+        let t1 = sample_tab("tab_1", 1, AgentDriverKind::Claude, false);
+        state.apply_update(MuxUiUpdate::TabsSnapshot(vec![t1.clone()]), &backend);
+        state.handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            120,
+            36,
+            &backend,
+        );
+        assert_eq!(state.mode, MuxMode::Attached);
+
+        // F12 returns to Nav mode without relying on Ctrl+].
+        state.handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE)),
+            120,
+            36,
+            &backend,
+        );
+        assert_eq!(state.mode, MuxMode::Nav);
+
+        // Re-attach, then receive TabUpdated(Error) -> automatically exits Attached to Nav.
+        state.handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            120,
+            36,
+            &backend,
+        );
+        assert_eq!(state.mode, MuxMode::Attached);
+        let mut crashed = t1;
+        crashed.status = TabStatus::Error;
+        crashed.exit_code = Some(1);
+        state.apply_update(
+            MuxUiUpdate::MuxEvent(Box::new(hrn_edge_ipc::MuxEventEnvelope {
+                seq: 2,
+                timestamp_ms: 1,
+                event: MuxEvent::TabUpdated { tab: crashed },
+            })),
+            &backend,
+        );
+        assert_eq!(state.mode, MuxMode::Nav);
+        assert!(
+            state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("code 1"))
+        );
     }
 }

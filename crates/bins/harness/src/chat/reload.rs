@@ -6,9 +6,11 @@ use crate::config::Config;
 use crate::config_layers::{LayerInput, MergedConfig};
 use crate::config_watch::{LiveSettingsPort, spawn_watcher};
 use crate::term::err_line;
-use crate::wiring::{Background, build_runtime_with_mcp, build_runtime_with_tools, open_store};
+#[cfg(test)]
+use crate::wiring::build_runtime_with_mcp;
+use crate::wiring::{Background, build_runtime_with_tools, open_store};
 use hrn_edge_llm::resolve_alias;
-use hrn_edge_mcp::McpManager;
+use hrn_edge_mcp::{McpManager, McpServerStatus, McpToolSet};
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_harness::{SessionControl, discover_custom_commands};
 use hrn_kernel::{AgentEvent, AgentStatus, HrnError, Result, SessionStore};
@@ -79,6 +81,48 @@ impl ReloadSlot {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+    }
+}
+
+/// Pending MCP tool set populated asynchronously after `hrn chat` opens its TUI.
+#[derive(Clone, Default)]
+pub(super) struct McpWarmupSlot {
+    pending: Arc<Mutex<Option<McpToolSet>>>,
+}
+
+impl McpWarmupSlot {
+    pub(super) fn take(&self) -> Option<McpToolSet> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn store(&self, tools: McpToolSet) {
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tools);
+    }
+}
+
+/// Background MCP warmup handles owned by `reload::run` for clean shutdown on TUI exit.
+pub(super) struct ChatMcpWarmup {
+    task: tokio::task::JoinHandle<()>,
+    manager: Arc<tokio::sync::Mutex<Option<McpManager>>>,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+impl ChatMcpWarmup {
+    async fn shutdown(self) -> Vec<String> {
+        self.task.abort();
+        if let Some(manager) = self.manager.lock().await.take() {
+            manager.shutdown().await;
+        }
+        self.warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -214,27 +258,77 @@ impl ChatBackend {
         handle: Handle,
         settings_port: Option<Arc<LiveSettingsPort>>,
     ) -> Result<(Self, McpManager, Vec<String>)> {
-        Self::open_with_discovered(
+        let (mut backend, mut cfg_mut, sqlite) = Self::open_base(
             cfg,
             config_path,
             db_path,
-            cwd,
+            cwd.clone(),
             args,
             tx,
             handle,
             settings_port,
             Vec::new(),
-        )
-        .await
+        )?;
+        let (runtime, mcp_manager, warnings) =
+            build_runtime_with_mcp(&mut cfg_mut, sqlite, &cwd, &backend.background).await?;
+        backend.mcp_tools = mcp_manager.tool_set(cfg_mut.mcp_tool_budget);
+        *backend
+            .mcp_statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mcp_manager.statuses().to_vec();
+        backend.runtime = runtime;
+        backend.idle.sync_runtime(&backend.runtime);
+        backend.llm.clone_from(&cfg_mut.llm);
+        backend.model_names = crate::stats::names(&cfg_mut.llm);
+        backend.cfg = cfg_mut;
+        Ok((backend, mcp_manager, warnings))
     }
 
-    /// Opens a chat backend while seeding startup-discovered provider catalogs so they are visible
-    /// to alias resolution and survive subsequent live config reloads.
+    /// Opens a chat backend immediately (warming MCP servers asynchronously so slow/offline MCPs
+    /// never freeze TUI launch or `hrn-mux` tab readiness) while seeding startup-discovered
+    /// provider catalogs.
     #[expect(
         clippy::too_many_arguments,
         reason = "constructor wires runtime dependencies"
     )]
-    pub(crate) async fn open_with_discovered(
+    fn open_with_discovered(
+        cfg: &Config,
+        config_path: PathBuf,
+        db_path: &Path,
+        cwd: PathBuf,
+        args: &ChatArgs,
+        tx: UiSender,
+        handle: &Handle,
+        settings_port: Option<Arc<LiveSettingsPort>>,
+        discovered: Vec<hrn_edge_llm::Catalog>,
+    ) -> Result<(Self, ChatMcpWarmup)> {
+        let (backend, cfg_mut, _sqlite) = Self::open_base(
+            cfg,
+            config_path,
+            db_path,
+            cwd.clone(),
+            args,
+            tx,
+            handle.clone(),
+            settings_port,
+            discovered,
+        )?;
+        let warmup = spawn_chat_mcp_warmup(
+            handle,
+            cfg_mut,
+            cwd,
+            backend.background.clone(),
+            backend.mcp_warmup.clone(),
+            Arc::clone(&backend.mcp_statuses),
+        );
+        Ok((backend, warmup))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor wires runtime dependencies"
+    )]
+    fn open_base(
         cfg: &Config,
         config_path: PathBuf,
         db_path: &Path,
@@ -244,7 +338,7 @@ impl ChatBackend {
         handle: Handle,
         settings_port: Option<Arc<LiveSettingsPort>>,
         discovered: Vec<hrn_edge_llm::Catalog>,
-    ) -> Result<(Self, McpManager, Vec<String>)> {
+    ) -> Result<(Self, Config, Arc<hrn_edge_store::SqliteStore>)> {
         let mut cfg = cfg.clone();
         let no_title_forced = args.no_title || args.no_session;
         if no_title_forced {
@@ -265,9 +359,9 @@ impl ChatBackend {
         if let Some(tier) = args.service_tier {
             background.overrides.set_service_tier(Some(tier));
         }
-        let (runtime, mcp_manager, warnings) =
-            build_runtime_with_mcp(&mut cfg, Arc::clone(&sqlite), &cwd, &background).await?;
-        let mcp_tools = mcp_manager.tool_set(cfg.mcp_tool_budget);
+        let mcp_tools = McpToolSet::default();
+        let runtime =
+            build_runtime_with_tools(&cfg, Arc::clone(&sqlite), &cwd, &mcp_tools, &background)?;
         let custom_commands = discover_custom_commands(&StdWorkspaceFs, &cwd).unwrap_or_default();
         let control = SessionControl::default();
         control.set_permission_mode(cfg.approval_mode);
@@ -287,7 +381,7 @@ impl ChatBackend {
         let backend = Self {
             runtime,
             background,
-            sqlite,
+            sqlite: Arc::clone(&sqlite),
             store,
             cfg: cfg.clone(),
             model_names: crate::stats::names(&cfg.llm),
@@ -312,7 +406,8 @@ impl ChatBackend {
             cancel: None,
             last,
             custom_commands,
-            mcp_statuses: mcp_manager.statuses().to_vec(),
+            mcp_statuses: Arc::new(Mutex::new(Vec::new())),
+            mcp_warmup: McpWarmupSlot::default(),
             reload: ReloadSlot::default(),
             login_state: super::login::ActiveLogin::default(),
             login_reload: ReloadSlot::default(),
@@ -333,15 +428,23 @@ impl ChatBackend {
             remote,
             settings_port,
         };
-        Ok((backend, mcp_manager, warnings))
+        Ok((backend, cfg, sqlite))
     }
 
-    /// Apply any validated config reload queued by the watcher, rebuilding the runtime without
-    /// restarting MCP servers or background jobs.
+    /// Apply any validated config reload or completed background MCP warmup, rebuilding the
+    /// runtime without restarting MCP servers or background jobs.
     pub(super) fn apply_pending_reload(&mut self) {
-        let Some(mut new_cfg) = self.reload.take() else {
-            return;
+        let mcp_updated = if let Some(tools) = self.mcp_warmup.take() {
+            self.mcp_tools = tools;
+            true
+        } else {
+            false
         };
+        let cfg_reload = self.reload.take();
+        if !mcp_updated && cfg_reload.is_none() {
+            return;
+        }
+        let mut new_cfg = cfg_reload.unwrap_or_else(|| self.cfg.clone());
         if self.no_title_forced {
             new_cfg.auto_title = false;
             new_cfg.title_refresh_on_replan = false;
@@ -382,6 +485,52 @@ impl ChatBackend {
     }
 }
 
+fn spawn_chat_mcp_warmup(
+    handle: &Handle,
+    cfg: Config,
+    cwd: PathBuf,
+    background: Background,
+    warmup_slot: McpWarmupSlot,
+    statuses_slot: Arc<Mutex<Vec<McpServerStatus>>>,
+) -> ChatMcpWarmup {
+    let manager_slot: Arc<tokio::sync::Mutex<Option<McpManager>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let warnings_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let manager_out = Arc::clone(&manager_slot);
+    let warnings_out = Arc::clone(&warnings_slot);
+    let task = handle.spawn(async move {
+        let (servers, mut warnings) = crate::mcp::resolve_servers(&cfg, &cwd);
+        if servers.is_empty() {
+            if !warnings.is_empty() {
+                *warnings_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = warnings;
+            }
+            return;
+        }
+        let Ok(http) = hrn_edge_http::HttpClient::new() else {
+            return;
+        };
+        let cache = crate::mcp::tool_cache();
+        let manager = McpManager::open(servers, http, cache.as_ref()).await;
+        background.set_mcp_resources(manager.resources());
+        warnings.extend(manager.warnings());
+        *statuses_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = manager.statuses().to_vec();
+        *warnings_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = warnings;
+        warmup_slot.store(manager.tool_set(cfg.mcp_tool_budget));
+        *manager_slot.lock().await = Some(manager);
+    });
+    ChatMcpWarmup {
+        task,
+        manager: manager_out,
+        warnings: warnings_out,
+    }
+}
+
 /// Open the TUI and run until the user quits.
 pub(crate) async fn run(
     cfg: &Config,
@@ -395,18 +544,17 @@ pub(crate) async fn run(
     let (tx, rx) = hrn_tui::channel();
     let cwd = std::env::current_dir()?;
     let port = LiveSettingsPort::new(layer_input.clone(), merged, config_path.clone());
-    let (mut backend, mcp_manager, warnings) = ChatBackend::open_with_discovered(
+    let (mut backend, mcp_warmup) = ChatBackend::open_with_discovered(
         cfg,
         config_path,
         db_path,
         cwd,
         &args,
         tx,
-        Handle::current(),
+        &Handle::current(),
         Some(Arc::clone(&port)),
         discovered,
-    )
-    .await?;
+    )?;
     let startup = if let Some(sel) = args.from_claude.as_deref() {
         let id = crate::import_cmd::import_for_chat(
             &backend.sqlite,
@@ -460,11 +608,23 @@ pub(crate) async fn run(
         backend.tx.clone(),
     );
     crate::idle_compact::watch_chat(&Handle::current(), backend.idle.clone(), backend.tx.clone());
+    let start_runtime = backend.runtime.clone();
+    let start_cwd = backend.cwd.clone();
+    let start_sid = backend.session.clone().unwrap_or_default();
+    Handle::current().spawn(async move {
+        // Give `hrn_tui::run` a brief beat to enter raw mode and render its initial prompt before
+        // signaling `SessionStart` -> `Idle` to `hrn-mux` so queued initial prompts are never
+        // truncated during terminal setup.
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        start_runtime
+            .notify_session_start(&start_sid, &start_cwd)
+            .await;
+    });
     let tui_res =
         tokio::task::spawn_blocking(move || hrn_tui::run(Box::new(backend), &rx, options))
             .await
             .map_err(|err| HrnError::Internal(format!("the TUI thread failed: {err}")));
-    mcp_manager.shutdown().await;
+    let warnings = mcp_warmup.shutdown().await;
     tui_res??;
     for warning in warnings {
         err_line(&format!("mcp warning: {warning}"));

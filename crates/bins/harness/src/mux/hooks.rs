@@ -141,7 +141,10 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
         "SessionStart" => act.status = Some(TabStatus::Idle),
         "PreInvocation" => {
             act.status = Some(TabStatus::Working);
-            act.user_prompt = str_field(payload, &["prompt", "user_prompt", "message"]);
+            act.user_prompt = str_field(
+                payload,
+                &["lastUserInput", "prompt", "user_prompt", "message"],
+            );
         }
         "PostInvocation" => {
             act.status = Some(TabStatus::Working);
@@ -175,13 +178,19 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
 
 fn parse_hrn_hook(event: &str, payload: &Value) -> ParsedHookAction {
     let data = payload.get("data").unwrap_or(payload);
+    let effective_event = payload
+        .get("event")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(event);
     let mut act = ParsedHookAction {
         cli_session_id: str_field(payload, &["session_id", "sessionId"])
             .or_else(|| str_field(data, &["session_id", "sessionId"])),
         transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
         ..ParsedHookAction::default()
     };
-    match event {
+    match effective_event {
         "session_start" | "SessionStart" => act.status = Some(TabStatus::Idle),
         "user_prompt" | "UserPromptSubmit" => {
             act.status = Some(TabStatus::Working);
@@ -281,6 +290,26 @@ mod tests {
         assert_eq!(act.status, Some(TabStatus::Idle));
         assert!(act.turn_finished);
         assert_eq!(act.assistant_text.as_deref(), Some("All tests pass"));
+    }
+
+    #[test]
+    fn agy_pre_invocation_extracts_last_user_input_and_hrn_prefers_payload_event() {
+        let agy = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "PreInvocation".to_owned(),
+            payload: json!({"lastUserInput": "check tests", "conversationId": "c-1"}),
+        });
+        assert_eq!(agy.status, Some(TabStatus::Working));
+        assert_eq!(agy.user_prompt.as_deref(), Some("check tests"));
+        assert_eq!(agy.cli_session_id.as_deref(), Some("c-1"));
+
+        let hrn = parse_hook_event(&HookIngestBody {
+            driver: "hrn".to_owned(),
+            event: "turn_end".to_owned(),
+            payload: json!({"event": "session_start", "session_id": "s-2"}),
+        });
+        assert_eq!(hrn.status, Some(TabStatus::Idle));
+        assert!(!hrn.turn_finished);
     }
 
     #[test]

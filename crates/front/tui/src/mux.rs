@@ -163,7 +163,10 @@ fn drive_loop(
         }
         if dirty {
             terminal.draw(|f| draw(f, state))?;
-            if state.mode == MuxMode::Attached && state.modal.is_none() {
+            if state.mode == MuxMode::Attached
+                && state.modal.is_none()
+                && !state.parser.screen().hide_cursor()
+            {
                 let _ = terminal.show_cursor();
             } else {
                 let _ = terminal.hide_cursor();

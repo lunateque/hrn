@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(20);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const DAEMON_FAST_FAIL_GRACE: Duration = Duration::from_millis(1500);
 
 /// Connect to an already-running local `hrn daemon`, or spawn a detached one and wait for `/health`.
 pub(crate) async fn connect_or_start_daemon(run_file_path: &Path) -> Result<IpcClient> {
@@ -24,20 +26,38 @@ pub(crate) async fn connect_or_start_daemon(run_file_path: &Path) -> Result<IpcC
         return Ok(client);
     }
 
-    tokio::task::spawn_blocking(spawn_detached_daemon)
+    let log_path = daemon_startup_log_path(run_file_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&log_path);
+
+    let spawn_log = log_path.clone();
+    tokio::task::spawn_blocking(move || spawn_detached_daemon(&spawn_log))
         .await
         .map_err(|e| HrnError::Io(format!("detached `hrn daemon` launcher failed: {e}")))??;
 
-    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + DAEMON_START_TIMEOUT;
     loop {
         if let Ok(client) = IpcClient::from_run_file(run_file_path)
             && client.health().await.is_ok()
         {
             return Ok(client);
         }
-        if Instant::now() >= deadline {
+        if started.elapsed() >= DAEMON_FAST_FAIL_GRACE
+            && let Some(err_detail) = read_fatal_daemon_log(&log_path)
+        {
             return Err(HrnError::Io(format!(
-                "timed out waiting for detached `hrn daemon` to become healthy (`{}`)",
+                "detached `hrn daemon` failed to start: {err_detail}"
+            )));
+        }
+        if Instant::now() >= deadline {
+            let detail = read_non_empty_daemon_log(&log_path)
+                .map(|msg| format!(" (daemon stderr: {msg})"))
+                .unwrap_or_default();
+            return Err(HrnError::Io(format!(
+                "timed out waiting for detached `hrn daemon` to become healthy (`{}`){detail}",
                 run_file_path.display()
             )));
         }
@@ -45,23 +65,48 @@ pub(crate) async fn connect_or_start_daemon(run_file_path: &Path) -> Result<IpcC
     }
 }
 
-fn spawn_detached_daemon() -> Result<()> {
+fn daemon_startup_log_path(run_file_path: &Path) -> PathBuf {
+    run_file_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("daemon-startup.log")
+}
+
+fn read_non_empty_daemon_log(log_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(log_path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn read_fatal_daemon_log(log_path: &Path) -> Option<String> {
+    let text = read_non_empty_daemon_log(log_path)?;
+    text.lines()
+        .any(|line| {
+            let l = line.trim_start();
+            l.starts_with("error:") || l.starts_with("Error:")
+        })
+        .then_some(text)
+}
+
+fn spawn_detached_daemon(log_path: &Path) -> Result<()> {
     let exe = std::env::current_exe()
         .map_err(|e| HrnError::Io(format!("locate current `hrn` executable: {e}")))?;
     let active_profile = crate::paths::active_profile();
 
     #[cfg(windows)]
     {
-        spawn_detached_daemon_windows(&exe, active_profile.as_deref())
+        spawn_detached_daemon_windows(&exe, active_profile.as_deref(), log_path)
     }
 
     #[cfg(not(windows))]
     {
+        let stderr = std::fs::File::create(log_path).map_or_else(|_| Stdio::null(), Stdio::from);
         let mut cmd = Command::new(&exe);
         cmd.arg("daemon")
+            .env("HRN_DAEMON_STARTUP_LOG", log_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         if let Some(profile) = active_profile {
             cmd.env("HRN_PROFILE", profile);
         }
@@ -72,14 +117,20 @@ fn spawn_detached_daemon() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn spawn_detached_daemon_windows(exe: &Path, active_profile: Option<&str>) -> Result<()> {
+fn spawn_detached_daemon_windows(
+    exe: &Path,
+    active_profile: Option<&str>,
+    log_path: &Path,
+) -> Result<()> {
     use std::os::windows::process::CommandExt as _;
 
     // On Windows, `std::process::Command::spawn` always passes `bInheritHandles = TRUE`, so any
     // inheritable stdout/stderr pipe from a calling shell/script would be duplicated into the
-    // detached daemon and block callers waiting for EOF. PowerShell's `Start-Process` creates the
-    // daemon without inheriting handles (zero `unsafe` code), while `CREATE_BREAKAWAY_FROM_JOB`
-    // detaches it from `guard_process_tree()`.
+    // detached daemon and block callers waiting for EOF. PowerShell's `Start-Process` WITHOUT
+    // `-RedirectStandardError` uses `ShellExecuteExW` (`UseShellExecute = true`), which inherits
+    // zero handles while passing the child's environment block (including `HRN_DAEMON_STARTUP_LOG`
+    // so `hrn daemon` writes fatal startup errors directly without any pipe inheritance), and
+    // `CREATE_BREAKAWAY_FROM_JOB` detaches it from `guard_process_tree()`.
     let flags_breakaway = hrn_edge_proc::CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
     let ps_cmd =
         "Start-Process -FilePath $env:HRN_DAEMON_EXE -ArgumentList 'daemon' -WindowStyle Hidden";
@@ -94,6 +145,7 @@ fn spawn_detached_daemon_windows(exe: &Path, active_profile: Option<&str>) -> Re
             ps_cmd,
         ])
         .env("HRN_DAEMON_EXE", exe)
+        .env("HRN_DAEMON_STARTUP_LOG", log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -112,6 +164,7 @@ fn spawn_detached_daemon_windows(exe: &Path, active_profile: Option<&str>) -> Re
     for flags in [flags_breakaway, CREATE_NO_WINDOW] {
         let mut cmd = Command::new(exe);
         cmd.arg("daemon")
+            .env("HRN_DAEMON_STARTUP_LOG", log_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -221,6 +274,16 @@ async fn run_stop(run_file_path: &Path) -> Result<()> {
         return Ok(());
     }
     client.shutdown().await?;
+    // Wait until the daemon finishes `shutdown_all()` (restoring shared `.codex`/`.agents` hook
+    // files and removing `run.json`) before returning to the caller.
+    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+    while Instant::now() < deadline {
+        if !run_file_path.exists() && client.health().await.is_err() {
+            out("hrn daemon stopped\n");
+            return Ok(());
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
     out("hrn daemon shutdown requested\n");
     Ok(())
 }
@@ -232,6 +295,7 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
             print_tabs(&tabs, json)?;
         }
         MuxCommand::New {
+            driver_pos,
             driver,
             cwd,
             title,
@@ -239,7 +303,8 @@ async fn run_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()> {
             prompt,
             json,
         } => {
-            let tab = spawn_tab(client, &driver, cwd, title, model, prompt, false).await?;
+            let resolved_driver = driver.or(driver_pos).unwrap_or_else(|| "hrn".to_owned());
+            let tab = spawn_tab(client, &resolved_driver, cwd, title, model, prompt, false).await?;
             print_tab_created(&tab, json)?;
         }
         MuxCommand::Conductor {

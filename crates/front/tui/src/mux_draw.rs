@@ -76,13 +76,16 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState) {
             tab.index, tab.title, sub.id, sub.role, sub.runtime
         ),
         None => match state.selected_tab() {
-            Some(tab) => format!(
-                " #{} {} [{}] · {}",
-                tab.index,
-                tab.title,
-                tab.driver.badge(),
-                tab.cwd
-            ),
+            Some(tab) => {
+                let status_tag = tab_status_label(tab.status, tab.exit_code);
+                format!(
+                    " #{} {} [{}] [{status_tag}] · {}",
+                    tab.index,
+                    tab.title,
+                    tab.driver.badge(),
+                    tab.cwd
+                )
+            }
             None => " hrn-mux · no active tabs".to_owned(),
         },
     };
@@ -103,9 +106,11 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState) {
     let text = if let Some(notice) = &state.status_notice {
         format!(" ! {notice}")
     } else if state.mode == MuxMode::Attached {
-        " Attached PTY · [Ctrl+]] Nav mode · [Alt+0..9] Switch tab".to_owned()
+        " Attached PTY · [F12 / Ctrl+]] Nav · [Alt+0..9] Switch · [Alt+n] New · [Alt+q] Detach"
+            .to_owned()
     } else {
-        " [j/k] Select · [Enter] Attach · [0] Conductor · [n] New · [p] Prompt · [x] Close · [b] Sidebar · [q] Detach · [Q] Stop daemon".to_owned()
+        " [j/k] Select · [Enter] Attach · [0] Conductor · [n] New · [p] Prompt · [x] Close · [b] Sidebar · [q] Detach · [Q] Stop"
+            .to_owned()
     };
     let style = if state.status_notice.is_some() {
         Style::default().fg(Color::Yellow).bg(Color::DarkGray)
@@ -400,17 +405,26 @@ fn draw_new_tab_modal(frame: &mut Frame<'_>, area: Rect, form: &NewTabForm) {
         .title(" New Agent Tab (Tab/↑↓ field · ←→ driver · Enter spawn · Esc cancel) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
-    let field_line = |idx: usize, label: &str, value: &str| {
+    let field_line = |idx: usize, label: &str, value: &str, optional: bool| {
         let active = form.field == idx;
         let prefix = if active { "> " } else { "  " };
         let style = if active {
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD)
+        } else if value.is_empty() && optional {
+            Style::default().fg(Color::DarkGray)
         } else {
             Style::default().fg(Color::White)
         };
-        Line::styled(format!("{prefix}{label}: {value}"), style)
+        let display = if idx >= 1 && active {
+            format!("{value}_")
+        } else if value.is_empty() && optional {
+            "(optional)".to_owned()
+        } else {
+            value.to_owned()
+        };
+        Line::styled(format!("{prefix}{label}: {display}"), style)
     };
     let driver_bar: String = NewTabForm::DRIVERS
         .iter()
@@ -425,11 +439,11 @@ fn draw_new_tab_modal(frame: &mut Frame<'_>, area: Rect, form: &NewTabForm) {
         .collect::<Vec<_>>()
         .join(" ");
     let lines = vec![
-        field_line(0, "Driver", &driver_bar),
-        field_line(1, "CWD   ", &form.cwd),
-        field_line(2, "Title ", &form.title),
-        field_line(3, "Model ", &form.model),
-        field_line(4, "Prompt", &form.prompt),
+        field_line(0, "Driver", &driver_bar, false),
+        field_line(1, "CWD   ", &form.cwd, false),
+        field_line(2, "Title ", &form.title, true),
+        field_line(3, "Model ", &form.model, true),
+        field_line(4, "Prompt", &form.prompt, true),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -453,6 +467,19 @@ fn map_vt_color(color: vt100::Color) -> Color {
         vt100::Color::Default => Color::Reset,
         vt100::Color::Idx(i) => Color::Indexed(i),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn tab_status_label(status: TabStatus, exit_code: Option<i32>) -> String {
+    match status {
+        TabStatus::Starting => "STARTING".to_owned(),
+        TabStatus::Idle => "IDLE".to_owned(),
+        TabStatus::Working => "WORKING".to_owned(),
+        TabStatus::WaitingInput => "INPUT".to_owned(),
+        TabStatus::Exited => {
+            exit_code.map_or_else(|| "EXITED".to_owned(), |c| format!("EXITED:{c}"))
+        }
+        TabStatus::Error => exit_code.map_or_else(|| "ERROR".to_owned(), |c| format!("ERROR:{c}")),
     }
 }
 

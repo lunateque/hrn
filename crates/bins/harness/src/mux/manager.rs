@@ -36,7 +36,9 @@ const MUX_EVENT_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 200;
 const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
-const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(3);
+const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(8);
+const STARTUP_READY_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTUP_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 struct SubagentEntry {
     dto: SubagentPaneDto,
@@ -55,6 +57,7 @@ struct TabEntry {
     artifacts_dir: PathBuf,
     cleanup_guards: Vec<CleanupGuard>,
     exit_watcher: Option<tokio::task::JoinHandle<()>>,
+    ready_watcher: Option<tokio::task::JoinHandle<()>>,
     prompt_count: usize,
     sub_seq: usize,
     subagents: HashMap<String, SubagentEntry>,
@@ -143,15 +146,21 @@ impl MuxManager {
         });
     }
 
-    /// Gracefully close every active tab and terminate all `ProcessJob`s during daemon shutdown.
-    pub(crate) async fn shutdown_all(&self) {
+    /// Gracefully close every active tab in parallel and terminate all `ProcessJob`s during daemon
+    /// shutdown so multi-tab teardown stays bounded by a single tab's grace period.
+    pub(crate) async fn shutdown_all(self: &Arc<Self>) {
         let tab_ids: Vec<String> = {
             let guard = lock_unpoisoned(&self.state);
             guard.tabs.keys().cloned().collect()
         };
+        let mut set = tokio::task::JoinSet::new();
         for tab_id in tab_ids {
-            let _ = self.close_tab_inner(tab_id).await;
+            let mgr = Arc::clone(self);
+            set.spawn(async move {
+                let _ = mgr.close_tab_inner(tab_id).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
@@ -174,29 +183,26 @@ impl MuxManager {
         let tab_token = generate_token()?;
         let (tab_id, index) = self.allocate_tab_slot(req.is_conductor);
         let pane_id = format!("pane_{tab_id}");
-        let job = Arc::new(
-            ProcessJob::new()
-                .map_err(|e| HrnError::Io(format!("create tab ProcessJob failed: {e}")))?,
-        );
-        let role = self.build_tab_role(req.is_conductor, &tab_id, &tab_token, &base_url);
-
         let cols = req.cols.unwrap_or(120).max(20);
         let rows = req.rows.unwrap_or(36).max(6);
-        let spec = build_launch_spec(&TabLaunchContext {
+        let role = self.build_tab_role(req.is_conductor, &tab_id, &tab_token, &base_url);
+        let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
+            tab_id: &tab_id,
             driver: req.driver,
-            cwd: cwd.clone(),
+            cwd: &cwd,
             model: req.model.clone(),
             cols,
             rows,
-            hook_url: format!("{base_url}/api/hooks/{tab_id}"),
-            hook_token: hook_token.clone(),
-            job: Arc::clone(&job),
+            base_url: &base_url,
+            hook_token: &hook_token,
             role,
-        })?;
-        let pane = Arc::new(PtyPane::spawn(spec.pty_config)?);
-        if req.driver == AgentDriverKind::Claude {
-            spawn_claude_trust_watcher(Arc::clone(&pane));
-        }
+        }) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                self.rollback_tab_slot(req.is_conductor, index);
+                return Err(err);
+            }
+        };
 
         let now = now_unix_ms();
         let dto = TabDto {
@@ -228,10 +234,16 @@ impl MuxManager {
             hook_token,
             tab_token,
             artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
-            cleanup_guards: spec.cleanup_guards,
+            cleanup_guards,
             exit_watcher: Some(spawn_pane_exit_watcher(
                 Arc::clone(&self),
                 tab_id.clone(),
+                Arc::clone(&pane),
+            )),
+            ready_watcher: Some(spawn_startup_ready_watcher(
+                Arc::clone(&self),
+                tab_id.clone(),
+                req.driver,
                 Arc::clone(&pane),
             )),
             prompt_count: 0,
@@ -267,6 +279,15 @@ impl MuxManager {
             let idx = guard.next_tab_index;
             guard.next_tab_index = idx.saturating_add(1);
             (format!("tab_{idx}"), idx)
+        }
+    }
+
+    fn rollback_tab_slot(&self, is_conductor: bool, index: usize) {
+        if !is_conductor {
+            let mut guard = lock_unpoisoned(&self.state);
+            if guard.next_tab_index == index.saturating_add(1) {
+                guard.next_tab_index = index;
+            }
         }
     }
 
@@ -378,6 +399,9 @@ impl MuxManager {
                 }
             }
             if let Some(watcher) = tab.exit_watcher.take() {
+                watcher.abort();
+            }
+            if let Some(watcher) = tab.ready_watcher.take() {
                 watcher.abort();
             }
             tab
@@ -1062,6 +1086,40 @@ impl MuxBackend for MuxBackendHandle {
     }
 }
 
+struct TabSpawnSpec<'a> {
+    tab_id: &'a str,
+    driver: AgentDriverKind,
+    cwd: &'a Path,
+    model: Option<String>,
+    cols: u16,
+    rows: u16,
+    base_url: &'a str,
+    hook_token: &'a str,
+    role: TabLaunchRole,
+}
+
+fn spawn_tab_pane_and_job(
+    spec: TabSpawnSpec<'_>,
+) -> Result<(Arc<ProcessJob>, Arc<PtyPane>, Vec<CleanupGuard>)> {
+    let job = Arc::new(ProcessJob::new()?);
+    let launch = build_launch_spec(&TabLaunchContext {
+        driver: spec.driver,
+        cwd: spec.cwd.to_path_buf(),
+        model: spec.model,
+        cols: spec.cols,
+        rows: spec.rows,
+        hook_url: format!("{}/api/v1/mux/tabs/{}/hook", spec.base_url, spec.tab_id),
+        hook_token: spec.hook_token.to_owned(),
+        job: Arc::clone(&job),
+        role: spec.role,
+    })?;
+    let pane = Arc::new(PtyPane::spawn(launch.pty_config)?);
+    if spec.driver == AgentDriverKind::Claude {
+        spawn_claude_trust_watcher(Arc::clone(&pane));
+    }
+    Ok((job, pane, launch.cleanup_guards))
+}
+
 fn spawn_pane_exit_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
@@ -1222,10 +1280,114 @@ fn record_passive_subagents(
     passive
 }
 
+fn spawn_startup_ready_watcher(
+    mgr: Arc<MuxManager>,
+    tab_id: String,
+    driver: AgentDriverKind,
+    pane: Arc<PtyPane>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let deadline = Instant::now() + STARTUP_READY_WATCH_TIMEOUT;
+        while Instant::now() < deadline {
+            if !pane.is_alive() {
+                return;
+            }
+            {
+                let guard = lock_unpoisoned(&mgr.state);
+                let still_starting = guard
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|t| t.dto.status == TabStatus::Starting);
+                if !still_starting {
+                    return;
+                }
+            }
+            let screen = pane.screen_text();
+            if is_screen_interactive_ready(driver, &screen) {
+                let updated = {
+                    let mut guard = lock_unpoisoned(&mgr.state);
+                    let Some(tab) = guard.tabs.get_mut(&tab_id) else {
+                        return;
+                    };
+                    if tab.dto.status != TabStatus::Starting {
+                        return;
+                    }
+                    tab.dto.status = TabStatus::Idle;
+                    tab.dto.updated_at_ms = now_unix_ms();
+                    tab.snapshot_dto()
+                };
+                mgr.emit(MuxEvent::TabUpdated { tab: updated });
+                return;
+            }
+            tokio::time::sleep(STARTUP_READY_POLL_INTERVAL).await;
+        }
+    })
+}
+
+fn is_screen_interactive_ready(driver: AgentDriverKind, screen: &str) -> bool {
+    match driver {
+        AgentDriverKind::Codex => {
+            screen.contains("Ask Codex")
+                || (screen.contains("OpenAI Codex")
+                    && (screen.contains("› ") || screen.contains("? for shortcuts")))
+        }
+        AgentDriverKind::Agy => {
+            (screen.contains("Antigravity") || screen.contains("Auto mode"))
+                && (screen.contains("> ")
+                    || screen.contains("Type a message")
+                    || screen.contains("? for shortcuts"))
+        }
+        AgentDriverKind::Claude => {
+            !screen.contains("No, exit")
+                && !screen.contains("Yes, I trust")
+                && (screen.contains("Claude Code") || screen.contains("? for shortcuts"))
+                && (screen.contains('❯') || screen.contains("> "))
+        }
+        AgentDriverKind::Hrn => {
+            screen.contains("new session")
+                || (screen.contains("hrn") && (screen.contains("❯") || screen.contains("> ")))
+        }
+    }
+}
+
 fn push_chat_entry(history: &mut Vec<ChatTurnEntry>, entry: ChatTurnEntry) {
     history.push(entry);
     if history.len() > MAX_CHAT_HISTORY {
         let excess = history.len() - MAX_CHAT_HISTORY;
         history.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_readiness_markers_detect_interactive_prompts_without_false_positives() {
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Codex,
+            "OpenAI Codex\n› Ask Codex to do anything\n"
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Codex,
+            "Loading..."
+        ));
+
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Agy,
+            "Antigravity CLI\n> Auto mode\n"
+        ));
+        assert!(!is_screen_interactive_ready(
+            AgentDriverKind::Claude,
+            "Claude Code\n❯ No, exit\n  Yes, I trust this folder\n"
+        ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Claude,
+            "Claude Code v2.1\n❯ \n? for shortcuts\n"
+        ));
+        assert!(is_screen_interactive_ready(
+            AgentDriverKind::Hrn,
+            "hrn v0.1.0\nnew session\n> \n"
+        ));
     }
 }

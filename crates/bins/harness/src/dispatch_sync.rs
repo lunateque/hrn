@@ -73,6 +73,9 @@ pub(super) fn run(cli: &Cli) -> Option<Result<ExitCode>> {
                 // Never fail the host CLI hook on transient daemon shutdown; deliver best-effort.
                 let _ = hrn_edge_ipc::post_hook_sync(&resolved_url, &resolved_token, &body);
             }
+            // Emit valid empty JSON object on stdout (required by `agy` and accepted by `claude`,
+            // `codex`, and `hrn` hooks as a clean no-op proceed response).
+            crate::term::out("{}\n");
             Some(Ok(ExitCode::SUCCESS))
         }
         Command::Sessions { command } => Some(ok_unit(sessions_command(command.as_ref()))),

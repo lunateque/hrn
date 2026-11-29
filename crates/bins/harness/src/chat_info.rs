@@ -44,7 +44,12 @@ impl ChatBackend {
     }
 
     pub(super) fn mcp_status_report(&self) -> Vec<hrn_tui::McpStatus> {
-        self.mcp_statuses
+        let statuses = self
+            .mcp_statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        statuses
             .iter()
             .map(|status| {
                 let prefix = format!("mcp__{}__", status.name);
