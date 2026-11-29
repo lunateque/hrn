@@ -599,7 +599,10 @@ impl MuxManager {
         let is_director = tab_role == TabRole::Director;
         let ws_binding = match self.prepare_tab_creation(&req, &cwd).await? {
             Ok(binding) => binding,
-            Err(existing) => return Ok(existing),
+            Err(existing) => {
+                self.spawn_initial_prompt_if_any(existing.id.clone(), req.initial_prompt);
+                return Ok(existing);
+            }
         };
 
         let base_url = self.base_url()?;

@@ -1,6 +1,8 @@
 //! Persistent daemon `[mux]` configuration (`config.toml`) and installed CLI driver probing.
 
-use crate::mux::drivers::{resolve_agy_binary, resolve_native_codex_binary};
+use crate::mux::drivers::resolve_agy_binary;
+#[cfg(windows)]
+use crate::mux::drivers::resolve_native_codex_binary;
 use crate::toml_write;
 use hrn_edge_ipc::{
     AgentDriverKind, DriverAvailabilityDto, MuxConfigDto, RoleAgentConfigDto, SavedWorkspaceDto,
@@ -16,7 +18,13 @@ pub(crate) fn detect_available_drivers() -> Vec<DriverAvailabilityDto> {
         .ok()
         .is_some_and(|v| !v.trim().is_empty())
         || resolve_on_path("claude").is_some();
+    #[cfg(windows)]
     let codex_ok = resolve_native_codex_binary().is_ok();
+    #[cfg(not(windows))]
+    let codex_ok = std::env::var("HRN_CODEX_BIN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || resolve_on_path("codex").is_some();
     let agy_ok = resolve_agy_binary().is_ok();
 
     vec![

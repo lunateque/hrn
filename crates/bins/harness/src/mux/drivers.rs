@@ -531,6 +531,7 @@ pub(crate) fn resolve_native_codex_binary() -> Result<String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn codex_windows_candidate_paths(appdata: &Path) -> Vec<PathBuf> {
     let npm_openai = appdata.join("npm").join("node_modules").join("@openai");
     let roots = [

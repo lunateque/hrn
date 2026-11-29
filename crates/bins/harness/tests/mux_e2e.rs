@@ -952,13 +952,24 @@ async fn subdirector_workspace_isolation_and_config_cli_e2e() -> Result<(), Stri
     // 3. Inspect the REAL environment injected into the live Sub-director process and exercise
     //    `hrn mux` CLI & direct HTTP with those exact credentials.
     let sub_env = capture_live_subdirector_env(&admin_client, &subdir_a.pane_id, &dir_a).await?;
+    assert_subdirector_env(&sub_env, &ws_a.id);
+
+    verify_subdirector_reprompt_forwarding(&env, &admin_client, &subdir_a).await?;
+    verify_subdirector_cli_and_http_isolation(&env, &sub_env, &ws_a, &ws_b, &tab_a, &tab_b).await?;
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    diag("subdirector_workspace_isolation_and_config_cli_e2e PASSED");
+    Ok(())
+}
+
+fn assert_subdirector_env(sub_env: &BTreeMap<String, String>, expected_ws_id: &str) {
     assert_eq!(
         sub_env.get("HRN_ROLE").map(String::as_str),
         Some("subdirector")
     );
     assert_eq!(
         sub_env.get("HRN_WORKSPACE_ID").map(String::as_str),
-        Some(ws_a.id.as_str())
+        Some(expected_ws_id)
     );
     assert!(
         sub_env
@@ -978,11 +989,39 @@ async fn subdirector_workspace_isolation_and_config_cli_e2e() -> Result<(), Stri
             .is_none_or(|v| v.trim().is_empty()),
         "Sub-director must NEVER receive HRN_MUX_ADMIN_TOKEN"
     );
+}
 
-    verify_subdirector_cli_and_http_isolation(&env, &sub_env, &ws_a, &ws_b, &tab_a, &tab_b).await?;
-
-    env.run_hrn_ok(&["mux", "stop"])?;
-    diag("subdirector_workspace_isolation_and_config_cli_e2e PASSED");
+async fn verify_subdirector_reprompt_forwarding(
+    env: &E2eEnv,
+    admin_client: &IpcClient,
+    subdir_a: &TabDto,
+) -> Result<(), String> {
+    let reused: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        "alpha",
+        "--prompt",
+        "echo hrn-reprompt-ok",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse reused subdir_a: {e}"))?;
+    assert_eq!(
+        reused.id, subdir_a.id,
+        "re-invoking `hrn mux subdirector` must reuse the alive Sub-director"
+    );
+    wait_for_tab_status(
+        admin_client,
+        &subdir_a.id,
+        Duration::from_secs(10),
+        "reused Sub-director receives forwarded --prompt",
+        |t| {
+            t.chat_history
+                .iter()
+                .any(|m| m.role == "user" && m.text == "echo hrn-reprompt-ok")
+        },
+    )
+    .await?;
     Ok(())
 }
 
