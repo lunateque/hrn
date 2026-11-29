@@ -96,7 +96,9 @@ pub(crate) fn draw_monitor_dashboard(
     push_director_section(&mut rows, body.width, state, pal);
     push_workspaces_section(&mut rows, body.width, state, pal);
 
-    let skip = usize::from(state.monitor_scroll).min(rows.len().saturating_sub(1));
+    let max_scroll = rows.len().saturating_sub(usize::from(body.height));
+    hit_map.monitor_max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    let skip = usize::from(state.monitor_scroll).min(max_scroll);
     for (idx, row) in rows.into_iter().skip(skip).enumerate() {
         let Ok(offset) = u16::try_from(idx) else {
             break;

@@ -381,6 +381,7 @@ fn drive_loop(
             if state.mode == MuxMode::Attached
                 && !state.prefix_active
                 && state.modal.is_none()
+                && state.parser.screen().scrollback() == 0
                 && !state.parser.screen().hide_cursor()
             {
                 let _ = terminal.show_cursor();

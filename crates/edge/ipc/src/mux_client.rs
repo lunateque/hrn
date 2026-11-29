@@ -5,9 +5,9 @@ use crate::auth::ct_eq;
 use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
     CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto,
-    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, TabDto, WorkspaceDto,
+    PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
+    RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, TabDto, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -211,6 +211,16 @@ impl IpcClient {
         Ok(())
     }
 
+    /// Prune exited or errored non-orchestrator tabs strictly inside `workspace_id`.
+    pub async fn ws_prune_tabs(&self, workspace_id: &str) -> Result<PruneTabsResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/prune"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
     /// Capture a snapshot of a pane strictly inside `workspace_id`.
     pub async fn ws_pane_snapshot(
         &self,
@@ -313,6 +323,12 @@ impl IpcClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Prune exited or errored non-orchestrator tabs across the daemon (`POST /v1/mux/tabs/prune`).
+    pub async fn prune_tabs(&self) -> Result<PruneTabsResponse> {
+        self.request_json(Method::POST, "/v1/mux/tabs/prune", Option::<&()>::None)
+            .await
     }
 
     /// Capture a text + formatted ANSI snapshot of `pane_id`.

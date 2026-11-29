@@ -172,18 +172,22 @@ pub(crate) struct DaemonConfigForm {
     pub(crate) default_session_driver_idx: usize,
     pub(crate) startup_idx: usize,
     pub(crate) persist_workspaces: bool,
+    pub(crate) max_tabs_per_workspace: usize,
+    pub(crate) max_total_tabs: usize,
     pub(crate) workspaces: Vec<SavedWorkspaceDto>,
     pub(crate) detected_drivers: Vec<DriverAvailabilityDto>,
 }
 
 impl DaemonConfigForm {
-    pub(crate) const FIELD_COUNT: usize = 9;
+    pub(crate) const FIELD_COUNT: usize = 11;
     pub(crate) const ORCHESTRATOR_DRIVERS: [AgentDriverKind; 4] = [
         AgentDriverKind::Hrn,
         AgentDriverKind::Claude,
         AgentDriverKind::Codex,
         AgentDriverKind::Agy,
     ];
+    pub(crate) const WORKSPACE_TAB_CAP_PRESETS: [usize; 8] = [0, 4, 6, 8, 12, 16, 24, 32];
+    pub(crate) const TOTAL_TAB_CAP_PRESETS: [usize; 8] = [0, 8, 12, 16, 24, 32, 48, 64];
 
     pub(crate) fn from_config(cfg: &MuxConfigDto, is_wizard: bool) -> Self {
         let director_driver_idx = Self::ORCHESTRATOR_DRIVERS
@@ -214,6 +218,8 @@ impl DaemonConfigForm {
             default_session_driver_idx,
             startup_idx,
             persist_workspaces: cfg.persist_workspaces,
+            max_tabs_per_workspace: cfg.max_tabs_per_workspace,
+            max_total_tabs: cfg.max_total_tabs,
             workspaces: cfg.workspaces.clone(),
             detected_drivers: cfg.detected_drivers.clone(),
         }
@@ -284,6 +290,17 @@ impl DaemonConfigForm {
                 self.startup_idx = step_ring(self.startup_idx, MuxStartupView::all().len(), delta);
             }
             8 => self.persist_workspaces = !self.persist_workspaces,
+            9 => {
+                self.max_tabs_per_workspace = step_limit(
+                    self.max_tabs_per_workspace,
+                    &Self::WORKSPACE_TAB_CAP_PRESETS,
+                    delta,
+                );
+            }
+            10 => {
+                self.max_total_tabs =
+                    step_limit(self.max_total_tabs, &Self::TOTAL_TAB_CAP_PRESETS, delta);
+            }
             _ => {}
         }
     }
@@ -304,9 +321,37 @@ impl DaemonConfigForm {
             },
             default_session_driver: self.default_session_driver(),
             persist_workspaces: self.persist_workspaces,
+            max_tabs_per_workspace: self.max_tabs_per_workspace,
+            max_total_tabs: self.max_total_tabs,
             workspaces: self.workspaces.clone(),
             detected_drivers: self.detected_drivers.clone(),
         }
+    }
+}
+
+fn step_limit(current: usize, presets: &[usize], delta: isize) -> usize {
+    if presets.is_empty() {
+        return current;
+    }
+    if let Some(idx) = presets.iter().position(|&v| v == current) {
+        let next_idx = step_ring(idx, presets.len(), delta);
+        return presets.get(next_idx).copied().unwrap_or(current);
+    }
+    if delta >= 0 {
+        presets
+            .iter()
+            .copied()
+            .find(|&v| v > current)
+            .or_else(|| presets.first().copied())
+            .unwrap_or(current)
+    } else {
+        presets
+            .iter()
+            .copied()
+            .rev()
+            .find(|&v| v < current)
+            .or_else(|| presets.last().copied())
+            .unwrap_or(current)
     }
 }
 
@@ -324,4 +369,36 @@ fn step_ring(current: usize, len: usize, delta: isize) -> usize {
 pub(crate) fn non_empty(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_config_form_steps_and_preserves_tab_limits() {
+        let cfg = MuxConfigDto {
+            max_tabs_per_workspace: 5, // custom non-preset value
+            max_total_tabs: 24,
+            ..MuxConfigDto::default()
+        };
+
+        let mut form = DaemonConfigForm::from_config(&cfg, false);
+        // Untouched custom values roundtrip verbatim.
+        let saved = form.to_config();
+        assert_eq!(saved.max_tabs_per_workspace, 5);
+        assert_eq!(saved.max_total_tabs, 24);
+
+        // Stepping forward from custom 5 snaps to next preset (6), then 8.
+        form.field = 9;
+        form.step_active_field(1);
+        assert_eq!(form.max_tabs_per_workspace, 6);
+        form.step_active_field(1);
+        assert_eq!(form.max_tabs_per_workspace, 8);
+
+        // Stepping backward from 24 on total tabs moves to 16.
+        form.field = 10;
+        form.step_active_field(-1);
+        assert_eq!(form.max_total_tabs, 16);
+    }
 }

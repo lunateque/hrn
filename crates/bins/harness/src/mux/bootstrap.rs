@@ -368,7 +368,7 @@ pub(crate) async fn run_mux_command(
         } => match command {
             None => Err(HrnError::Auth(
                 "interactive `hrn` monitor requires host or Global Director scope; \
-                 Sub-directors use `hrn mux ls|new|send|screen|rename|close`"
+                 Sub-directors use `hrn mux ls|new|send|screen|rename|close|prune`"
                     .to_owned(),
             )),
             Some(cmd) => run_workspace_scoped_subcommand(&client, &workspace_id, cmd).await,
@@ -448,8 +448,7 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             .await?;
         }
         MuxCommand::Rename { tab, title } => {
-            let tabs = client.list_tabs().await?;
-            let resolved = resolve_tab_target(&tabs, &tab)?;
+            let resolved = resolve_admin_tab(client, &tab).await?;
             let updated = client.rename_tab(&resolved.id, title).await?;
             out(&format!(
                 "renamed #{} ({}) -> {}\n",
@@ -497,8 +496,7 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
         }
         MuxCommand::Config(args) => run_config_subcommand(client, *args).await?,
         MuxCommand::Send { tab, prompt } => {
-            let tabs = client.list_tabs().await?;
-            let resolved = resolve_tab_target(&tabs, &tab)?;
+            let resolved = resolve_admin_tab(client, &tab).await?;
             client.send_tab_prompt(&resolved.id, prompt).await?;
             out(&format!(
                 "sent prompt to #{} ({})\n",
@@ -507,14 +505,22 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
         }
         MuxCommand::Screen { tab, ansi } => print_tab_screen(client, None, &tab, ansi).await?,
         MuxCommand::Close { tab } => {
-            let tabs = client.list_tabs().await?;
-            let resolved = resolve_tab_target(&tabs, &tab)?;
+            let resolved = resolve_admin_tab(client, &tab).await?;
             client.close_tab(&resolved.id).await?;
             out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
+        }
+        MuxCommand::Prune { json } => {
+            let res = client.prune_tabs().await?;
+            print_pruned_tabs(&res.pruned_tab_ids, json)?;
         }
         MuxCommand::Stop => unreachable!("handled before connecting"),
     }
     Ok(())
+}
+
+async fn resolve_admin_tab(client: &IpcClient, selector: &str) -> Result<TabDto> {
+    let tabs = client.list_tabs().await?;
+    resolve_tab_target(&tabs, selector).cloned()
 }
 
 #[expect(
@@ -637,6 +643,10 @@ async fn run_workspace_scoped_subcommand(
             client.ws_close_tab(workspace_id, &resolved.id).await?;
             out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
         }
+        MuxCommand::Prune { json } => {
+            let res = client.ws_prune_tabs(workspace_id).await?;
+            print_pruned_tabs(&res.pruned_tab_ids, json)?;
+        }
         MuxCommand::Ws { .. }
         | MuxCommand::Director { .. }
         | MuxCommand::Subdirector { .. }
@@ -644,7 +654,7 @@ async fn run_workspace_scoped_subcommand(
         | MuxCommand::Stop => {
             return Err(HrnError::Auth(format!(
                 "Sub-director for `{workspace_id}` is restricted to sessions inside its workspace \
-                 (`ls`, `new`, `send`, `screen`, `rename`, `close`)"
+                 (`ls`, `new`, `send`, `screen`, `rename`, `close`, `prune`)"
             )));
         }
     }
@@ -690,6 +700,14 @@ async fn run_config_subcommand(client: &IpcClient, args: MuxConfigArgs) -> Resul
         cfg.persist_workspaces = flag;
         mutated = true;
     }
+    if let Some(cap) = args.max_tabs_per_workspace {
+        cfg.max_tabs_per_workspace = cap;
+        mutated = true;
+    }
+    if let Some(cap) = args.max_total_tabs {
+        cfg.max_total_tabs = cap;
+        mutated = true;
+    }
     if mutated {
         cfg.configured = true;
         cfg = client.update_mux_config(&cfg).await?;
@@ -729,8 +747,15 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
             )
         })
         .collect();
+    let fmt_cap = |cap: usize| {
+        if cap == 0 {
+            "unlimited (0)".to_owned()
+        } else {
+            cap.to_string()
+        }
+    };
     out(&format!(
-        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
+        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
         cfg.configured,
         cfg.startup.as_str(),
         cfg.director.driver.as_str(),
@@ -741,6 +766,8 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         cfg.subdirector.auto_start,
         cfg.default_session_driver.as_str(),
         cfg.persist_workspaces,
+        fmt_cap(cfg.max_tabs_per_workspace),
+        fmt_cap(cfg.max_total_tabs),
         cfg.workspaces.len(),
         if detected.is_empty() {
             "-".to_owned()
@@ -748,6 +775,26 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
             detected.join(", ")
         }
     ));
+    Ok(())
+}
+
+fn print_pruned_tabs(pruned_tab_ids: &[String], json: bool) -> Result<()> {
+    if json {
+        let payload = hrn_edge_ipc::PruneTabsResponse {
+            pruned_tab_ids: pruned_tab_ids.to_vec(),
+        };
+        out(&format!("{}\n", serde_json::to_string_pretty(&payload)?));
+        return Ok(());
+    }
+    if pruned_tab_ids.is_empty() {
+        out("no exited or errored sessions to prune\n");
+    } else {
+        out(&format!(
+            "pruned {} session(s): {}\n",
+            pruned_tab_ids.len(),
+            pruned_tab_ids.join(", ")
+        ));
+    }
     Ok(())
 }
 

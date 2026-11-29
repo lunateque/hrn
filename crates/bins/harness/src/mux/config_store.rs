@@ -104,6 +104,14 @@ fn build_mux_toml_table(cfg: &MuxConfigDto) -> Table {
         value(cfg.default_session_driver.as_str()),
     );
     mux.insert("persist_workspaces", value(cfg.persist_workspaces));
+    mux.insert(
+        "max_tabs_per_workspace",
+        value(i64::try_from(cfg.max_tabs_per_workspace).unwrap_or(i64::MAX)),
+    );
+    mux.insert(
+        "max_total_tabs",
+        value(i64::try_from(cfg.max_total_tabs).unwrap_or(i64::MAX)),
+    );
     mux.insert("director", Item::Table(build_role_table(&cfg.director)));
     mux.insert(
         "subdirector",
@@ -222,6 +230,8 @@ theme = \"titanium\"
             },
             default_session_driver: AgentDriverKind::Hrn,
             persist_workspaces: true,
+            max_tabs_per_workspace: 6,
+            max_total_tabs: 18,
             workspaces: vec![
                 SavedWorkspaceDto {
                     name: Some("api".to_owned()),
@@ -254,6 +264,8 @@ theme = \"titanium\"
         assert_eq!(parsed.mux.subdirector.driver, AgentDriverKind::Codex);
         assert!(!parsed.mux.subdirector.auto_start);
         assert_eq!(parsed.mux.default_session_driver, AgentDriverKind::Hrn);
+        assert_eq!(parsed.mux.max_tabs_per_workspace, 6);
+        assert_eq!(parsed.mux.max_total_tabs, 18);
         assert_eq!(parsed.mux.workspaces.len(), 2);
         assert_eq!(
             parsed

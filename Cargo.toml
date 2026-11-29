@@ -86,7 +86,7 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 toml = "1.2.1"
 toml_edit = "0.25.20"
 unicode-width = "0.2.2"
-vt100 = "0.15"
+vt100 = "0.16"
 win32job = "2.1.0"
 
 hrn-kernel = { path = "crates/kernel" }

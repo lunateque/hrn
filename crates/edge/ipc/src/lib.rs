@@ -35,9 +35,10 @@ pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tails
 pub use mux_client::{MuxEventStream, MuxPtyWsReader, MuxPtyWsStream, MuxPtyWsWriter};
 pub use mux_protocol::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest,
-    DriverAvailabilityDto, HookIngestBody, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope,
-    MuxPtyAttachment, MuxStartupView, PaneSnapshotDto, PtyInputRequest, PtyResizeRequest,
-    PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RoleAgentConfigDto, SavedWorkspaceDto,
+    DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DriverAvailabilityDto, HookIngestBody,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
+    PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl,
+    RenameTabRequest, RenameWorkspaceRequest, RoleAgentConfigDto, SavedWorkspaceDto,
     SendPromptRequest, SubBatchItem, SubBatchRequest, SubResultDto, SubSpawnRequest,
     SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
     WorkspaceDto,

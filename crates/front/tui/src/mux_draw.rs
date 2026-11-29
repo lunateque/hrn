@@ -46,6 +46,8 @@ pub(crate) struct MuxHitMap {
     pub(crate) tab_bar_add_rect: Option<Rect>,
     pub(crate) mode_pill_rect: Option<Rect>,
     pub(crate) monitor_hits: Vec<(Rect, MonitorHitTarget)>,
+    pub(crate) monitor_max_scroll: u16,
+    pub(crate) artifact_max_scroll: u16,
     pub(crate) main_pane_rect: Rect,
 }
 
@@ -65,6 +67,8 @@ impl MuxHitMap {
         self.tab_bar_add_rect = None;
         self.mode_pill_rect = None;
         self.monitor_hits.clear();
+        self.monitor_max_scroll = 0;
+        self.artifact_max_scroll = 0;
         self.main_pane_rect = Rect::default();
     }
 }
@@ -1080,6 +1084,33 @@ fn draw_tab_bar_chip(
     Some(chip_w)
 }
 
+fn tab_bar_status_chip(
+    state: &MuxAppState,
+    wide: bool,
+    pal: &MuxPalette,
+) -> Option<(String, Color)> {
+    if !state.is_monitor_selected() && state.active_pane_id.is_some() {
+        let offset = state.parser.screen().scrollback();
+        if offset > 0 {
+            let label = if wide {
+                format!(" [↑{offset} · End] ")
+            } else {
+                format!(" [↑{offset}] ")
+            };
+            return Some((label, pal.warning));
+        }
+    }
+    (!state.is_monitor_selected())
+        .then(|| {
+            state.displayed_tab().map(|t| {
+                let label = tab_status_label(t.status, t.exit_code);
+                let (_, color) = pal.tab_status_style(t.status);
+                (format!(" [{label}] "), color)
+            })
+        })
+        .flatten()
+}
+
 fn draw_tab_bar_status_and_pill(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1088,14 +1119,7 @@ fn draw_tab_bar_status_and_pill(
     pal: &MuxPalette,
 ) -> u16 {
     let wide = area.width >= 78;
-    let status_chip = (!state.is_monitor_selected()).then(|| {
-        state.displayed_tab().map(|t| {
-            let label = tab_status_label(t.status, t.exit_code);
-            let (_, color) = pal.tab_status_style(t.status);
-            (format!(" [{label}] "), color)
-        })
-    });
-    let status_chip = status_chip.flatten();
+    let status_chip = tab_bar_status_chip(state, wide, pal);
     let (pill_spans, pill_w) = if state.is_monitor_selected() {
         let label = " ◉ MONITOR ";
         (
@@ -1197,12 +1221,15 @@ fn draw_main_pane(
             frame,
             area,
             state.parser.screen(),
-            state.mode == MuxMode::Attached && !state.prefix_active && state.modal.is_none(),
+            state.mode == MuxMode::Attached
+                && !state.prefix_active
+                && state.modal.is_none()
+                && state.parser.screen().scrollback() == 0,
         );
         return;
     }
     if let Some((tab, sub)) = state.selected_subagent() {
-        draw_subagent_detail(frame, area, tab, sub, state, pal);
+        draw_subagent_detail(frame, area, tab, sub, state, hit_map, pal);
         return;
     }
     draw_welcome(frame, area, state, pal);
@@ -1272,7 +1299,7 @@ pub(crate) fn render_vt100_screen(
                 continue;
             }
             let text = vcell.contents();
-            dst.set_symbol(if text.is_empty() { " " } else { &text });
+            dst.set_symbol(if text.is_empty() { " " } else { text });
             if is_default_attrs {
                 dst.fg = Color::Reset;
                 dst.bg = Color::Reset;
@@ -1317,6 +1344,7 @@ fn draw_subagent_detail(
     tab: &TabDto,
     sub: &SubagentPaneDto,
     state: &MuxAppState,
+    hit_map: &mut MuxHitMap,
     pal: &MuxPalette,
 ) {
     let mut lines = vec![
@@ -1357,9 +1385,19 @@ fn draw_subagent_detail(
     for l in body.lines() {
         lines.push(Line::styled(l.to_owned(), Style::default().fg(pal.subtext)));
     }
+    let inner_w = usize::from(area.width.saturating_sub(4)).max(1);
+    let inner_h = usize::from(area.height.saturating_sub(2));
+    let wrapped_rows: usize = lines
+        .iter()
+        .map(|line| line.width().div_ceil(inner_w).max(1))
+        .sum();
+    let max_scroll = u16::try_from(wrapped_rows.saturating_sub(inner_h)).unwrap_or(u16::MAX);
+    hit_map.artifact_max_scroll = max_scroll;
+    let clamped_scroll = state.artifact_scroll.min(max_scroll);
+
     let block = Block::default()
         .title(Span::styled(
-            " Leaf Subagent Output (PgUp/PgDn to scroll) ",
+            " Leaf Subagent Output (Wheel/PgUp/PgDn to scroll) ",
             Style::default().fg(pal.text),
         ))
         .borders(Borders::ALL)
@@ -1370,7 +1408,7 @@ fn draw_subagent_detail(
         Paragraph::new(lines)
             .block(block)
             .wrap(Wrap { trim: false })
-            .scroll((state.artifact_scroll, 0)),
+            .scroll((clamped_scroll, 0)),
         area,
     );
 }
@@ -1468,6 +1506,19 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
         ]);
         render_row(frame, area, line, pal.panel_bg);
         return;
+    }
+
+    if state.active_pane_id.is_some() && state.parser.screen().scrollback() > 0 {
+        return render_footer_pairs(
+            frame,
+            area,
+            &[
+                ("Wheel/PgUp/PgDn", "scroll history"),
+                ("Home", "top"),
+                ("End/Esc", "back to live"),
+            ],
+            pal,
+        );
     }
 
     let pairs: &[(&str, &str)] = if state.mode == MuxMode::Attached && state.prefix_active {

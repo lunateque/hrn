@@ -19,9 +19,9 @@ use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
-    PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
-    TabRole, TabStatus, WorkspaceDto, generate_token,
+    PruneTabsResponse, PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    TabDto, TabRole, TabStatus, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
 use hrn_harness::AgentRuntime;
@@ -41,6 +41,9 @@ const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(8);
 const STARTUP_READY_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_READY_POLL_FALLBACK: Duration = Duration::from_millis(50);
+const STATUS_WATCH_IDLE_POLL: Duration = Duration::from_millis(500);
+const WORKING_IDLE_QUIET_SETTLE: Duration = Duration::from_millis(2500);
+const WORKING_IDLE_MIN_AGE_MS: u64 = 2500;
 const GIT_BRANCH_CACHE_TTL: Duration = Duration::from_secs(2);
 
 struct WorkspaceEntry {
@@ -604,6 +607,8 @@ impl MuxManager {
                 return Ok(existing);
             }
         };
+        self.enforce_tab_limits(tab_role, ws_binding.as_ref())
+            .await?;
 
         let base_url = self.base_url()?;
         let hook_token = generate_token()?;
@@ -665,7 +670,7 @@ impl MuxManager {
                 tab_id.clone(),
                 Arc::clone(&pane),
             )),
-            ready_watcher: Some(spawn_startup_ready_watcher(
+            ready_watcher: Some(spawn_tab_status_watcher(
                 Arc::clone(&self),
                 tab_id.clone(),
                 req.driver,
@@ -897,6 +902,125 @@ impl MuxManager {
         self.emit(MuxEvent::TabClosed { tab_id });
         self.sub_notify.notify_waiters();
         Ok(())
+    }
+
+    async fn enforce_tab_limits(
+        self: &Arc<Self>,
+        tab_role: TabRole,
+        ws_binding: Option<&WorkspaceBinding>,
+    ) -> Result<()> {
+        let (max_per_ws, max_total) = {
+            let cfg = lock_unpoisoned(&self.mux_config);
+            (cfg.max_tabs_per_workspace, cfg.max_total_tabs)
+        };
+        if tab_role == TabRole::Session
+            && max_per_ws > 0
+            && let Some(ws) = ws_binding
+        {
+            self.enforce_workspace_tab_limit(ws, max_per_ws).await?;
+        }
+        if max_total > 0 {
+            self.enforce_total_tab_limit(max_total).await?;
+        }
+        Ok(())
+    }
+
+    async fn enforce_workspace_tab_limit(
+        self: &Arc<Self>,
+        ws: &WorkspaceBinding,
+        max_per_ws: usize,
+    ) -> Result<()> {
+        loop {
+            let (count, victim) = {
+                let guard = lock_unpoisoned(&self.state);
+                let in_ws: Vec<PrunableCandidate> = guard
+                    .tabs
+                    .values()
+                    .filter(|t| {
+                        t.dto.workspace_id.as_deref() == Some(ws.id.as_str())
+                            && t.dto.effective_role() == TabRole::Session
+                    })
+                    .map(PrunableCandidate::from_entry)
+                    .collect();
+                (in_ws.len(), select_oldest_prunable_id(&in_ws))
+            };
+            if count < max_per_ws {
+                return Ok(());
+            }
+            if let Some(dead_id) = victim {
+                let _ = self.close_tab_inner(dead_id).await;
+                continue;
+            }
+            return Err(HrnError::Config(format!(
+                "workspace `{}` ({}) reached its session limit ({count}/{max_per_ws} live sessions); \
+                 close finished sessions with `hrn mux close <tab>`, clean exited ones with `hrn mux prune`, \
+                 or raise the cap with `hrn mux config --max-tabs-per-workspace <N>`",
+                ws.name, ws.id
+            )));
+        }
+    }
+
+    async fn enforce_total_tab_limit(self: &Arc<Self>, max_total: usize) -> Result<()> {
+        loop {
+            let (total, victim) = {
+                let guard = lock_unpoisoned(&self.state);
+                let all: Vec<PrunableCandidate> = guard
+                    .tabs
+                    .values()
+                    .map(PrunableCandidate::from_entry)
+                    .collect();
+                (all.len(), select_oldest_prunable_id(&all))
+            };
+            if total < max_total {
+                return Ok(());
+            }
+            if let Some(dead_id) = victim {
+                let _ = self.close_tab_inner(dead_id).await;
+                continue;
+            }
+            return Err(HrnError::Config(format!(
+                "hrn daemon reached its total tab limit ({total}/{max_total} live tabs); \
+                 close finished sessions with `hrn mux close <tab>`, clean exited ones with `hrn mux prune`, \
+                 or raise the cap with `hrn mux config --max-total-tabs <N>`"
+            )));
+        }
+    }
+
+    async fn prune_tabs_inner(
+        self: Arc<Self>,
+        workspace_id: Option<String>,
+    ) -> Result<PruneTabsResponse> {
+        let mut to_prune: Vec<(usize, String)> = {
+            let guard = lock_unpoisoned(&self.state);
+            if let Some(ws_id) = workspace_id.as_deref()
+                && !guard.workspaces.contains_key(ws_id)
+            {
+                return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+            }
+            guard
+                .tabs
+                .values()
+                .filter(|t| {
+                    workspace_id
+                        .as_deref()
+                        .is_none_or(|ws| t.dto.workspace_id.as_deref() == Some(ws))
+                })
+                .filter(|t| {
+                    prunable_priority(t.dto.effective_role(), t.dto.status, t.pane.is_alive())
+                        .is_some()
+                })
+                .map(|t| (t.dto.index, t.dto.id.clone()))
+                .collect()
+        };
+        to_prune.sort_by_key(|(idx, _)| *idx);
+
+        let mut pruned_tab_ids = Vec::with_capacity(to_prune.len());
+        for (_, tab_id) in to_prune {
+            if self.close_tab_inner(tab_id.clone()).await.is_ok() {
+                pruned_tab_ids.push(tab_id);
+            }
+        }
+        Ok(PruneTabsResponse { pruned_tab_ids })
     }
 
     fn ingest_hook_inner(
@@ -1432,6 +1556,11 @@ impl MuxBackend for MuxBackendHandle {
         Box::pin(async move { this.close_tab_inner(tab_id).await })
     }
 
+    fn prune_tabs(&self) -> BoxFuture<Result<PruneTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.prune_tabs_inner(None).await })
+    }
+
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>> {
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
@@ -1785,6 +1914,11 @@ impl MuxBackend for MuxBackendHandle {
         })
     }
 
+    fn prune_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<PruneTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.prune_tabs_inner(Some(workspace_id)).await })
+    }
+
     fn workspace_pane_snapshot(
         &self,
         workspace_id: String,
@@ -1809,6 +1943,10 @@ struct TabSpawnSpec<'a> {
     role: TabLaunchRole,
 }
 
+fn tab_hook_url(base_url: &str, tab_id: &str) -> String {
+    format!("{base_url}/api/hooks/{tab_id}")
+}
+
 fn spawn_tab_pane_and_job(
     spec: TabSpawnSpec<'_>,
 ) -> Result<(Arc<ProcessJob>, Arc<PtyPane>, Vec<CleanupGuard>)> {
@@ -1819,7 +1957,7 @@ fn spawn_tab_pane_and_job(
         model: spec.model,
         cols: spec.cols,
         rows: spec.rows,
-        hook_url: format!("{}/api/v1/mux/tabs/{}/hook", spec.base_url, spec.tab_id),
+        hook_url: tab_hook_url(spec.base_url, spec.tab_id),
         hook_token: spec.hook_token.to_owned(),
         job: Arc::clone(&job),
         role: spec.role,
@@ -2165,7 +2303,24 @@ fn record_passive_subagents(
     passive
 }
 
-fn spawn_startup_ready_watcher(
+fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -> bool {
+    let updated = {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if tab.dto.status != expected {
+            return false;
+        }
+        tab.dto.status = TabStatus::Idle;
+        tab.dto.updated_at_ms = now_unix_ms();
+        tab.snapshot_dto()
+    };
+    mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    true
+}
+
+fn spawn_tab_status_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
     driver: AgentDriverKind,
@@ -2173,52 +2328,137 @@ fn spawn_startup_ready_watcher(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut output_rx = pane.subscribe();
-        let deadline = Instant::now() + STARTUP_READY_WATCH_TIMEOUT;
+        let started_at = Instant::now();
+        let mut last_output_at = Instant::now();
+        let mut last_working_stamp: Option<u64> = None;
+
         loop {
             if !pane.is_alive() {
                 return;
             }
-            {
+            let status_and_stamp = {
                 let guard = lock_unpoisoned(&mgr.state);
-                let still_starting = guard
+                guard
                     .tabs
                     .get(&tab_id)
-                    .is_some_and(|t| t.dto.status == TabStatus::Starting);
-                if !still_starting {
-                    return;
+                    .map(|t| (t.dto.status, t.dto.updated_at_ms))
+            };
+            let Some((status, updated_at_ms)) = status_and_stamp else {
+                return;
+            };
+
+            if status == TabStatus::Working {
+                if last_working_stamp != Some(updated_at_ms) {
+                    last_working_stamp = Some(updated_at_ms);
+                    last_output_at = Instant::now();
                 }
+            } else {
+                last_working_stamp = None;
             }
-            let screen = pane.screen_text();
-            if is_screen_interactive_ready(driver, &screen) {
-                let updated = {
-                    let mut guard = lock_unpoisoned(&mgr.state);
-                    let Some(tab) = guard.tabs.get_mut(&tab_id) else {
-                        return;
-                    };
-                    if tab.dto.status != TabStatus::Starting {
-                        return;
+
+            let wait = match status {
+                TabStatus::Starting => {
+                    let screen = pane.screen_text();
+                    if is_screen_interactive_ready(driver, &screen)
+                        && transition_tab_to_idle(&mgr, &tab_id, TabStatus::Starting)
+                    {
+                        continue;
                     }
-                    tab.dto.status = TabStatus::Idle;
-                    tab.dto.updated_at_ms = now_unix_ms();
-                    tab.snapshot_dto()
-                };
-                mgr.emit(MuxEvent::TabUpdated { tab: updated });
-                return;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            let wait = remaining.min(STARTUP_READY_POLL_FALLBACK);
+                    if started_at.elapsed() < STARTUP_READY_WATCH_TIMEOUT {
+                        STARTUP_READY_POLL_FALLBACK
+                    } else {
+                        STATUS_WATCH_IDLE_POLL
+                    }
+                }
+                TabStatus::Working if driver != AgentDriverKind::Shell => {
+                    let age_ms = now_unix_ms().saturating_sub(updated_at_ms);
+                    if last_output_at.elapsed() >= WORKING_IDLE_QUIET_SETTLE
+                        && age_ms >= WORKING_IDLE_MIN_AGE_MS
+                        && is_screen_idle_after_work(driver, &pane.screen_text())
+                        && transition_tab_to_idle(&mgr, &tab_id, TabStatus::Working)
+                    {
+                        continue;
+                    }
+                    STATUS_WATCH_IDLE_POLL
+                }
+                TabStatus::Exited | TabStatus::Error => return,
+                TabStatus::Idle | TabStatus::WaitingInput | TabStatus::Working => {
+                    STATUS_WATCH_IDLE_POLL
+                }
+            };
+
             match tokio::time::timeout(wait, output_rx.recv()).await {
                 Ok(Err(broadcast::error::RecvError::Closed)) => return,
                 Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
                     while output_rx.try_recv().is_ok() {}
+                    last_output_at = Instant::now();
                 }
                 Err(_) => {}
             }
         }
     })
+}
+
+fn bottom_non_empty_lines(screen: &str, max_lines: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(max_lines)
+        .collect();
+    lines.reverse();
+    lines
+}
+
+fn has_active_busy_or_prompt_blocker(lines: &[&str]) -> bool {
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("esc to interrupt")
+            || lower.contains("ctrl+c to interrupt")
+            || lower.contains("esc to cancel")
+            || lower.contains("ctrl+c to cancel")
+            || lower.contains("working (")
+            || lower.contains("running…")
+            || lower.contains("thinking…")
+            || lower.contains("compacting…")
+            || lower.contains("no, exit")
+            || lower.contains("yes, i trust")
+            || lower.contains("do you want to proceed")
+            || lower.contains("allow once")
+            || lower.contains("yes, allow")
+    })
+}
+
+fn is_screen_idle_after_work(driver: AgentDriverKind, screen: &str) -> bool {
+    if driver == AgentDriverKind::Shell {
+        return false;
+    }
+    let bottom = bottom_non_empty_lines(screen, 12);
+    if bottom.is_empty() || has_active_busy_or_prompt_blocker(&bottom) {
+        return false;
+    }
+    let tail_start = bottom.len().saturating_sub(6);
+    let tail = bottom.get(tail_start..).unwrap_or(&bottom);
+    let has_prompt_prefix = |prefixes: &[&str]| {
+        tail.iter().any(|line| {
+            let trimmed = line.trim_start();
+            prefixes.iter().any(|p| trimmed.starts_with(p)) || trimmed == ">" || trimmed == "❯"
+        })
+    };
+    match driver {
+        AgentDriverKind::Claude | AgentDriverKind::Hrn => has_prompt_prefix(&["❯", "> "]),
+        AgentDriverKind::Codex => {
+            has_prompt_prefix(&["›"])
+                || tail
+                    .iter()
+                    .any(|line| line.contains("? for shortcuts") || line.contains("Ask Codex"))
+        }
+        AgentDriverKind::Agy => {
+            has_prompt_prefix(&["> ", "❯"])
+                || tail.iter().any(|line| line.contains("Type a message"))
+        }
+        AgentDriverKind::Shell => false,
+    }
 }
 
 fn is_screen_interactive_ready(driver: AgentDriverKind, screen: &str) -> bool {
@@ -2254,6 +2494,51 @@ fn push_chat_entry(history: &mut Vec<ChatTurnEntry>, entry: ChatTurnEntry) {
         let excess = history.len() - MAX_CHAT_HISTORY;
         history.drain(..excess);
     }
+}
+
+struct PrunableCandidate {
+    id: String,
+    role: TabRole,
+    status: TabStatus,
+    alive: bool,
+    updated_at_ms: u64,
+    index: usize,
+}
+
+impl PrunableCandidate {
+    fn from_entry(entry: &TabEntry) -> Self {
+        Self {
+            id: entry.dto.id.clone(),
+            role: entry.dto.effective_role(),
+            status: entry.dto.status,
+            alive: entry.pane.is_alive(),
+            updated_at_ms: entry.dto.updated_at_ms,
+            index: entry.dto.index,
+        }
+    }
+}
+
+const fn prunable_priority(role: TabRole, status: TabStatus, alive: bool) -> Option<u8> {
+    if !matches!(role, TabRole::Session) {
+        return None;
+    }
+    match status {
+        TabStatus::Exited => Some(0),
+        TabStatus::Error => Some(1),
+        _ if !alive => Some(2),
+        _ => None,
+    }
+}
+
+fn select_oldest_prunable_id(candidates: &[PrunableCandidate]) -> Option<String> {
+    candidates
+        .iter()
+        .filter_map(|c| {
+            let prio = prunable_priority(c.role, c.status, c.alive)?;
+            Some(((prio, c.updated_at_ms, c.index), c.id.as_str()))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, id)| id.to_owned())
 }
 
 #[cfg(test)]
@@ -2298,6 +2583,90 @@ mod tests {
     }
 
     #[test]
+    fn tab_hook_url_matches_daemon_api_hooks_route() {
+        assert_eq!(
+            tab_hook_url("http://127.0.0.1:43123", "tab_7"),
+            "http://127.0.0.1:43123/api/hooks/tab_7"
+        );
+    }
+
+    #[test]
+    fn working_idle_fallback_detects_finished_prompts_and_blocks_busy_or_permission_screens() {
+        // Real finished Claude screen (e.g. after Stop hook failed to deliver)
+        let claude_done = "\
+All facts verified cleanly.\n\
+\n\
+✻ Brewed for 8m 20s · done 10:17 PM\n\
+──────────────────────────────────────────────────\n\
+❯ \n\
+──────────────────────────────────────────────────\n\
+? for shortcuts · bypass permissions on\n";
+        assert!(is_screen_idle_after_work(
+            AgentDriverKind::Claude,
+            claude_done
+        ));
+
+        // Busy Claude screen still executing a turn (even with queued prompt box visible)
+        let claude_busy = "\
+● Bash(cargo test --workspace)\n\
+✽ Pondering… (esc to interrupt · 14s)\n\
+──────────────────────────────────────────────────\n\
+❯ \n\
+──────────────────────────────────────────────────\n";
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Claude,
+            claude_busy
+        ));
+
+        // Claude permission confirmation modal must never flip to Idle
+        let claude_perm = "\
+Bash command: git push\n\
+Do you want to proceed?\n\
+❯ 1. Yes\n\
+  2. No\n";
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Claude,
+            claude_perm
+        ));
+
+        // Codex busy vs finished
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Codex,
+            "• Working (12s • esc to interrupt)\n› \n"
+        ));
+        assert!(is_screen_idle_after_work(
+            AgentDriverKind::Codex,
+            "Done refactoring.\n› \n? for shortcuts\n"
+        ));
+
+        // Agy busy vs finished
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Agy,
+            "Thinking…\nPress Esc to cancel\n> \n"
+        ));
+        assert!(is_screen_idle_after_work(
+            AgentDriverKind::Agy,
+            "All checks passed.\n> Type a message...\n"
+        ));
+
+        // Hrn busy vs finished
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Hrn,
+            "Running… (esc to cancel)\n❯ \n"
+        ));
+        assert!(is_screen_idle_after_work(
+            AgentDriverKind::Hrn,
+            "Summary complete.\n❯ \n"
+        ));
+
+        // Shell never uses Working -> Idle fallback
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Shell,
+            "PS C:\\Users\\Anek> \n"
+        ));
+    }
+
+    #[test]
     fn parse_git_head_extracts_branch_and_detached_sha() {
         assert_eq!(
             parse_git_head("ref: refs/heads/feat/hrn-mux\n").as_deref(),
@@ -2308,6 +2677,67 @@ mod tests {
             Some("810e9c6")
         );
         assert_eq!(parse_git_head("   "), None);
+    }
+
+    #[test]
+    fn prunable_selection_prioritizes_oldest_exited_session_and_skips_orchestrators() {
+        let mk = |id: &str,
+                  role: TabRole,
+                  status: TabStatus,
+                  alive: bool,
+                  updated_at_ms: u64,
+                  index: usize| PrunableCandidate {
+            id: id.to_owned(),
+            role,
+            status,
+            alive,
+            updated_at_ms,
+            index,
+        };
+        let list = vec![
+            mk("tab_0", TabRole::Director, TabStatus::Exited, false, 10, 0),
+            mk(
+                "tab_1",
+                TabRole::Subdirector,
+                TabStatus::Exited,
+                false,
+                20,
+                1,
+            ),
+            mk("tab_2", TabRole::Session, TabStatus::Idle, true, 30, 2),
+            mk("tab_3", TabRole::Session, TabStatus::Error, false, 40, 3),
+            mk("tab_4", TabRole::Session, TabStatus::Exited, false, 90, 4),
+            mk("tab_5", TabRole::Session, TabStatus::Exited, false, 50, 5),
+        ];
+        assert_eq!(select_oldest_prunable_id(&list).as_deref(), Some("tab_5"));
+
+        // When no Exited session exists, fall back to oldest Error session.
+        let no_exited = vec![
+            mk("tab_0", TabRole::Director, TabStatus::Exited, false, 10, 0),
+            mk("tab_2", TabRole::Session, TabStatus::Working, true, 30, 2),
+            mk("tab_3", TabRole::Session, TabStatus::Error, false, 80, 3),
+            mk("tab_4", TabRole::Session, TabStatus::Error, false, 40, 4),
+        ];
+        assert_eq!(
+            select_oldest_prunable_id(&no_exited).as_deref(),
+            Some("tab_4")
+        );
+
+        // When all sessions are live, return None (never evict live work).
+        let all_live = vec![
+            mk("tab_0", TabRole::Director, TabStatus::Exited, false, 10, 0),
+            mk(
+                "tab_1",
+                TabRole::Subdirector,
+                TabStatus::Error,
+                false,
+                20,
+                1,
+            ),
+            mk("tab_2", TabRole::Session, TabStatus::Idle, true, 30, 2),
+            mk("tab_3", TabRole::Session, TabStatus::Working, true, 40, 3),
+        ];
+        assert_eq!(select_oldest_prunable_id(&all_live), None);
     }
 
     #[test]
