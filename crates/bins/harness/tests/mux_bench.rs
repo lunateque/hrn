@@ -246,6 +246,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             is_conductor: false,
             cols: Some(120),
             rows: Some(36),
+            notify_tab_id: None,
         })
         .await
         .map_err(|e| format!("create_tab 1: {e}"))?;
@@ -261,6 +262,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             is_conductor: false,
             cols: Some(120),
             rows: Some(36),
+            notify_tab_id: None,
         })
         .await
         .map_err(|e| format!("create_tab 2: {e}"))?;

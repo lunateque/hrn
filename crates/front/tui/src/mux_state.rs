@@ -1388,6 +1388,7 @@ impl MuxAppState {
             is_conductor: false,
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
+            notify_tab_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1630,6 +1631,7 @@ impl MuxAppState {
                     is_conductor: false,
                     cols: Some(self.pane_cols),
                     rows: Some(self.pane_rows),
+                    notify_tab_id: None,
                 };
                 match backend.create_tab(req) {
                     Ok(tab) => {
@@ -1717,6 +1719,7 @@ impl MuxAppState {
                                 is_conductor: false,
                                 cols: Some(self.pane_cols),
                                 rows: Some(self.pane_rows),
+                                notify_tab_id: None,
                             };
                             match backend.create_tab(tab_req) {
                                 Ok(tab) => {
@@ -1906,6 +1909,7 @@ impl MuxAppState {
             is_conductor: true,
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
+            notify_tab_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1988,6 +1992,7 @@ impl MuxAppState {
             is_conductor: false,
             cols: Some(self.pane_cols),
             rows: Some(self.pane_rows),
+            notify_tab_id: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {

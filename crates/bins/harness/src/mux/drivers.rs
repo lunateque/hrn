@@ -290,6 +290,11 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
              Only spawn a new persistent session (`hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`) \
              when the user wants a long-lived interactive worker or multi-turn task; reuse existing idle sessions via \
              `hrn mux send <session> \"<prompt>\"` when appropriate. \
+             Zero-token sleep & wakeup: `hrn mux new` and `hrn mux send` automatically register you for wakeup notifications \
+             (use `--no-notify` to opt out). After delegating work, end your turn immediately so you sleep at zero API tokens — \
+             the daemon automatically wakes you with a coalesced `[hrn-notify]` digest when delegated sessions finish, need input, or exit. \
+             If you need to stay inside the current turn and wait cheaply at zero tokens, use \
+             `hrn mux wait [session...] [--any] [--on idle|exit|change] [--timeout 300]`. NEVER busy-poll with `sleep` loops. \
              Always monitor sessions you spawn (`hrn mux ls`, `hrn mux screen <session>`) and close temporary sessions \
              once finished (`hrn mux close <session>`, or `hrn mux prune` for exited sessions) so tabs never pile up \
              or hit session caps. You can also rename tabs (`hrn mux rename <session> <title>`). \
@@ -303,10 +308,15 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
              For quick one-shot research, checks, or reviews, prefer flat `hrn sub` leaf tasks (`hrn sub spawn ... --wait`) rather than \
              opening persistent tabs. Only spawn persistent sessions (`hrn mux new`) or Sub-directors (`hrn mux subdirector`) when \
              needed for ongoing/multi-turn work, and reuse existing idle tabs when possible. \
+             Zero-token sleep & wakeup: `hrn mux new` and `hrn mux send` automatically register you for wakeup notifications \
+             (use `--no-notify` to opt out). After delegating work, end your turn immediately so you sleep at zero API tokens — \
+             the daemon automatically wakes you with a coalesced `[hrn-notify]` digest when delegated tabs finish, need input, or exit. \
+             If you need to stay inside the current turn and wait cheaply at zero tokens, use \
+             `hrn mux wait [tab...] [--any] [--on idle|exit|change] [--timeout 300]`. NEVER busy-poll with `sleep` loops. \
              Keep the daemon clean: check `hrn mux ls` / `hrn mux screen <tab>` and close finished temporary sessions via \
              `hrn mux close <tab>` (or `hrn mux prune` for exited sessions) so tabs do not pile up or hit session limits. \
              Available commands: `hrn mux ws ls|new|rename|close`, `hrn mux subdirector --workspace <ws>`, \
-             `hrn mux ls|new|send|screen|rename|close|prune`, `hrn mux config`."
+             `hrn mux ls|new|send|wait|screen|rename|close|prune`, `hrn mux config`."
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {

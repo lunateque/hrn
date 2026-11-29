@@ -247,6 +247,17 @@ impl IpcClient {
         path: &str,
         body: Option<&Req>,
     ) -> Result<Resp> {
+        self.request_json_with_timeout(method, path, body, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn request_json_with_timeout<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+        timeout: Duration,
+    ) -> Result<Resp> {
         let bytes = match body {
             Some(payload) => Bytes::from(serde_json::to_vec(payload)?),
             None => Bytes::new(),
@@ -261,13 +272,13 @@ impl IpcClient {
             (self.open_http1_sender().await?, false)
         };
         let req = self.build_request(method.clone(), path, bytes.clone())?;
-        let resp = match tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(req)).await {
+        let resp = match tokio::time::timeout(timeout, sender.send_request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) if reused && (err.is_closed() || err.is_canceled()) => {
                 // Idle keep-alive socket was closed by the daemon before request transmission.
                 sender = self.open_http1_sender().await?;
                 let retry_req = self.build_request(method, path, bytes)?;
-                tokio::time::timeout(DEFAULT_TIMEOUT, sender.send_request(retry_req))
+                tokio::time::timeout(timeout, sender.send_request(retry_req))
                     .await
                     .map_err(|_| HrnError::Io("daemon HTTP request timed out".to_owned()))?
                     .map_err(|e| HrnError::Io(format!("daemon HTTP request failed: {e}")))?
