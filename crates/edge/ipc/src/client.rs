@@ -129,6 +129,15 @@ impl IpcClient {
         self.addr
     }
 
+    /// Whether `self` and `other` target the exact same daemon socket address, bearer token, and
+    /// pinned host key.
+    #[must_use]
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.addr == other.addr
+            && ct_eq(self.token.as_bytes(), other.token.as_bytes())
+            && self.expected_host_key == other.expected_host_key
+    }
+
     pub(crate) fn token_str(&self) -> &str {
         &self.token
     }

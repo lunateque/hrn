@@ -35,7 +35,7 @@ fn draw_daemon_config_modal(
     form: &DaemonConfigForm,
     pal: &MuxPalette,
 ) {
-    let popup = centered_rect(area, 78, 23);
+    let popup = centered_rect(area, 78, 24);
     frame.render_widget(Clear, popup);
     let title = if form.is_wizard {
         " hrn Daemon Setup Wizard "
@@ -141,6 +141,13 @@ fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Li
             "restore workspaces on daemon boot",
             pal,
         ),
+        toggle_row(
+            form.field == 9,
+            "Save sessions   ",
+            form.persist_sessions,
+            "persist tabs & resume sessions on boot",
+            pal,
+        ),
     ];
     rows.extend(build_daemon_guardrail_rows(form, pal));
     rows
@@ -149,7 +156,7 @@ fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Li
 fn build_daemon_guardrail_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Line<'static>> {
     vec![
         limit_row(
-            form.field == 9,
+            form.field == 10,
             "Max tabs / ws   ",
             form.max_tabs_per_workspace,
             "tabs",
@@ -157,7 +164,7 @@ fn build_daemon_guardrail_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec
             pal,
         ),
         limit_row(
-            form.field == 10,
+            form.field == 11,
             "Max total tabs  ",
             form.max_total_tabs,
             "tabs",
@@ -165,14 +172,14 @@ fn build_daemon_guardrail_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec
             pal,
         ),
         toggle_row(
-            form.field == 11,
+            form.field == 12,
             "Director wakeup ",
             form.orchestrator_notify,
             "wake idle Directors when delegated tabs finish",
             pal,
         ),
         limit_row(
-            form.field == 12,
+            form.field == 13,
             "Wakeup cap / hr ",
             form.notify_max_per_hour,
             "/hr",

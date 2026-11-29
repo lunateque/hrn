@@ -165,6 +165,7 @@ pub(crate) struct TabLaunchContext {
     pub(crate) driver: AgentDriverKind,
     pub(crate) cwd: PathBuf,
     pub(crate) model: Option<String>,
+    pub(crate) resume_session_id: Option<String>,
     pub(crate) cols: u16,
     pub(crate) rows: u16,
     pub(crate) hook_url: String,
@@ -189,7 +190,7 @@ pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSp
     let (program, args, cleanup_guards) = match ctx.driver {
         AgentDriverKind::Claude => build_claude_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
         AgentDriverKind::Codex => build_codex_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
-        AgentDriverKind::Agy => build_agy_spec(&hrn_exe, ctx)?,
+        AgentDriverKind::Agy => build_agy_spec(&hrn_exe, ctx, is_leaf)?,
         AgentDriverKind::Hrn => build_hrn_spec(&hrn_exe, ctx, &system_prompt, is_leaf),
         AgentDriverKind::Shell => build_shell_spec(),
     };
@@ -329,6 +330,16 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
     }
 }
 
+fn clean_resume_session_id(ctx: &TabLaunchContext, is_leaf: bool) -> Option<&str> {
+    if is_leaf {
+        return None;
+    }
+    ctx.resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn build_claude_spec(
     hrn_exe: &Path,
     ctx: &TabLaunchContext,
@@ -361,11 +372,52 @@ fn build_claude_spec(
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
+    if let Some(sid) = clean_resume_session_id(ctx, is_leaf) {
+        args.push("--resume".to_owned());
+        args.push(sid.to_owned());
+    }
     Ok((
         resolve_claude_binary(),
         args,
         vec![CleanupGuard::TempFile(guard)],
     ))
+}
+
+fn build_codex_args(ctx: &TabLaunchContext, system_prompt: &str, is_leaf: bool) -> Vec<String> {
+    let resume_id = clean_resume_session_id(ctx, is_leaf);
+    let mut args = Vec::with_capacity(14);
+    if resume_id.is_some() {
+        args.push("resume".to_owned());
+    }
+    args.extend([
+        "-c".to_owned(),
+        "check_for_update_on_startup=false".to_owned(),
+        "--dangerously-bypass-hook-trust".to_owned(),
+        "-c".to_owned(),
+        build_codex_trust_projects_toml(&ctx.cwd),
+        "-c".to_owned(),
+        format!(
+            "developer_instructions={}",
+            toml_basic_string(system_prompt)
+        ),
+    ]);
+    if is_leaf {
+        args.push("-c".to_owned());
+        args.push("features.multi_agent=false".to_owned());
+    }
+    if let Some(model) = ctx
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        args.push("-m".to_owned());
+        args.push(model.to_owned());
+    }
+    if let Some(sid) = resume_id {
+        args.push(sid.to_owned());
+    }
+    args
 }
 
 fn build_codex_spec(
@@ -380,46 +432,11 @@ fn build_codex_spec(
     let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
         merge_codex_hooks_json(existing, &exe_owned)
     })?;
-
-    let mut args = vec![
-        "-c".to_owned(),
-        "check_for_update_on_startup=false".to_owned(),
-        "--dangerously-bypass-hook-trust".to_owned(),
-        "-c".to_owned(),
-        build_codex_trust_projects_toml(&ctx.cwd),
-        "-c".to_owned(),
-        format!(
-            "developer_instructions={}",
-            toml_basic_string(system_prompt)
-        ),
-    ];
-    if is_leaf {
-        args.push("-c".to_owned());
-        args.push("features.multi_agent=false".to_owned());
-    }
-    if let Some(model) = ctx
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        args.push("-m".to_owned());
-        args.push(model.to_owned());
-    }
+    let args = build_codex_args(ctx, system_prompt, is_leaf);
     Ok((codex_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
-fn build_agy_spec(
-    hrn_exe: &Path,
-    ctx: &TabLaunchContext,
-) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
-    let agy_bin = resolve_agy_binary()?;
-    let hooks_path = ctx.cwd.join(".agents").join("hooks.json");
-    let exe_owned = hrn_exe.to_path_buf();
-    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
-        merge_agy_hooks_json(existing, &exe_owned)
-    })?;
-
+fn build_agy_args(ctx: &TabLaunchContext, is_leaf: bool) -> Result<Vec<String>> {
     let canonical = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let clean_path = strip_verbatim_prefix(&canonical);
     let settings = serde_json::to_string(&json!({
@@ -435,6 +452,25 @@ fn build_agy_spec(
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
+    if let Some(sid) = clean_resume_session_id(ctx, is_leaf) {
+        args.push("--resume".to_owned());
+        args.push(sid.to_owned());
+    }
+    Ok(args)
+}
+
+fn build_agy_spec(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+    is_leaf: bool,
+) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
+    let agy_bin = resolve_agy_binary()?;
+    let hooks_path = ctx.cwd.join(".agents").join("hooks.json");
+    let exe_owned = hrn_exe.to_path_buf();
+    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
+        merge_agy_hooks_json(existing, &exe_owned)
+    })?;
+    let args = build_agy_args(ctx, is_leaf)?;
     Ok((agy_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
@@ -457,6 +493,10 @@ fn build_hrn_spec(
     {
         args.push("--model".to_owned());
         args.push(model.to_owned());
+    }
+    if let Some(sid) = clean_resume_session_id(ctx, is_leaf) {
+        args.push("--resume".to_owned());
+        args.push(sid.to_owned());
     }
     if is_leaf {
         args.push("--no-session".to_owned());
@@ -1100,6 +1140,7 @@ mod tests {
             driver: AgentDriverKind::Hrn,
             cwd: PathBuf::from("."),
             model: None,
+            resume_session_id: None,
             cols: 80,
             rows: 24,
             hook_url: "http://127.0.0.1:9999/api/hooks/tab_1".to_owned(),
@@ -1276,6 +1317,7 @@ mod tests {
             driver: AgentDriverKind::Hrn,
             cwd: PathBuf::from("."),
             model: None,
+            resume_session_id: None,
             cols: 120,
             rows: 36,
             hook_url: "http://127.0.0.1:9999/hook".to_owned(),
@@ -1347,5 +1389,167 @@ mod tests {
         assert!(!leaf.contains_key("HRN_WS_TOKEN"));
         assert!(!leaf.contains_key("HRN_HUB_ADMIN"));
         assert!(!leaf.contains_key("HRN_MUX_ADMIN_TOKEN"));
+    }
+
+    fn sample_resume_ctx(
+        job: &Arc<ProcessJob>,
+        driver: AgentDriverKind,
+        resume_session_id: Option<&str>,
+        role: TabLaunchRole,
+    ) -> TabLaunchContext {
+        TabLaunchContext {
+            driver,
+            cwd: PathBuf::from("."),
+            model: Some("test-model".to_owned()),
+            resume_session_id: resume_session_id.map(str::to_owned),
+            cols: 120,
+            rows: 36,
+            hook_url: "http://127.0.0.1:9999/hook".to_owned(),
+            hook_token: "hook_tok".to_owned(),
+            job: Arc::clone(job),
+            role,
+        }
+    }
+
+    #[test]
+    fn native_resume_flags_formatted_per_driver() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let main_role = || TabLaunchRole::Main {
+            tab_id: "tab_1".to_owned(),
+            tab_token: "t1".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        };
+        let hrn_exe = Path::new("/bin/hrn");
+
+        let (_, claude_args, _) = build_claude_spec(
+            hrn_exe,
+            &sample_resume_ctx(
+                &job,
+                AgentDriverKind::Claude,
+                Some("sess-claude-1"),
+                main_role(),
+            ),
+            "sys",
+            false,
+        )
+        .expect("claude spec");
+        let idx = claude_args
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("claude --resume");
+        assert_eq!(
+            claude_args.get(idx + 1).map(String::as_str),
+            Some("sess-claude-1")
+        );
+
+        let codex_resume = build_codex_args(
+            &sample_resume_ctx(
+                &job,
+                AgentDriverKind::Codex,
+                Some("sess-codex-2"),
+                main_role(),
+            ),
+            "sys",
+            false,
+        );
+        assert_eq!(codex_resume.first().map(String::as_str), Some("resume"));
+        assert_eq!(
+            codex_resume.last().map(String::as_str),
+            Some("sess-codex-2")
+        );
+        assert!(
+            codex_resume
+                .iter()
+                .any(|a| a == "--dangerously-bypass-hook-trust")
+        );
+
+        let codex_fresh = build_codex_args(
+            &sample_resume_ctx(&job, AgentDriverKind::Codex, None, main_role()),
+            "sys",
+            false,
+        );
+        assert_ne!(codex_fresh.first().map(String::as_str), Some("resume"));
+
+        let agy_resume = build_agy_args(
+            &sample_resume_ctx(&job, AgentDriverKind::Agy, Some("conv-agy-3"), main_role()),
+            false,
+        )
+        .expect("agy args");
+        let idx = agy_resume
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("agy --resume");
+        assert_eq!(
+            agy_resume.get(idx + 1).map(String::as_str),
+            Some("conv-agy-3")
+        );
+
+        let (_, hrn_resume, _) = build_hrn_spec(
+            hrn_exe,
+            &sample_resume_ctx(&job, AgentDriverKind::Hrn, Some("hrn-4"), main_role()),
+            "sys",
+            false,
+        );
+        assert_eq!(hrn_resume.first().map(String::as_str), Some("chat"));
+        let idx = hrn_resume
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("hrn --resume");
+        assert_eq!(hrn_resume.get(idx + 1).map(String::as_str), Some("hrn-4"));
+    }
+
+    #[test]
+    fn native_resume_flags_blocked_for_leaf_subagents() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let leaf_role = || TabLaunchRole::LeafSubagent {
+            sub_id: "sub_1".to_owned(),
+            role: "scout".to_owned(),
+            instructions: String::new(),
+        };
+        let hrn_exe = Path::new("/bin/hrn");
+
+        let (_, claude_leaf, _) = build_claude_spec(
+            hrn_exe,
+            &sample_resume_ctx(
+                &job,
+                AgentDriverKind::Claude,
+                Some("sess-claude-1"),
+                leaf_role(),
+            ),
+            "sys",
+            true,
+        )
+        .expect("claude leaf spec");
+        assert!(!claude_leaf.iter().any(|a| a == "--resume"));
+
+        let codex_leaf = build_codex_args(
+            &sample_resume_ctx(
+                &job,
+                AgentDriverKind::Codex,
+                Some("sess-codex-2"),
+                leaf_role(),
+            ),
+            "sys",
+            true,
+        );
+        assert_ne!(codex_leaf.first().map(String::as_str), Some("resume"));
+        assert!(!codex_leaf.iter().any(|a| a == "sess-codex-2"));
+
+        let agy_leaf = build_agy_args(
+            &sample_resume_ctx(&job, AgentDriverKind::Agy, Some("conv-agy-3"), leaf_role()),
+            true,
+        )
+        .expect("agy leaf args");
+        assert!(!agy_leaf.iter().any(|a| a == "--resume"));
+
+        let (_, hrn_leaf, _) = build_hrn_spec(
+            hrn_exe,
+            &sample_resume_ctx(&job, AgentDriverKind::Hrn, Some("hrn-4"), leaf_role()),
+            "sys",
+            true,
+        );
+        assert!(!hrn_leaf.iter().any(|a| a == "--resume"));
+        assert!(hrn_leaf.iter().any(|a| a == "--no-session"));
     }
 }

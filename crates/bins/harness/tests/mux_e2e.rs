@@ -1077,15 +1077,18 @@ async fn capture_live_subdirector_env(
         "@(\"HRN_ROLE=$($env:HRN_ROLE)\",\"HRN_WORKSPACE_ID=$($env:HRN_WORKSPACE_ID)\",\
          \"HRN_WS_TOKEN=$($env:HRN_WS_TOKEN)\",\"HRN_MUX_URL=$($env:HRN_MUX_URL)\",\
          \"HRN_HUB_ADMIN=$($env:HRN_HUB_ADMIN)\",\"HRN_MUX_ADMIN_TOKEN=$($env:HRN_MUX_ADMIN_TOKEN)\",\
-         \"HRN_TAB_ID=$($env:HRN_TAB_ID)\",\"HRN_TAB_TOKEN=$($env:HRN_TAB_TOKEN)\") \
+         \"HRN_TAB_ID=$($env:HRN_TAB_ID)\",\"HRN_TAB_TOKEN=$($env:HRN_TAB_TOKEN)\",\
+         \"HRN_HOOK_URL=$($env:HRN_HOOK_URL)\",\"HRN_HOOK_TOKEN=$($env:HRN_HOOK_TOKEN)\") \
          | Set-Content -LiteralPath '{dump_s}'; Set-Content -LiteralPath '{done_s}' -Value 'ok'\r"
     );
     #[cfg(not(windows))]
     let cmd = format!(
         "printf 'HRN_ROLE=%s\\nHRN_WORKSPACE_ID=%s\\nHRN_WS_TOKEN=%s\\nHRN_MUX_URL=%s\\n\
-         HRN_HUB_ADMIN=%s\\nHRN_MUX_ADMIN_TOKEN=%s\\nHRN_TAB_ID=%s\\nHRN_TAB_TOKEN=%s\\n' \
+         HRN_HUB_ADMIN=%s\\nHRN_MUX_ADMIN_TOKEN=%s\\nHRN_TAB_ID=%s\\nHRN_TAB_TOKEN=%s\\n\
+         HRN_HOOK_URL=%s\\nHRN_HOOK_TOKEN=%s\\n' \
          \"$HRN_ROLE\" \"$HRN_WORKSPACE_ID\" \"$HRN_WS_TOKEN\" \"$HRN_MUX_URL\" \
          \"$HRN_HUB_ADMIN\" \"$HRN_MUX_ADMIN_TOKEN\" \"$HRN_TAB_ID\" \"$HRN_TAB_TOKEN\" \
+         \"$HRN_HOOK_URL\" \"$HRN_HOOK_TOKEN\" \
          > '{dump_s}' && printf ok > '{done_s}'\r"
     );
 
@@ -1879,6 +1882,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                     cols: None,
                     rows: None,
                     notify_tab_id: Some("tab_0".to_owned()),
+                    resume_session_id: None,
                 }
             )
             .await
@@ -1929,6 +1933,320 @@ where
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+}
+
+fn post_hook_via_sink(
+    env: &E2eEnv,
+    hook_env: &BTreeMap<String, String>,
+    driver: &str,
+    event: &str,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = env.hrn_cmd(&["hook-sink", "--driver", driver, "--event", event]);
+    for (k, v) in hook_env {
+        if !v.is_empty() {
+            cmd.env(k, v);
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn `hrn hook-sink`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let raw = serde_json::to_vec(payload).map_err(|e| format!("encode hook payload: {e}"))?;
+        stdin
+            .write_all(&raw)
+            .map_err(|e| format!("write hook payload: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait `hrn hook-sink`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`hrn hook-sink` failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mux_session_persistence_and_claude_idle_prompt_e2e() -> Result<(), String> {
+    let env = E2eEnv::hermetic("persist-idle")?;
+    let cfg_raw = env.run_hrn_ok(&[
+        "mux",
+        "config",
+        "--director-driver",
+        "shell",
+        "--subdirector-driver",
+        "shell",
+        "--default-driver",
+        "shell",
+        "--director-auto-start",
+        "true",
+        "--subdirector-auto-start",
+        "true",
+        "--persist-sessions",
+        "true",
+        "--orchestrator-notify",
+        "true",
+        "--json",
+    ])?;
+    let cfg: MuxConfigDto =
+        serde_json::from_str(&cfg_raw).map_err(|e| format!("parse config `{cfg_raw}`: {e}"))?;
+    assert!(
+        cfg.persist_sessions,
+        "persist_sessions should default/stay true"
+    );
+
+    let dir_a = env.work_dir.join("alpha");
+    std::fs::create_dir_all(&dir_a).map_err(|e| format!("mkdir alpha: {e}"))?;
+    let ws_a: WorkspaceDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_a.to_string_lossy(),
+        "--name",
+        "alpha",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse ws alpha: {e}"))?;
+
+    let subdir: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        "alpha",
+        "--driver",
+        "shell",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse subdirector: {e}"))?;
+    let client = env.ipc_client()?;
+    wait_for_tab_status(
+        &client,
+        &subdir.id,
+        Duration::from_secs(15),
+        "subdirector Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    let sub_env = capture_live_subdirector_env(&client, &subdir.pane_id, &dir_a).await?;
+
+    verify_claude_idle_prompt_keeps_subdirector_wakeable(&env, &client, &sub_env, &subdir.id)
+        .await?;
+    verify_persisted_sessions_restore_on_restart(&env, &client, &ws_a).await?;
+
+    let off_cfg: MuxConfigDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "config",
+        "--persist-sessions",
+        "false",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse persist_sessions=false config: {e}"))?;
+    assert!(!off_cfg.persist_sessions);
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    diag("mux_session_persistence_and_claude_idle_prompt_e2e PASSED");
+    Ok(())
+}
+
+async fn verify_claude_idle_prompt_keeps_subdirector_wakeable(
+    env: &E2eEnv,
+    client: &IpcClient,
+    sub_env: &BTreeMap<String, String>,
+    subdir_id: &str,
+) -> Result<(), String> {
+    let transcript_file = env.work_dir.join("subdir-transcript.jsonl");
+    std::fs::write(
+        &transcript_file,
+        "{\"type\":\"assistant\",\"text\":\"ready\"}\n",
+    )
+    .map_err(|e| format!("write transcript: {e}"))?;
+    post_hook_via_sink(
+        env,
+        sub_env,
+        "claude",
+        "Notification",
+        &serde_json::json!({
+            "session_id": "sess-subdir-idle-1",
+            "transcript_path": transcript_file.to_string_lossy(),
+            "notification_type": "idle_prompt",
+            "message": "Claude is waiting for your input"
+        }),
+    )?;
+    let subdir_after_idle = wait_for_tab_status(
+        client,
+        subdir_id,
+        Duration::from_secs(10),
+        "subdirector cli_session_id populated",
+        |t| t.cli_session_id.as_deref() == Some("sess-subdir-idle-1"),
+    )
+    .await?;
+    assert_eq!(
+        subdir_after_idle.status,
+        TabStatus::Idle,
+        "Claude idle_prompt notification must keep Sub-director Idle"
+    );
+    assert_ne!(
+        subdir_after_idle.last_message.as_deref(),
+        Some("Claude is waiting for your input"),
+        "Claude idle_prompt must not overwrite last_message"
+    );
+    verify_idle_prompt_subdirector_still_wakes(env, client, sub_env, subdir_id).await
+}
+
+async fn verify_persisted_sessions_restore_on_restart(
+    env: &E2eEnv,
+    client: &IpcClient,
+    ws_a: &WorkspaceDto,
+) -> Result<(), String> {
+    let keep_tab = spawn_shell_tab(env, "alpha", "keep-me")?;
+    let resume_tab: TabDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "with-resume",
+        "--resume",
+        "sess-explicit-9",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse with-resume tab: {e}"))?;
+    assert_eq!(
+        resume_tab.cli_session_id, None,
+        "shell driver must ignore --resume"
+    );
+    for (id, label) in [
+        (&keep_tab.id, "keep-me Idle"),
+        (&resume_tab.id, "with-resume Idle"),
+    ] {
+        wait_for_tab_status(client, id, Duration::from_secs(15), label, |t| {
+            t.status == TabStatus::Idle
+        })
+        .await?;
+    }
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+
+    let sessions_file = env
+        .run_file
+        .parent()
+        .ok_or_else(|| "missing run_file parent".to_owned())?
+        .join("mux-sessions.json");
+    assert!(
+        sessions_file.is_file(),
+        "expected persisted session store at `{}`",
+        sessions_file.display()
+    );
+    let saved_raw = std::fs::read_to_string(&sessions_file)
+        .map_err(|e| format!("read mux-sessions.json: {e}"))?;
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&saved_raw).map_err(|e| format!("parse mux-sessions.json: {e}"))?;
+    let saved_tabs = saved_json
+        .get("tabs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("mux-sessions.json missing tabs array: {saved_raw}"))?;
+    assert!(
+        saved_tabs
+            .iter()
+            .any(|t| t.get("title").and_then(serde_json::Value::as_str) == Some("keep-me")),
+        "expected keep-me in mux-sessions.json: {saved_raw}"
+    );
+    assert!(
+        saved_tabs.iter().any(|t| {
+            t.get("cli_session_id").and_then(serde_json::Value::as_str)
+                == Some("sess-subdir-idle-1")
+        }),
+        "expected subdirector session_id in mux-sessions.json: {saved_raw}"
+    );
+
+    // Boot a fresh daemon against the same profile and verify sessions restore automatically.
+    env.run_hrn_ok(&["mux", "ws", "ls", "--json"])?;
+    let client2 = env.ipc_client()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let tabs = client2
+            .list_tabs()
+            .await
+            .map_err(|e| format!("list_tabs after restart: {e}"))?;
+        let has_sd = tabs.iter().any(|t| {
+            t.effective_role() == TabRole::Subdirector
+                && t.workspace_id.as_deref() == Some(ws_a.id.as_str())
+                && t.status == TabStatus::Idle
+        });
+        let has_keep = tabs
+            .iter()
+            .any(|t| t.title == "keep-me" && t.status == TabStatus::Idle);
+        let has_resume = tabs
+            .iter()
+            .any(|t| t.title == "with-resume" && t.status == TabStatus::Idle);
+        if has_sd && has_keep && has_resume {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for restored tabs after daemon restart; got: {tabs:?}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn verify_idle_prompt_subdirector_still_wakes(
+    env: &E2eEnv,
+    client: &IpcClient,
+    sub_env: &BTreeMap<String, String>,
+    subdir_id: &str,
+) -> Result<(), String> {
+    let mut cmd = env.hrn_cmd(&["mux", "new", "shell", "--title", "idle-w", "--json"]);
+    for (k, v) in sub_env {
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("run Sub-director `hrn mux new`: {e}"))?;
+    assert!(
+        out.status.success(),
+        "Sub-director `hrn mux new` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let worker: TabDto =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("parse idle-w: {e}"))?;
+    wait_for_tab_status(
+        client,
+        &worker.id,
+        Duration::from_secs(15),
+        "idle-w Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    send_shell_exit(client, &worker).await?;
+    wait_for_chat_predicate(
+        client,
+        subdir_id,
+        Duration::from_secs(12),
+        "Sub-director wakeup after Claude idle_prompt",
+        |tab| {
+            tab.chat_history
+                .iter()
+                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("idle-w"))
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -266,6 +266,10 @@ const fn default_persist_workspaces() -> bool {
     true
 }
 
+const fn default_persist_sessions() -> bool {
+    true
+}
+
 const fn default_max_tabs_per_workspace() -> usize {
     DEFAULT_MAX_TABS_PER_WORKSPACE
 }
@@ -283,6 +287,10 @@ const fn default_notify_max_per_hour() -> usize {
 }
 
 /// Live daemon `[mux]` configuration exchanged over `GET/PUT /v1/mux/config`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MuxConfigDto is a flat wire DTO mirroring independent [mux] TOML boolean settings"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuxConfigDto {
     /// Whether the user has saved or completed the first-run daemon setup wizard.
@@ -303,6 +311,9 @@ pub struct MuxConfigDto {
     /// Whether workspace create/rename/close updates `[[mux.workspaces]]` in `config.toml`.
     #[serde(default = "default_persist_workspaces")]
     pub persist_workspaces: bool,
+    /// Whether open tabs & CLI session IDs persist to `mux-sessions.json` and restore on boot.
+    #[serde(default = "default_persist_sessions")]
+    pub persist_sessions: bool,
     /// Maximum concurrent L1 sessions per workspace (`0` = unlimited, default `8`).
     #[serde(default = "default_max_tabs_per_workspace")]
     pub max_tabs_per_workspace: usize,
@@ -332,6 +343,7 @@ impl Default for MuxConfigDto {
             subdirector: RoleAgentConfigDto::default_subdirector(),
             default_session_driver: default_session_driver(),
             persist_workspaces: default_persist_workspaces(),
+            persist_sessions: default_persist_sessions(),
             max_tabs_per_workspace: default_max_tabs_per_workspace(),
             max_total_tabs: default_max_total_tabs(),
             orchestrator_notify: default_orchestrator_notify(),
@@ -678,6 +690,9 @@ pub struct CreateTabRequest {
     /// this delegated session finishes a turn, needs input, or exits/errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_tab_id: Option<String>,
+    /// Optional native driver session/conversation ID to resume (`--resume` / `codex resume`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session_id: Option<String>,
 }
 
 impl CreateTabRequest {

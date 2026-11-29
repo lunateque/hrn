@@ -68,8 +68,35 @@ fn parse_claude_hook(event: &str, payload: &Value) -> ParsedHookAction {
             );
         }
         "Notification" => {
-            act.status = Some(TabStatus::WaitingInput);
-            act.system_note = str_field(payload, &["message", "title", "notification_type"]);
+            let notif_type = str_field(payload, &["notification_type", "notificationType"])
+                .map(|s| s.to_ascii_lowercase());
+            let message = str_field(payload, &["message", "title"]);
+            match notif_type.as_deref() {
+                Some("idle_prompt") => {
+                    // Claude Code fires `idle_prompt` ~60s after `Stop` when sitting idle at
+                    // the prompt. Keep the tab `Idle` (without clobbering `last_message`) so
+                    // orchestrator wakeups still recognize it as eligible for delivery.
+                    act.status = Some(TabStatus::Idle);
+                }
+                Some("auth_success") => {
+                    // Informational login notice; leave tab status and last_message untouched.
+                }
+                Some("permission_prompt" | "elicitation_dialog") => {
+                    act.status = Some(TabStatus::WaitingInput);
+                    act.system_note = message.or(notif_type);
+                }
+                _ => {
+                    let is_idle_notice = message
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains("waiting for your input"));
+                    if is_idle_notice {
+                        act.status = Some(TabStatus::Idle);
+                    } else {
+                        act.status = Some(TabStatus::WaitingInput);
+                        act.system_note = message.or(notif_type);
+                    }
+                }
+            }
         }
         "SubagentStart" => {
             let id = str_field(payload, &["agent_id", "subagent_id", "id"])
@@ -352,5 +379,81 @@ mod tests {
         let text = read_last_assistant_from_transcript("agy", &path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(text.as_deref(), Some("final answer 42"));
+    }
+
+    #[test]
+    fn claude_notification_classifies_idle_prompt_vs_actionable_prompts() {
+        let idle = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "session_id": "sess-idle",
+                "notification_type": "idle_prompt",
+                "message": "Claude is waiting for your input"
+            }),
+        });
+        assert_eq!(idle.status, Some(TabStatus::Idle));
+        assert_eq!(idle.system_note, None);
+        assert!(!idle.turn_finished);
+        assert_eq!(idle.cli_session_id.as_deref(), Some("sess-idle"));
+
+        let auth = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "notification_type": "auth_success",
+                "message": "Authenticated"
+            }),
+        });
+        assert_eq!(auth.status, None);
+        assert_eq!(auth.system_note, None);
+
+        let perm = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "notification_type": "permission_prompt",
+                "message": "Claude needs your permission to use Bash"
+            }),
+        });
+        assert_eq!(perm.status, Some(TabStatus::WaitingInput));
+        assert_eq!(
+            perm.system_note.as_deref(),
+            Some("Claude needs your permission to use Bash")
+        );
+
+        let elicit = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "notification_type": "elicitation_dialog",
+                "title": "Select workspace"
+            }),
+        });
+        assert_eq!(elicit.status, Some(TabStatus::WaitingInput));
+        assert_eq!(elicit.system_note.as_deref(), Some("Select workspace"));
+
+        let legacy_idle = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "message": "Claude is waiting for your input"
+            }),
+        });
+        assert_eq!(legacy_idle.status, Some(TabStatus::Idle));
+        assert_eq!(legacy_idle.system_note, None);
+
+        let generic = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Notification".to_owned(),
+            payload: json!({
+                "message": "Manual confirmation required"
+            }),
+        });
+        assert_eq!(generic.status, Some(TabStatus::WaitingInput));
+        assert_eq!(
+            generic.system_note.as_deref(),
+            Some("Manual confirmation required")
+        );
     }
 }
