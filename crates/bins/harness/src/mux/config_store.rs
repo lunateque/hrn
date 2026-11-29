@@ -112,6 +112,11 @@ fn build_mux_toml_table(cfg: &MuxConfigDto) -> Table {
         "max_total_tabs",
         value(i64::try_from(cfg.max_total_tabs).unwrap_or(i64::MAX)),
     );
+    mux.insert("orchestrator_notify", value(cfg.orchestrator_notify));
+    mux.insert(
+        "notify_max_per_hour",
+        value(i64::try_from(cfg.notify_max_per_hour).unwrap_or(i64::MAX)),
+    );
     mux.insert("director", Item::Table(build_role_table(&cfg.director)));
     mux.insert(
         "subdirector",
@@ -232,6 +237,8 @@ theme = \"titanium\"
             persist_workspaces: true,
             max_tabs_per_workspace: 6,
             max_total_tabs: 18,
+            orchestrator_notify: false,
+            notify_max_per_hour: 15,
             workspaces: vec![
                 SavedWorkspaceDto {
                     name: Some("api".to_owned()),
@@ -266,6 +273,8 @@ theme = \"titanium\"
         assert_eq!(parsed.mux.default_session_driver, AgentDriverKind::Hrn);
         assert_eq!(parsed.mux.max_tabs_per_workspace, 6);
         assert_eq!(parsed.mux.max_total_tabs, 18);
+        assert!(!parsed.mux.orchestrator_notify);
+        assert_eq!(parsed.mux.notify_max_per_hour, 15);
         assert_eq!(parsed.mux.workspaces.len(), 2);
         assert_eq!(
             parsed

@@ -10,6 +10,7 @@ use crate::mux_protocol::{
     CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxConfigDto,
     MuxPtyAttachment, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
     RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
+    WaitTabsRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -273,6 +274,15 @@ async fn route_workspace_scoped(
                 Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
             }
         }
+        (&Method::POST, ["v1", "ws", _, "tabs", "wait"]) => {
+            match read_json::<WaitTabsRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.wait_workspace_tabs(ws_id.to_owned(), body).await {
+                    Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
         (&Method::POST, ["v1", "ws", _, "tabs", tid, "close"])
         | (&Method::DELETE, ["v1", "ws", _, "tabs", tid]) => {
             match mux
@@ -487,6 +497,15 @@ pub(crate) async fn handle_mux_admin_request(
             Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
             Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
         },
+        (&Method::POST, ["v1", "mux", "tabs", "wait"]) => {
+            match read_json::<WaitTabsRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) => match mux.wait_tabs(body).await {
+                    Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
         (&Method::POST, ["v1", "mux", "tabs", id, "close"])
         | (&Method::DELETE, ["v1", "mux", "tabs", id]) => {
             match mux.close_tab((*id).to_owned()).await {

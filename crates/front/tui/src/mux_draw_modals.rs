@@ -35,7 +35,7 @@ fn draw_daemon_config_modal(
     form: &DaemonConfigForm,
     pal: &MuxPalette,
 ) {
-    let popup = centered_rect(area, 78, 21);
+    let popup = centered_rect(area, 78, 23);
     frame.render_widget(Clear, popup);
     let title = if form.is_wizard {
         " hrn Daemon Setup Wizard "
@@ -77,7 +77,7 @@ fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Li
         MuxStartupView::Director.label(),
         MuxStartupView::LastSession.label(),
     ];
-    vec![
+    let mut rows = vec![
         choice_row(
             form.field == 0,
             "Director driver ",
@@ -141,10 +141,18 @@ fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Li
             "restore workspaces on daemon boot",
             pal,
         ),
+    ];
+    rows.extend(build_daemon_guardrail_rows(form, pal));
+    rows
+}
+
+fn build_daemon_guardrail_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Line<'static>> {
+    vec![
         limit_row(
             form.field == 9,
             "Max tabs / ws   ",
             form.max_tabs_per_workspace,
+            "tabs",
             "auto-prunes exited tabs before capping",
             pal,
         ),
@@ -152,7 +160,23 @@ fn build_daemon_config_rows(form: &DaemonConfigForm, pal: &MuxPalette) -> Vec<Li
             form.field == 10,
             "Max total tabs  ",
             form.max_total_tabs,
+            "tabs",
             "daemon-wide cap (0 = unlimited)",
+            pal,
+        ),
+        toggle_row(
+            form.field == 11,
+            "Director wakeup ",
+            form.orchestrator_notify,
+            "wake idle Directors when delegated tabs finish",
+            pal,
+        ),
+        limit_row(
+            form.field == 12,
+            "Wakeup cap / hr ",
+            form.notify_max_per_hour,
+            "/hr",
+            "rolling hourly budget per orchestrator (0 = off)",
             pal,
         ),
     ]
@@ -162,13 +186,16 @@ fn limit_row(
     active: bool,
     label: &str,
     limit: usize,
+    unit: &str,
     hint: &str,
     pal: &MuxPalette,
 ) -> Line<'static> {
     let badge_text = if limit == 0 {
         "[unlimited]".to_owned()
+    } else if unit.starts_with('/') {
+        format!("[{limit}{unit}]")
     } else {
-        format!("[{limit} tabs]")
+        format!("[{limit} {unit}]")
     };
     let badge_style = if active {
         Style::default()

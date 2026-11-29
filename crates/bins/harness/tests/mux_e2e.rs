@@ -2,8 +2,9 @@
 //! daemon startup/shutdown lifecycle, and live external agent drivers (`claude`, `codex`, `agy`).
 
 use hrn_edge_ipc::{
-    AgentDriverKind, IpcClient, MuxConfigDto, MuxStartupView, PruneTabsResponse, PtyInputRequest,
-    TabDto, TabRole, TabStatus, WorkspaceDto, read_run_file,
+    AgentDriverKind, CreateTabRequest, IpcClient, MuxConfigDto, MuxStartupView, PruneTabsResponse,
+    PtyInputRequest, SendPromptRequest, TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto, read_run_file,
 };
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
@@ -1367,7 +1368,7 @@ fn spawn_shell_tab(env: &E2eEnv, workspace: &str, title: &str) -> Result<TabDto,
     serde_json::from_str(&raw).map_err(|e| format!("parse shell tab `{title}`: {e}"))
 }
 
-async fn exit_shell_tab(client: &IpcClient, tab: &TabDto) -> Result<(), String> {
+async fn send_shell_exit(client: &IpcClient, tab: &TabDto) -> Result<(), String> {
     client
         .pane_input(
             &tab.pane_id,
@@ -1379,7 +1380,11 @@ async fn exit_shell_tab(client: &IpcClient, tab: &TabDto) -> Result<(), String> 
             },
         )
         .await
-        .map_err(|e| format!("send exit to `{}`: {e}", tab.id))?;
+        .map_err(|e| format!("send exit to `{}`: {e}", tab.id))
+}
+
+async fn exit_shell_tab(client: &IpcClient, tab: &TabDto) -> Result<(), String> {
+    send_shell_exit(client, tab).await?;
     wait_for_tab_status(
         client,
         &tab.id,
@@ -1389,6 +1394,541 @@ async fn exit_shell_tab(client: &IpcClient, tab: &TabDto) -> Result<(), String> 
     )
     .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn director_wakeup_notifications_and_wait_tabs_e2e() -> Result<(), String> {
+    let env = E2eEnv::hermetic("notify-wait")?;
+    let cfg_raw = env.run_hrn_ok(&[
+        "mux",
+        "config",
+        "--director-driver",
+        "shell",
+        "--subdirector-driver",
+        "shell",
+        "--default-driver",
+        "shell",
+        "--orchestrator-notify",
+        "true",
+        "--notify-max-per-hour",
+        "25",
+        "--json",
+    ])?;
+    let cfg: MuxConfigDto = serde_json::from_str(&cfg_raw)
+        .map_err(|e| format!("parse notify config `{cfg_raw}`: {e}"))?;
+    assert!(cfg.orchestrator_notify);
+    assert_eq!(cfg.notify_max_per_hour, 25);
+
+    let cfg_path = env
+        .config_path
+        .as_ref()
+        .ok_or_else(|| "missing hermetic config_path".to_owned())?;
+    let on_disk =
+        std::fs::read_to_string(cfg_path).map_err(|e| format!("read config.toml: {e}"))?;
+    assert!(
+        on_disk.contains("orchestrator_notify = true")
+            && on_disk.contains("notify_max_per_hour = 25"),
+        "expected notify settings persisted to config.toml, got:\n{on_disk}"
+    );
+
+    let dir_a = env.work_dir.join("alpha");
+    let dir_b = env.work_dir.join("beta");
+    std::fs::create_dir_all(&dir_a).map_err(|e| format!("mkdir alpha: {e}"))?;
+    std::fs::create_dir_all(&dir_b).map_err(|e| format!("mkdir beta: {e}"))?;
+    let ws_a: WorkspaceDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_a.to_string_lossy(),
+        "--name",
+        "alpha",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse ws alpha: {e}"))?;
+    let ws_b: WorkspaceDto = serde_json::from_str(&env.run_hrn_ok(&[
+        "mux",
+        "ws",
+        "new",
+        &dir_b.to_string_lossy(),
+        "--name",
+        "beta",
+        "--json",
+    ])?)
+    .map_err(|e| format!("parse ws beta: {e}"))?;
+
+    let dir_raw = env.run_hrn_ok(&["mux", "director", "--driver", "shell", "--json"])?;
+    let director: TabDto =
+        serde_json::from_str(&dir_raw).map_err(|e| format!("parse director tab: {e}"))?;
+    let client = env.ipc_client()?;
+    wait_for_tab_status(
+        &client,
+        &director.id,
+        Duration::from_secs(15),
+        "director Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    verify_director_coalesced_wakeup_and_toggle(&env, &client, &director.id).await?;
+    verify_wait_tabs_and_subdirector_notify_isolation(&env, &client, &ws_a, &ws_b, &dir_a).await?;
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    diag("director_wakeup_notifications_and_wait_tabs_e2e PASSED");
+    Ok(())
+}
+
+async fn verify_director_coalesced_wakeup_and_toggle(
+    env: &E2eEnv,
+    client: &IpcClient,
+    director_id: &str,
+) -> Result<(), String> {
+    // Manual host-shell tab (no --notify) must NEVER wake the Director.
+    let manual = spawn_shell_tab(env, "alpha", "manual-sh")?;
+    wait_for_tab_status(
+        client,
+        &manual.id,
+        Duration::from_secs(15),
+        "manual-sh Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    exit_shell_tab(client, &manual).await?;
+
+    // Delegated tabs: del-1 uses Director env auto-notify; del-2 uses explicit `--notify`.
+    let mut del1_cmd = env.hrn_cmd(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "del-1",
+        "--json",
+    ]);
+    del1_cmd.env("HRN_ROLE", "director");
+    del1_cmd.env("HRN_HUB_ADMIN", "1");
+    del1_cmd.env("HRN_TAB_ID", director_id);
+    let del1_out = del1_cmd
+        .output()
+        .map_err(|e| format!("spawn del-1 with director env: {e}"))?;
+    assert!(
+        del1_out.status.success(),
+        "del-1 failed: {}",
+        String::from_utf8_lossy(&del1_out.stderr)
+    );
+    let del1: TabDto =
+        serde_json::from_slice(&del1_out.stdout).map_err(|e| format!("parse del-1: {e}"))?;
+
+    let del2_raw = env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "del-2",
+        "--notify",
+        "--json",
+    ])?;
+    let del2: TabDto = serde_json::from_str(&del2_raw).map_err(|e| format!("parse del-2: {e}"))?;
+
+    for (id, label) in [(&del1.id, "del-1 Idle"), (&del2.id, "del-2 Idle")] {
+        wait_for_tab_status(client, id, Duration::from_secs(15), label, |t| {
+            t.status == TabStatus::Idle
+        })
+        .await?;
+    }
+
+    // Startup `Starting -> Idle` + manual tab exit must NOT have produced any wakeup.
+    let before = client
+        .get_tab(director_id)
+        .await
+        .map_err(|e| format!("get director before exit: {e}"))?;
+    assert!(
+        before.chat_history.is_empty(),
+        "manual exit / startup Idle must not wake Director, got: {:?}",
+        before.chat_history
+    );
+
+    // Exit both delegated tabs back-to-back so the 1200ms debounce coalesces them into one digest.
+    for tab in [&del1, &del2] {
+        send_shell_exit(client, tab).await?;
+    }
+
+    let woken = wait_for_chat_predicate(
+        client,
+        director_id,
+        Duration::from_secs(12),
+        "director coalesced [hrn-notify]",
+        |tab| {
+            tab.chat_history
+                .iter()
+                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("del-1"))
+                && tab
+                    .chat_history
+                    .iter()
+                    .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("del-2"))
+        },
+    )
+    .await?;
+    assert!(
+        woken
+            .chat_history
+            .iter()
+            .all(|m| !m.text.contains("manual-sh")),
+        "manual tab must never appear in Director wakeup history: {:?}",
+        woken.chat_history
+    );
+
+    verify_director_notify_disable_toggle(env, client, director_id, woken.chat_history.len()).await
+}
+
+async fn verify_director_notify_disable_toggle(
+    env: &E2eEnv,
+    client: &IpcClient,
+    director_id: &str,
+    count_before_disable: usize,
+) -> Result<(), String> {
+    // Disabling `orchestrator_notify` must suppress further wakeups cleanly.
+    let off_raw = env.run_hrn_ok(&["mux", "config", "--orchestrator-notify", "false", "--json"])?;
+    let off_cfg: MuxConfigDto =
+        serde_json::from_str(&off_raw).map_err(|e| format!("parse off config: {e}"))?;
+    assert!(!off_cfg.orchestrator_notify);
+
+    let silent_raw = env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "shell",
+        "--workspace",
+        "alpha",
+        "--title",
+        "del-silent",
+        "--notify",
+        "--json",
+    ])?;
+    let silent: TabDto =
+        serde_json::from_str(&silent_raw).map_err(|e| format!("parse del-silent: {e}"))?;
+    wait_for_tab_status(
+        client,
+        &silent.id,
+        Duration::from_secs(15),
+        "del-silent Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    exit_shell_tab(client, &silent).await?;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let after_off = client
+        .get_tab(director_id)
+        .await
+        .map_err(|e| format!("get director after disable: {e}"))?;
+    assert_eq!(
+        after_off.chat_history.len(),
+        count_before_disable,
+        "wakeup should be suppressed when orchestrator_notify=false"
+    );
+
+    // Re-enable for the Sub-director check.
+    env.run_hrn_ok(&["mux", "config", "--orchestrator-notify", "true", "--json"])?;
+    Ok(())
+}
+
+async fn verify_wait_tabs_and_subdirector_notify_isolation(
+    env: &E2eEnv,
+    client: &IpcClient,
+    ws_a: &WorkspaceDto,
+    ws_b: &WorkspaceDto,
+    dir_a: &Path,
+) -> Result<(), String> {
+    let sub_raw = env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        "alpha",
+        "--driver",
+        "shell",
+        "--json",
+    ])?;
+    let subdir: TabDto =
+        serde_json::from_str(&sub_raw).map_err(|e| format!("parse subdirector: {e}"))?;
+    wait_for_tab_status(
+        client,
+        &subdir.id,
+        Duration::from_secs(15),
+        "subdirector Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+    let sub_env = capture_live_subdirector_env(client, &subdir.pane_id, dir_a).await?;
+
+    let wait_a = spawn_shell_tab(env, "alpha", "wait-a")?;
+    let wait_b = spawn_shell_tab(env, "beta", "wait-b")?;
+    for (id, label) in [(&wait_a.id, "wait-a Idle"), (&wait_b.id, "wait-b Idle")] {
+        wait_for_tab_status(client, id, Duration::from_secs(15), label, |t| {
+            t.status == TabStatus::Idle
+        })
+        .await?;
+    }
+
+    // Mode B (Global Director): `hrn mux wait wait-a --on exit` wakes immediately upon shell exit.
+    let wait_a_pane = wait_a.pane_id.clone();
+    let exit_client = env.ipc_client()?;
+    let exit_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _ = exit_client
+            .pane_input(
+                &wait_a_pane,
+                &PtyInputRequest {
+                    data_base64: None,
+                    text: Some("exit\r".to_owned()),
+                    bracketed_paste: false,
+                    submit_enter: false,
+                },
+            )
+            .await;
+    });
+    let wait_res = client
+        .wait_tabs(&WaitTabsRequest {
+            tab_ids: vec![wait_a.id.clone()],
+            any: false,
+            mode: WaitTabsMode::Exit,
+            timeout_secs: Some(15),
+        })
+        .await
+        .map_err(|e| format!("wait_tabs(wait-a): {e}"))?;
+    let _ = exit_task.await;
+    assert!(!wait_res.timed_out, "wait_tabs should match wait-a exit");
+    assert_eq!(wait_res.matched_tab_ids, vec![wait_a.id.clone()]);
+
+    verify_subdirector_wait_wakeup_and_spoof_rejection(
+        env, client, &sub_env, ws_a, ws_b, &subdir, &wait_b,
+    )
+    .await
+}
+
+async fn verify_subdirector_wait_wakeup_and_spoof_rejection(
+    env: &E2eEnv,
+    client: &IpcClient,
+    sub_env: &BTreeMap<String, String>,
+    ws_a: &WorkspaceDto,
+    ws_b: &WorkspaceDto,
+    subdir: &TabDto,
+    wait_b: &TabDto,
+) -> Result<(), String> {
+    let run_as_sub = |args: &[&str]| -> Result<Output, String> {
+        let mut cmd = env.hrn_cmd(args);
+        for (k, v) in sub_env {
+            if v.is_empty() {
+                cmd.env_remove(k);
+            } else {
+                cmd.env(k, v);
+            }
+        }
+        cmd.output()
+            .map_err(|e| format!("run Sub-director `hrn {}`: {e}", args.join(" ")))
+    };
+
+    // Sub-director spawns its own session -> auto-subscribes itself for wakeup notifications.
+    let sub_new = run_as_sub(&["mux", "new", "shell", "--title", "sub-w", "--json"])?;
+    assert!(
+        sub_new.status.success(),
+        "Sub-director `hrn mux new` failed: {}",
+        String::from_utf8_lossy(&sub_new.stderr)
+    );
+    let sub_w: TabDto =
+        serde_json::from_slice(&sub_new.stdout).map_err(|e| format!("parse sub-w: {e}"))?;
+    wait_for_tab_status(
+        client,
+        &sub_w.id,
+        Duration::from_secs(15),
+        "sub-w Idle",
+        |t| t.status == TabStatus::Idle,
+    )
+    .await?;
+
+    // Sub-director calls `hrn mux wait` via CLI on its own session while background task exits it.
+    let sub_w_pane = sub_w.pane_id.clone();
+    let exit_client = env.ipc_client()?;
+    let exit_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _ = exit_client
+            .pane_input(
+                &sub_w_pane,
+                &PtyInputRequest {
+                    data_base64: None,
+                    text: Some("exit\r".to_owned()),
+                    bracketed_paste: false,
+                    submit_enter: false,
+                },
+            )
+            .await;
+    });
+    let sub_w_id = sub_w.id.clone();
+    let mut wait_cmd = env.hrn_cmd(&[
+        "mux",
+        "wait",
+        &sub_w_id,
+        "--on",
+        "exit",
+        "--timeout",
+        "15",
+        "--json",
+    ]);
+    for (k, v) in sub_env {
+        if v.is_empty() {
+            wait_cmd.env_remove(k);
+        } else {
+            wait_cmd.env(k, v);
+        }
+    }
+    let sub_wait_out = tokio::task::spawn_blocking(move || wait_cmd.output())
+        .await
+        .map_err(|e| format!("join sub-director wait task: {e}"))?
+        .map_err(|e| format!("run Sub-director `hrn mux wait`: {e}"))?;
+    let _ = exit_task.await;
+    assert!(
+        sub_wait_out.status.success(),
+        "Sub-director `hrn mux wait` failed: {}",
+        String::from_utf8_lossy(&sub_wait_out.stderr)
+    );
+    let sub_wait: WaitTabsResponse = serde_json::from_slice(&sub_wait_out.stdout)
+        .map_err(|e| format!("parse sub-w wait JSON: {e}"))?;
+    assert!(!sub_wait.timed_out);
+    assert_eq!(sub_wait.matched_tab_ids, vec![sub_w.id.clone()]);
+
+    // Sub-director itself receives `[hrn-notify]` for `sub-w` once HUMAN_QUIET_GAP + debounce settle.
+    let _ = wait_for_chat_predicate(
+        client,
+        &subdir.id,
+        Duration::from_secs(12),
+        "subdirector [hrn-notify] for sub-w",
+        |tab| {
+            tab.chat_history
+                .iter()
+                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("sub-w"))
+        },
+    )
+    .await?;
+
+    verify_subdirector_http_isolation_notify_wait(env, sub_env, ws_a, ws_b, &sub_w, wait_b).await
+}
+
+async fn verify_subdirector_http_isolation_notify_wait(
+    env: &E2eEnv,
+    sub_env: &BTreeMap<String, String>,
+    ws_a: &WorkspaceDto,
+    ws_b: &WorkspaceDto,
+    sub_w: &TabDto,
+    wait_b: &TabDto,
+) -> Result<(), String> {
+    // Workspace isolation at HTTP layer: reject cross-workspace wait & Director notify spoofing.
+    let rf = read_run_file(&env.run_file).map_err(|e| format!("read run.json: {e}"))?;
+    let addr = rf
+        .loopback_addr()
+        .map_err(|e| format!("parse loopback addr: {e}"))?;
+    let ws_token = sub_env
+        .get("HRN_WS_TOKEN")
+        .cloned()
+        .ok_or_else(|| "missing HRN_WS_TOKEN".to_owned())?;
+    let ws_client =
+        IpcClient::new(addr, ws_token, None).map_err(|e| format!("create ws IpcClient: {e}"))?;
+
+    assert!(
+        ws_client
+            .ws_wait_tabs(
+                &ws_a.id,
+                &WaitTabsRequest {
+                    tab_ids: vec![wait_b.id.clone()],
+                    any: false,
+                    mode: WaitTabsMode::Exit,
+                    timeout_secs: Some(5),
+                }
+            )
+            .await
+            .is_err(),
+        "Sub-director MUST be refused waiting on another workspace's tab"
+    );
+    assert!(
+        ws_client
+            .ws_wait_tabs(
+                &ws_b.id,
+                &WaitTabsRequest {
+                    tab_ids: vec![wait_b.id.clone()],
+                    any: false,
+                    mode: WaitTabsMode::Exit,
+                    timeout_secs: Some(5),
+                }
+            )
+            .await
+            .is_err(),
+        "Sub-director MUST be refused querying another workspace's wait endpoint"
+    );
+    assert!(
+        ws_client
+            .ws_create_tab(
+                &ws_a.id,
+                &CreateTabRequest {
+                    driver: AgentDriverKind::Shell,
+                    cwd: String::new(),
+                    workspace_id: Some(ws_a.id.clone()),
+                    title: Some("spoof".to_owned()),
+                    model: None,
+                    initial_prompt: None,
+                    role: TabRole::Session,
+                    is_conductor: false,
+                    cols: None,
+                    rows: None,
+                    notify_tab_id: Some("tab_0".to_owned()),
+                }
+            )
+            .await
+            .is_err(),
+        "Sub-director MUST be refused spoofing notify_tab_id=tab_0 on ws_create_tab"
+    );
+    assert!(
+        ws_client
+            .ws_send_tab_prompt_req(
+                &ws_a.id,
+                &sub_w.id,
+                &SendPromptRequest {
+                    prompt: "spoof".to_owned(),
+                    notify_tab_id: Some("tab_0".to_owned()),
+                }
+            )
+            .await
+            .is_err(),
+        "Sub-director MUST be refused spoofing notify_tab_id=tab_0 on ws_send_tab_prompt"
+    );
+    Ok(())
+}
+
+async fn wait_for_chat_predicate<F>(
+    client: &IpcClient,
+    tab_id: &str,
+    timeout: Duration,
+    label: &str,
+    predicate: F,
+) -> Result<TabDto, String>
+where
+    F: Fn(&TabDto) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let tab = client
+            .get_tab(tab_id)
+            .await
+            .map_err(|e| format!("get_tab `{tab_id}` ({label}): {e}"))?;
+        if predicate(&tab) {
+            return Ok(tab);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for `{label}` on `{tab_id}`; chat_history={:?}",
+                tab.chat_history
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
 }
 
 #[tokio::test]

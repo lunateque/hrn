@@ -290,6 +290,13 @@ pub(crate) enum MuxCommand {
         /// Optional initial prompt submitted once the tab is ready.
         #[arg(long)]
         prompt: Option<String>,
+        /// Wake the calling Director/Sub-director automatically when this session finishes or exits
+        /// (enabled by default when invoked from a Director or Sub-director).
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Do not register an automatic wakeup notification on the calling orchestrator.
+        #[arg(long, conflicts_with = "notify")]
+        no_notify: bool,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -307,6 +314,31 @@ pub(crate) enum MuxCommand {
         tab: String,
         /// Prompt text to submit.
         prompt: String,
+        /// Wake the calling Director/Sub-director when this turn finishes or the tab exits
+        /// (enabled by default when invoked from a Director or Sub-director).
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Do not register an automatic wakeup notification for this turn.
+        #[arg(long, conflicts_with = "notify")]
+        no_notify: bool,
+    },
+    /// Sleep at 0 API tokens until one or more tabs finish their turn, change state, or exit.
+    Wait {
+        /// Target tab selectors (`1`, `tab_1`, or title). Empty = all L1 sessions in scope.
+        #[arg(value_name = "TAB")]
+        tabs: Vec<String>,
+        /// Wake as soon as any single target tab matches (default: wait for all targets).
+        #[arg(long)]
+        any: bool,
+        /// Wait condition: `idle` (default), `exit`, or `change`.
+        #[arg(long, value_name = "MODE")]
+        on: Option<String>,
+        /// Maximum seconds to sleep before returning with `timed_out = true` (default: 300).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Capture the current virtual terminal screen of a tab.
     Screen {
@@ -413,6 +445,12 @@ pub(crate) struct MuxConfigArgs {
     /// Maximum total tabs across the daemon (`0` = unlimited, default `24`).
     #[arg(long, value_name = "N")]
     pub(crate) max_total_tabs: Option<usize>,
+    /// Automatically wake idle Directors / Sub-directors when delegated sessions finish or exit (`true`/`false`).
+    #[arg(long)]
+    pub(crate) orchestrator_notify: Option<bool>,
+    /// Maximum daemon wakeup deliveries per orchestrator tab per rolling hour (`0` = unlimited, default `30`).
+    #[arg(long, value_name = "N")]
+    pub(crate) notify_max_per_hour: Option<usize>,
 }
 
 /// `hrn mux ws <command>`: create, list, rename, and close project workspaces.

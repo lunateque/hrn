@@ -6,7 +6,8 @@ use crate::term::out;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
-    MuxStartupView, TabDto, TabRole, WorkspaceDto,
+    MuxStartupView, SendPromptRequest, TabDto, TabRole, WaitTabsMode, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -433,8 +434,11 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             title,
             model,
             prompt,
+            notify,
+            no_notify,
             json,
         } => {
+            let observer = resolve_cli_notify_tab_id(notify, no_notify, true);
             run_new_session_subcommand(
                 client,
                 driver.or(driver_pos),
@@ -443,18 +447,12 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
                 title,
                 model,
                 prompt,
+                observer,
                 json,
             )
             .await?;
         }
-        MuxCommand::Rename { tab, title } => {
-            let resolved = resolve_admin_tab(client, &tab).await?;
-            let updated = client.rename_tab(&resolved.id, title).await?;
-            out(&format!(
-                "renamed #{} ({}) -> {}\n",
-                updated.index, updated.id, updated.title
-            ));
-        }
+        MuxCommand::Rename { tab, title } => run_admin_rename_tab(client, &tab, title).await?,
         MuxCommand::Director {
             driver,
             cwd,
@@ -495,26 +493,44 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             .await?;
         }
         MuxCommand::Config(args) => run_config_subcommand(client, *args).await?,
-        MuxCommand::Send { tab, prompt } => {
-            let resolved = resolve_admin_tab(client, &tab).await?;
-            client.send_tab_prompt(&resolved.id, prompt).await?;
-            out(&format!(
-                "sent prompt to #{} ({})\n",
-                resolved.index, resolved.id
-            ));
-        }
+        MuxCommand::Send {
+            tab,
+            prompt,
+            notify,
+            no_notify,
+        } => run_send_subcommand(client, None, &tab, prompt, notify, no_notify).await?,
+        MuxCommand::Wait {
+            tabs,
+            any,
+            on,
+            timeout,
+            json,
+        } => run_wait_subcommand(client, None, tabs, any, on.as_deref(), timeout, json).await?,
         MuxCommand::Screen { tab, ansi } => print_tab_screen(client, None, &tab, ansi).await?,
-        MuxCommand::Close { tab } => {
-            let resolved = resolve_admin_tab(client, &tab).await?;
-            client.close_tab(&resolved.id).await?;
-            out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
-        }
+        MuxCommand::Close { tab } => run_admin_close_tab(client, &tab).await?,
         MuxCommand::Prune { json } => {
             let res = client.prune_tabs().await?;
             print_pruned_tabs(&res.pruned_tab_ids, json)?;
         }
         MuxCommand::Stop => unreachable!("handled before connecting"),
     }
+    Ok(())
+}
+
+async fn run_admin_rename_tab(client: &IpcClient, tab: &str, title: String) -> Result<()> {
+    let resolved = resolve_admin_tab(client, tab).await?;
+    let updated = client.rename_tab(&resolved.id, title).await?;
+    out(&format!(
+        "renamed #{} ({}) -> {}\n",
+        updated.index, updated.id, updated.title
+    ));
+    Ok(())
+}
+
+async fn run_admin_close_tab(client: &IpcClient, tab: &str) -> Result<()> {
+    let resolved = resolve_admin_tab(client, tab).await?;
+    client.close_tab(&resolved.id).await?;
+    out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
     Ok(())
 }
 
@@ -535,6 +551,7 @@ async fn run_new_session_subcommand(
     title: Option<String>,
     model: Option<String>,
     prompt: Option<String>,
+    notify_tab_id: Option<String>,
     json: bool,
 ) -> Result<()> {
     let resolved_driver = match driver {
@@ -553,10 +570,95 @@ async fn run_new_session_subcommand(
             title,
             model,
             initial_prompt: prompt,
+            notify_tab_id,
             role: TabRole::Session,
         },
     )
     .await?;
+    print_tab_created(&tab, json)
+}
+
+async fn run_send_subcommand(
+    client: &IpcClient,
+    workspace_id: Option<&str>,
+    tab: &str,
+    prompt: String,
+    notify: bool,
+    no_notify: bool,
+) -> Result<()> {
+    let resolved = match workspace_id {
+        Some(ws) => {
+            let tabs = client.ws_list_tabs(ws).await?;
+            resolve_tab_target(&tabs, tab)?.clone()
+        }
+        None => resolve_admin_tab(client, tab).await?,
+    };
+    let notify_tab_id = resolve_cli_notify_tab_id(notify, no_notify, workspace_id.is_none());
+    let req = SendPromptRequest {
+        prompt,
+        notify_tab_id,
+    };
+    match workspace_id {
+        Some(ws) => {
+            client
+                .ws_send_tab_prompt_req(ws, &resolved.id, &req)
+                .await?;
+        }
+        None => client.send_tab_prompt_req(&resolved.id, &req).await?,
+    }
+    out(&format!(
+        "sent prompt to #{} ({})\n",
+        resolved.index, resolved.id
+    ));
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CLI arguments for workspace-scoped `hrn mux new`"
+)]
+async fn run_ws_new_session_subcommand(
+    client: &IpcClient,
+    workspace_id: &str,
+    driver: Option<String>,
+    cwd: Option<PathBuf>,
+    workspace: Option<String>,
+    title: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+    notify: bool,
+    no_notify: bool,
+    json: bool,
+) -> Result<()> {
+    if let Some(target_ws) = workspace.as_deref().filter(|s| !s.trim().is_empty())
+        && target_ws != workspace_id
+    {
+        return Err(HrnError::Auth(format!(
+            "Sub-director for `{workspace_id}` cannot spawn sessions in `{target_ws}`"
+        )));
+    }
+    let driver_raw = driver.unwrap_or_else(|| "hrn".to_owned());
+    let driver: AgentDriverKind = driver_raw.parse().map_err(HrnError::Config)?;
+    let dir = cwd.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let notify_tab_id = resolve_cli_notify_tab_id(notify, no_notify, false);
+    let tab = client
+        .ws_create_tab(
+            workspace_id,
+            &CreateTabRequest {
+                driver,
+                cwd: dir,
+                workspace_id: Some(workspace_id.to_owned()),
+                title,
+                model,
+                initial_prompt: prompt,
+                is_conductor: false,
+                role: TabRole::Session,
+                cols: None,
+                rows: None,
+                notify_tab_id,
+            },
+        )
+        .await?;
     print_tab_created(&tab, json)
 }
 
@@ -578,39 +680,24 @@ async fn run_workspace_scoped_subcommand(
             title,
             model,
             prompt,
+            notify,
+            no_notify,
             json,
         } => {
-            if let Some(target_ws) = workspace.as_deref().filter(|s| !s.trim().is_empty())
-                && target_ws != workspace_id
-            {
-                return Err(HrnError::Auth(format!(
-                    "Sub-director for `{workspace_id}` cannot spawn sessions in `{target_ws}`"
-                )));
-            }
-            let driver_raw = driver.or(driver_pos).unwrap_or_else(|| "hrn".to_owned());
-            let driver: AgentDriverKind = driver_raw.parse().map_err(HrnError::Config)?;
-            let dir = match cwd {
-                Some(path) => path.to_string_lossy().into_owned(),
-                None => String::new(),
-            };
-            let tab = client
-                .ws_create_tab(
-                    workspace_id,
-                    &CreateTabRequest {
-                        driver,
-                        cwd: dir,
-                        workspace_id: Some(workspace_id.to_owned()),
-                        title,
-                        model,
-                        initial_prompt: prompt,
-                        is_conductor: false,
-                        role: TabRole::Session,
-                        cols: None,
-                        rows: None,
-                    },
-                )
-                .await?;
-            print_tab_created(&tab, json)?;
+            run_ws_new_session_subcommand(
+                client,
+                workspace_id,
+                driver.or(driver_pos),
+                cwd,
+                workspace,
+                title,
+                model,
+                prompt,
+                notify,
+                no_notify,
+                json,
+            )
+            .await?;
         }
         MuxCommand::Rename { tab, title } => {
             let tabs = client.ws_list_tabs(workspace_id).await?;
@@ -623,16 +710,32 @@ async fn run_workspace_scoped_subcommand(
                 updated.index, updated.id, updated.title
             ));
         }
-        MuxCommand::Send { tab, prompt } => {
-            let tabs = client.ws_list_tabs(workspace_id).await?;
-            let resolved = resolve_tab_target(&tabs, &tab)?;
-            client
-                .ws_send_tab_prompt(workspace_id, &resolved.id, prompt)
+        MuxCommand::Send {
+            tab,
+            prompt,
+            notify,
+            no_notify,
+        } => {
+            run_send_subcommand(client, Some(workspace_id), &tab, prompt, notify, no_notify)
                 .await?;
-            out(&format!(
-                "sent prompt to #{} ({})\n",
-                resolved.index, resolved.id
-            ));
+        }
+        MuxCommand::Wait {
+            tabs,
+            any,
+            on,
+            timeout,
+            json,
+        } => {
+            run_wait_subcommand(
+                client,
+                Some(workspace_id),
+                tabs,
+                any,
+                on.as_deref(),
+                timeout,
+                json,
+            )
+            .await?;
         }
         MuxCommand::Screen { tab, ansi } => {
             print_tab_screen(client, Some(workspace_id), &tab, ansi).await?;
@@ -654,7 +757,7 @@ async fn run_workspace_scoped_subcommand(
         | MuxCommand::Stop => {
             return Err(HrnError::Auth(format!(
                 "Sub-director for `{workspace_id}` is restricted to sessions inside its workspace \
-                 (`ls`, `new`, `send`, `screen`, `rename`, `close`, `prune`)"
+                 (`ls`, `new`, `send`, `wait`, `screen`, `rename`, `close`, `prune`)"
             )));
         }
     }
@@ -708,11 +811,133 @@ async fn run_config_subcommand(client: &IpcClient, args: MuxConfigArgs) -> Resul
         cfg.max_total_tabs = cap;
         mutated = true;
     }
+    if let Some(flag) = args.orchestrator_notify {
+        cfg.orchestrator_notify = flag;
+        mutated = true;
+    }
+    if let Some(cap) = args.notify_max_per_hour {
+        cfg.notify_max_per_hour = cap;
+        mutated = true;
+    }
     if mutated {
         cfg.configured = true;
         cfg = client.update_mux_config(&cfg).await?;
     }
     print_mux_config(&cfg, args.json)
+}
+
+fn resolve_cli_notify_tab_id(notify: bool, no_notify: bool, admin_scope: bool) -> Option<String> {
+    if no_notify {
+        return None;
+    }
+    let is_orchestrator = std::env::var("HRN_ROLE").is_ok_and(|r| {
+        let r = r.trim();
+        r.eq_ignore_ascii_case("director") || r.eq_ignore_ascii_case("subdirector")
+    });
+    if !notify && !is_orchestrator {
+        return None;
+    }
+    std::env::var("HRN_TAB_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (notify && admin_scope).then(|| "tab_0".to_owned()))
+}
+
+async fn run_wait_subcommand(
+    client: &IpcClient,
+    workspace_id: Option<&str>,
+    selectors: Vec<String>,
+    any: bool,
+    on: Option<&str>,
+    timeout: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    let mode = match on {
+        Some(raw) => raw.parse::<WaitTabsMode>().map_err(HrnError::Config)?,
+        None => WaitTabsMode::Idle,
+    };
+    let tab_ids = if selectors.is_empty() {
+        Vec::new()
+    } else {
+        let live_tabs = match workspace_id {
+            Some(ws) => client.ws_list_tabs(ws).await?,
+            None => client.list_tabs().await?,
+        };
+        let mut resolved = Vec::with_capacity(selectors.len());
+        for sel in &selectors {
+            let target = resolve_tab_target(&live_tabs, sel)?;
+            if !resolved.contains(&target.id) {
+                resolved.push(target.id.clone());
+            }
+        }
+        resolved
+    };
+    let req = WaitTabsRequest {
+        tab_ids,
+        any,
+        mode,
+        timeout_secs: timeout,
+    };
+    let resp = match workspace_id {
+        Some(ws) => client.ws_wait_tabs(ws, &req).await?,
+        None => client.wait_tabs(&req).await?,
+    };
+    print_wait_response(&resp, json)
+}
+
+fn print_wait_response(resp: &WaitTabsResponse, json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(resp)?));
+        return Ok(());
+    }
+    if resp.tabs.is_empty() && resp.matched_tab_ids.is_empty() {
+        out("(no sessions in scope to wait on)\n");
+        return Ok(());
+    }
+    if resp.timed_out {
+        out(&format!(
+            "wait timed out (matched: {})\n",
+            if resp.matched_tab_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                resp.matched_tab_ids.join(", ")
+            }
+        ));
+    } else {
+        out(&format!(
+            "wait matched: {}\n",
+            resp.matched_tab_ids.join(", ")
+        ));
+    }
+    for tab in &resp.tabs {
+        let note = tab
+            .last_message
+            .as_deref()
+            .map(|m| m.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if note.is_empty() {
+            out(&format!(
+                "  #{}\t{}\t{}\t{:?}\t{}\n",
+                tab.index,
+                tab.id,
+                tab.driver.badge(),
+                tab.status,
+                tab.title
+            ));
+        } else {
+            out(&format!(
+                "  #{}\t{}\t{}\t{:?}\t{}\t{}\n",
+                tab.index,
+                tab.id,
+                tab.driver.badge(),
+                tab.status,
+                tab.title,
+                note
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_startup_view(raw: &str) -> Result<MuxStartupView> {
@@ -755,7 +980,7 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         }
     };
     out(&format!(
-        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
+        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  orchestrator_notify:  {}\n  notify_max_per_hour:  {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
         cfg.configured,
         cfg.startup.as_str(),
         cfg.director.driver.as_str(),
@@ -768,6 +993,8 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         cfg.persist_workspaces,
         fmt_cap(cfg.max_tabs_per_workspace),
         fmt_cap(cfg.max_total_tabs),
+        cfg.orchestrator_notify,
+        fmt_cap(cfg.notify_max_per_hour),
         cfg.workspaces.len(),
         if detected.is_empty() {
             "-".to_owned()
@@ -887,6 +1114,7 @@ struct SpawnTabArgs<'a> {
     title: Option<String>,
     model: Option<String>,
     initial_prompt: Option<String>,
+    notify_tab_id: Option<String>,
     role: TabRole,
 }
 
@@ -921,6 +1149,7 @@ async fn spawn_orchestrator_tab(
             title: Some(title.to_owned()),
             model: resolved_model,
             initial_prompt: prompt,
+            notify_tab_id: None,
             role,
         },
     )
@@ -953,6 +1182,7 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             role: args.role,
             cols: None,
             rows: None,
+            notify_tab_id: args.notify_tab_id,
         })
         .await
 }

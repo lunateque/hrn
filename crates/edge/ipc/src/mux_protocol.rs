@@ -255,6 +255,8 @@ pub struct DriverAvailabilityDto {
 pub const DEFAULT_MAX_TABS_PER_WORKSPACE: usize = 8;
 /// Default maximum total tabs across the daemon (`0` = unlimited).
 pub const DEFAULT_MAX_TOTAL_TABS: usize = 24;
+/// Default maximum automatic daemon wakeups per orchestrator tab per rolling hour (`0` = unlimited).
+pub const DEFAULT_NOTIFY_MAX_PER_HOUR: usize = 30;
 
 const fn default_session_driver() -> AgentDriverKind {
     AgentDriverKind::Hrn
@@ -270,6 +272,14 @@ const fn default_max_tabs_per_workspace() -> usize {
 
 const fn default_max_total_tabs() -> usize {
     DEFAULT_MAX_TOTAL_TABS
+}
+
+const fn default_orchestrator_notify() -> bool {
+    true
+}
+
+const fn default_notify_max_per_hour() -> usize {
+    DEFAULT_NOTIFY_MAX_PER_HOUR
 }
 
 /// Live daemon `[mux]` configuration exchanged over `GET/PUT /v1/mux/config`.
@@ -299,6 +309,12 @@ pub struct MuxConfigDto {
     /// Maximum total tabs across all workspaces (`0` = unlimited, default `24`).
     #[serde(default = "default_max_total_tabs")]
     pub max_total_tabs: usize,
+    /// Automatically wake idle Directors / Sub-directors when delegated sessions finish or exit.
+    #[serde(default = "default_orchestrator_notify")]
+    pub orchestrator_notify: bool,
+    /// Maximum daemon wakeup deliveries per orchestrator tab per hour (`0` = unlimited, default `30`).
+    #[serde(default = "default_notify_max_per_hour")]
+    pub notify_max_per_hour: usize,
     /// Persisted workspaces restored when `hrn daemon` starts.
     #[serde(default)]
     pub workspaces: Vec<SavedWorkspaceDto>,
@@ -318,6 +334,8 @@ impl Default for MuxConfigDto {
             persist_workspaces: default_persist_workspaces(),
             max_tabs_per_workspace: default_max_tabs_per_workspace(),
             max_total_tabs: default_max_total_tabs(),
+            orchestrator_notify: default_orchestrator_notify(),
+            notify_max_per_hour: default_notify_max_per_hour(),
             workspaces: Vec::new(),
             detected_drivers: Vec::new(),
         }
@@ -373,6 +391,80 @@ pub struct RenameTabRequest {
 pub struct PruneTabsResponse {
     /// Identifiers of exited or errored non-orchestrator sessions closed by the prune call.
     pub pruned_tab_ids: Vec<String>,
+}
+
+/// Condition evaluated by `POST /v1/mux/tabs/wait` and `POST /v1/ws/{ws_id}/tabs/wait`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitTabsMode {
+    /// Match when a tab is no longer actively busy (`Idle`, `WaitingInput`, `Exited`, or `Error`).
+    #[default]
+    Idle,
+    /// Match only when a tab terminates (`Exited`, `Error`, or closed).
+    Exit,
+    /// Match on any status transition relative to the state when `wait` began (or when closed).
+    Change,
+}
+
+impl WaitTabsMode {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Exit => "exit",
+            Self::Change => "change",
+        }
+    }
+}
+
+impl fmt::Display for WaitTabsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WaitTabsMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" | "done" | "turn" => Ok(Self::Idle),
+            "exit" | "exited" | "close" | "closed" => Ok(Self::Exit),
+            "change" | "any" | "transition" => Ok(Self::Change),
+            other => Err(format!(
+                "unknown wait mode `{other}` (expected one of: idle, exit, change)"
+            )),
+        }
+    }
+}
+
+/// Request body for `POST /v1/mux/tabs/wait` and `POST /v1/ws/{ws_id}/tabs/wait`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WaitTabsRequest {
+    /// Target tab IDs to wait on (empty = all L1 sessions currently in scope).
+    #[serde(default)]
+    pub tab_ids: Vec<String>,
+    /// Return as soon as any one target tab matches (default `false` = wait for all targets).
+    #[serde(default)]
+    pub any: bool,
+    /// Match condition (`idle`, `exit`, or `change`).
+    #[serde(default)]
+    pub mode: WaitTabsMode,
+    /// Maximum seconds to sleep before returning with `timed_out = true` (default `300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Response body for `POST /v1/mux/tabs/wait` and `POST /v1/ws/{ws_id}/tabs/wait`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitTabsResponse {
+    /// Whether the wait deadline elapsed before the condition was satisfied.
+    pub timed_out: bool,
+    /// Identifiers of target tabs that satisfied the wait condition (including closed tabs).
+    pub matched_tab_ids: Vec<String>,
+    /// Latest live snapshots of the target tabs still present in the daemon.
+    pub tabs: Vec<TabDto>,
 }
 
 /// Lifecycle state of a top-level `hrn-mux` tab.
@@ -582,6 +674,10 @@ pub struct CreateTabRequest {
     /// Optional initial prompt submitted once the driver is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
+    /// Optional orchestrator tab ID (`Director` or same-workspace `Sub-director`) to wake when
+    /// this delegated session finishes a turn, needs input, or exits/errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_tab_id: Option<String>,
 }
 
 impl CreateTabRequest {
@@ -601,6 +697,9 @@ impl CreateTabRequest {
 pub struct SendPromptRequest {
     /// Prompt text to inject using the driver's verified submit protocol.
     pub prompt: String,
+    /// Optional orchestrator tab ID to wake once this prompted turn finishes or the tab stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_tab_id: Option<String>,
 }
 
 /// Request body for `POST /v1/mux/panes/{pane_id}/input`.
@@ -905,6 +1004,14 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn prune_tabs(&self) -> BoxFuture<Result<PruneTabsResponse>> {
         Box::pin(async { Ok(PruneTabsResponse::default()) })
     }
+    /// Block until one or more tabs satisfy [`WaitTabsRequest`] or the timeout expires.
+    fn wait_tabs(&self, _req: WaitTabsRequest) -> BoxFuture<Result<WaitTabsResponse>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "tab wait is not supported by this backend".to_owned(),
+            ))
+        })
+    }
     /// Capture a text + formatted ANSI snapshot of any live PTY pane (`pane_id`).
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>>;
     /// Write raw input or bracketed-paste text into `pane_id`.
@@ -1040,6 +1147,18 @@ pub trait MuxBackend: Send + Sync + 'static {
     }
     /// Prune exited/errored non-orchestrator tabs strictly belonging to `workspace_id`.
     fn prune_workspace_tabs(&self, _workspace_id: String) -> BoxFuture<Result<PruneTabsResponse>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Block until one or more tabs strictly inside `workspace_id` satisfy [`WaitTabsRequest`].
+    fn wait_workspace_tabs(
+        &self,
+        _workspace_id: String,
+        _req: WaitTabsRequest,
+    ) -> BoxFuture<Result<WaitTabsResponse>> {
         Box::pin(async {
             Err(hrn_kernel::HrnError::Auth(
                 "workspace-scoped routes are not supported by this backend".to_owned(),

@@ -158,7 +158,7 @@ impl NewWorkspaceForm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "wizard mode flag plus three independent daemon config toggles"
+    reason = "wizard mode flag plus four independent daemon config toggles"
 )]
 pub(crate) struct DaemonConfigForm {
     pub(crate) is_wizard: bool,
@@ -174,12 +174,14 @@ pub(crate) struct DaemonConfigForm {
     pub(crate) persist_workspaces: bool,
     pub(crate) max_tabs_per_workspace: usize,
     pub(crate) max_total_tabs: usize,
+    pub(crate) orchestrator_notify: bool,
+    pub(crate) notify_max_per_hour: usize,
     pub(crate) workspaces: Vec<SavedWorkspaceDto>,
     pub(crate) detected_drivers: Vec<DriverAvailabilityDto>,
 }
 
 impl DaemonConfigForm {
-    pub(crate) const FIELD_COUNT: usize = 11;
+    pub(crate) const FIELD_COUNT: usize = 13;
     pub(crate) const ORCHESTRATOR_DRIVERS: [AgentDriverKind; 4] = [
         AgentDriverKind::Hrn,
         AgentDriverKind::Claude,
@@ -188,6 +190,7 @@ impl DaemonConfigForm {
     ];
     pub(crate) const WORKSPACE_TAB_CAP_PRESETS: [usize; 8] = [0, 4, 6, 8, 12, 16, 24, 32];
     pub(crate) const TOTAL_TAB_CAP_PRESETS: [usize; 8] = [0, 8, 12, 16, 24, 32, 48, 64];
+    pub(crate) const NOTIFY_RATE_CAP_PRESETS: [usize; 6] = [0, 10, 20, 30, 60, 120];
 
     pub(crate) fn from_config(cfg: &MuxConfigDto, is_wizard: bool) -> Self {
         let director_driver_idx = Self::ORCHESTRATOR_DRIVERS
@@ -220,6 +223,8 @@ impl DaemonConfigForm {
             persist_workspaces: cfg.persist_workspaces,
             max_tabs_per_workspace: cfg.max_tabs_per_workspace,
             max_total_tabs: cfg.max_total_tabs,
+            orchestrator_notify: cfg.orchestrator_notify,
+            notify_max_per_hour: cfg.notify_max_per_hour,
             workspaces: cfg.workspaces.clone(),
             detected_drivers: cfg.detected_drivers.clone(),
         }
@@ -301,6 +306,14 @@ impl DaemonConfigForm {
                 self.max_total_tabs =
                     step_limit(self.max_total_tabs, &Self::TOTAL_TAB_CAP_PRESETS, delta);
             }
+            11 => self.orchestrator_notify = !self.orchestrator_notify,
+            12 => {
+                self.notify_max_per_hour = step_limit(
+                    self.notify_max_per_hour,
+                    &Self::NOTIFY_RATE_CAP_PRESETS,
+                    delta,
+                );
+            }
             _ => {}
         }
     }
@@ -323,6 +336,8 @@ impl DaemonConfigForm {
             persist_workspaces: self.persist_workspaces,
             max_tabs_per_workspace: self.max_tabs_per_workspace,
             max_total_tabs: self.max_total_tabs,
+            orchestrator_notify: self.orchestrator_notify,
+            notify_max_per_hour: self.notify_max_per_hour,
             workspaces: self.workspaces.clone(),
             detected_drivers: self.detected_drivers.clone(),
         }
@@ -400,5 +415,18 @@ mod tests {
         form.field = 10;
         form.step_active_field(-1);
         assert_eq!(form.max_total_tabs, 16);
+
+        // Toggle orchestrator_notify (field 11) and step notify_max_per_hour (field 12).
+        assert!(form.orchestrator_notify);
+        form.field = 11;
+        form.step_active_field(1);
+        assert!(!form.orchestrator_notify);
+        assert_eq!(form.notify_max_per_hour, 30);
+        form.field = 12;
+        form.step_active_field(1);
+        assert_eq!(form.notify_max_per_hour, 60);
+        let saved2 = form.to_config();
+        assert!(!saved2.orchestrator_notify);
+        assert_eq!(saved2.notify_max_per_hour, 60);
     }
 }

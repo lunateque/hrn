@@ -8,6 +8,11 @@ use crate::mux::drivers::{
     graceful_exit_pane, spawn_claude_trust_watcher, submit_prompt_to_pane,
 };
 use crate::mux::hooks::{parse_hook_event, read_last_assistant_from_transcript};
+use crate::mux::notify::{
+    DEFAULT_TAB_WAIT_TIMEOUT_SECS, InboxReadiness, OrchestratorInbox, PendingOrchestratorNotice,
+    TabWatch, classify_transition_notice, format_rate_limit_warning, format_wakeup_prompt,
+    register_tab_watch, tab_matches_wait_mode,
+};
 use crate::mux::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
     await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target, run_tier_a_leaf,
@@ -21,7 +26,7 @@ use hrn_edge_ipc::{
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
     PruneTabsResponse, PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest,
     SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
-    TabDto, TabRole, TabStatus, WorkspaceDto, generate_token,
+    TabDto, TabRole, TabStatus, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
 use hrn_harness::AgentRuntime;
@@ -29,8 +34,8 @@ use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, oneshot};
 
@@ -78,6 +83,9 @@ struct TabEntry {
     exit_watcher: Option<tokio::task::JoinHandle<()>>,
     ready_watcher: Option<tokio::task::JoinHandle<()>>,
     prompt_count: usize,
+    initial_prompt_pending: bool,
+    watchers: HashMap<String, TabWatch>,
+    inbox: OrchestratorInbox,
     sub_seq: usize,
     subagents: HashMap<String, SubagentEntry>,
     sub_order: Vec<String>,
@@ -130,6 +138,18 @@ pub(crate) struct MuxManager {
     events_tx: broadcast::Sender<MuxEventEnvelope>,
     event_seq: AtomicU64,
     sub_notify: Arc<Notify>,
+    tab_notify: Arc<Notify>,
+    inbox_notify: Arc<Notify>,
+    dispatcher_started: AtomicBool,
+    dispatcher_cancel: CancelFlag,
+}
+
+impl Drop for MuxManager {
+    fn drop(&mut self) {
+        self.dispatcher_cancel.cancel();
+        self.inbox_notify.notify_waiters();
+        self.tab_notify.notify_waiters();
+    }
 }
 
 impl MuxManager {
@@ -155,7 +175,35 @@ impl MuxManager {
             events_tx,
             event_seq: AtomicU64::new(1),
             sub_notify: Arc::new(Notify::new()),
+            tab_notify: Arc::new(Notify::new()),
+            inbox_notify: Arc::new(Notify::new()),
+            dispatcher_started: AtomicBool::new(false),
+            dispatcher_cancel: CancelFlag::new(),
         }
+    }
+
+    /// Ensure the background orchestrator wakeup dispatcher is running (idempotent, leak-free).
+    pub(crate) fn ensure_notification_dispatcher(self: &Arc<Self>) {
+        if self
+            .dispatcher_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.dispatcher_started.store(false, Ordering::Release);
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            run_notification_dispatcher(weak).await;
+        });
+    }
+
+    fn orchestrator_notify_config(&self) -> (bool, usize) {
+        let guard = lock_unpoisoned(&self.mux_config);
+        (guard.orchestrator_notify, guard.notify_max_per_hour)
     }
 
     /// Synchronously restore persisted `[mux.workspaces]` directories before clients attach.
@@ -200,6 +248,7 @@ impl MuxManager {
                     role: TabRole::Director,
                     cols: None,
                     rows: None,
+                    notify_tab_id: None,
                 })
                 .await;
         }
@@ -229,6 +278,7 @@ impl MuxManager {
                         role: TabRole::Subdirector,
                         cols: None,
                         rows: None,
+                        notify_tab_id: None,
                     })
                     .await;
             }
@@ -255,6 +305,13 @@ impl MuxManager {
             *guard = next;
             guard.clone()
         };
+        if !snapshot.orchestrator_notify {
+            let mut guard = lock_unpoisoned(&self.state);
+            for tab in guard.tabs.values_mut() {
+                tab.inbox.clear_pending();
+            }
+        }
+        self.inbox_notify.notify_waiters();
         snapshot.detected_drivers = detect_available_drivers();
         self.emit(MuxEvent::ConfigUpdated {
             config: Box::new(snapshot.clone()),
@@ -316,6 +373,9 @@ impl MuxManager {
     /// Gracefully close every active tab in parallel and terminate all `ProcessJob`s during daemon
     /// shutdown so multi-tab teardown stays bounded by a single tab's grace period.
     pub(crate) async fn shutdown_all(self: &Arc<Self>) {
+        self.dispatcher_cancel.cancel();
+        self.inbox_notify.notify_waiters();
+        self.tab_notify.notify_waiters();
         let tab_ids: Vec<String> = {
             let guard = lock_unpoisoned(&self.state);
             guard.tabs.keys().cloned().collect()
@@ -590,7 +650,36 @@ impl MuxManager {
         Ok(Ok(Some(ws_binding)))
     }
 
+    fn validate_notify_observer(
+        &self,
+        observer_id: Option<&str>,
+        scope_workspace: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(observer) = observer_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let guard = lock_unpoisoned(&self.state);
+        let tab = guard
+            .tabs
+            .get(observer)
+            .ok_or_else(|| HrnError::Store(format!("unknown notify tab `{observer}`")))?;
+        let role = tab.dto.effective_role();
+        if let Some(ws_id) = scope_workspace {
+            if role != TabRole::Subdirector || tab.dto.workspace_id.as_deref() != Some(ws_id) {
+                return Err(HrnError::Auth(format!(
+                    "workspace `{ws_id}` cannot register notifications for tab `{observer}`"
+                )));
+            }
+        } else if !matches!(role, TabRole::Director | TabRole::Subdirector) {
+            return Err(HrnError::Config(format!(
+                "notify target `{observer}` must be a Director or Sub-director"
+            )));
+        }
+        Ok(Some(observer.to_owned()))
+    }
+
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
+        self.ensure_notification_dispatcher();
         let cwd = PathBuf::from(&req.cwd);
         if !cwd.is_dir() {
             return Err(HrnError::Config(format!(
@@ -598,12 +687,17 @@ impl MuxManager {
                 cwd.display()
             )));
         }
+        let notify_observer = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
         let tab_role = req.effective_role();
         let is_director = tab_role == TabRole::Director;
         let ws_binding = match self.prepare_tab_creation(&req, &cwd).await? {
             Ok(binding) => binding,
             Err(existing) => {
-                self.spawn_initial_prompt_if_any(existing.id.clone(), req.initial_prompt);
+                self.spawn_initial_prompt_if_any(
+                    existing.id.clone(),
+                    req.initial_prompt,
+                    notify_observer,
+                );
                 return Ok(existing);
             }
         };
@@ -642,11 +736,14 @@ impl MuxManager {
             }
         };
 
-        let workspace_id = ws_binding.map(|w| w.id);
+        let has_initial_prompt = req
+            .initial_prompt
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
         let dto = build_initial_tab_dto(InitialTabDtoSpec {
             tab_id: &tab_id,
             index,
-            workspace_id,
+            workspace_id: ws_binding.map(|w| w.id),
             title: req.title.as_deref(),
             driver: req.driver,
             cwd: &cwd,
@@ -656,8 +753,52 @@ impl MuxManager {
             cols,
             rows,
         });
-        let entry = TabEntry {
-            dto: dto.clone(),
+        let entry = self.build_tab_entry(
+            dto.clone(),
+            cwd,
+            Arc::clone(&pane),
+            job,
+            hook_token,
+            tab_token,
+            cleanup_guards,
+            has_initial_prompt,
+            notify_observer.as_deref(),
+        );
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.panes.insert(pane_id, pane);
+            guard.tabs.insert(tab_id.clone(), entry);
+        }
+        self.emit(MuxEvent::TabCreated { tab: dto.clone() });
+        self.tab_notify.notify_waiters();
+        self.spawn_initial_prompt_if_any(tab_id, req.initial_prompt, None);
+        Ok(dto)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor assembling owned fields for TabEntry"
+    )]
+    fn build_tab_entry(
+        self: &Arc<Self>,
+        dto: TabDto,
+        cwd: PathBuf,
+        pane: Arc<PtyPane>,
+        job: Arc<ProcessJob>,
+        hook_token: String,
+        tab_token: String,
+        cleanup_guards: Vec<CleanupGuard>,
+        initial_prompt_pending: bool,
+        notify_observer: Option<&str>,
+    ) -> TabEntry {
+        let mut watchers = HashMap::new();
+        if let Some(observer) = notify_observer {
+            register_tab_watch(&mut watchers, &dto.id, observer, initial_prompt_pending);
+        }
+        let tab_id = dto.id.clone();
+        let driver = dto.driver;
+        TabEntry {
+            dto,
             cwd,
             pane: Arc::clone(&pane),
             job,
@@ -666,30 +807,24 @@ impl MuxManager {
             artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
             cleanup_guards,
             exit_watcher: Some(spawn_pane_exit_watcher(
-                Arc::clone(&self),
+                Arc::clone(self),
                 tab_id.clone(),
                 Arc::clone(&pane),
             )),
             ready_watcher: Some(spawn_tab_status_watcher(
-                Arc::clone(&self),
-                tab_id.clone(),
-                req.driver,
-                Arc::clone(&pane),
+                Arc::clone(self),
+                tab_id,
+                driver,
+                pane,
             )),
             prompt_count: 0,
+            initial_prompt_pending,
+            watchers,
+            inbox: OrchestratorInbox::default(),
             sub_seq: 0,
             subagents: HashMap::new(),
             sub_order: Vec::new(),
-        };
-
-        {
-            let mut guard = lock_unpoisoned(&self.state);
-            guard.panes.insert(pane_id, pane);
-            guard.tabs.insert(tab_id.clone(), entry);
         }
-        self.emit(MuxEvent::TabCreated { tab: dto.clone() });
-        self.spawn_initial_prompt_if_any(tab_id, req.initial_prompt);
-        Ok(dto)
     }
 
     fn existing_alive_director(&self) -> Option<TabDto> {
@@ -788,6 +923,7 @@ impl MuxManager {
         self: &Arc<Self>,
         tab_id: String,
         initial_prompt: Option<String>,
+        notify_tab_id: Option<String>,
     ) {
         if let Some(prompt) = initial_prompt
             .map(|p| p.trim().to_owned())
@@ -796,9 +932,23 @@ impl MuxManager {
             let mgr = Arc::clone(self);
             tokio::spawn(async move {
                 wait_for_tab_ready(&mgr, &tab_id).await;
-                let _ = mgr
-                    .send_prompt_inner(tab_id, SendPromptRequest { prompt })
+                let res = mgr
+                    .send_prompt_inner(
+                        tab_id.clone(),
+                        SendPromptRequest {
+                            prompt,
+                            notify_tab_id,
+                        },
+                    )
                     .await;
+                if res.is_err() {
+                    let mut guard = lock_unpoisoned(&mgr.state);
+                    if let Some(tab) = guard.tabs.get_mut(&tab_id) {
+                        tab.initial_prompt_pending = false;
+                    }
+                    drop(guard);
+                    mgr.tab_notify.notify_waiters();
+                }
             });
         }
     }
@@ -808,6 +958,7 @@ impl MuxManager {
         if prompt.is_empty() {
             return Err(HrnError::Config("prompt cannot be empty".to_owned()));
         }
+        let notify_observer = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
         let (driver, cwd, pane, cli_session_id, use_codex_queue, updated_tab, chat_entry) = {
             let mut guard = lock_unpoisoned(&self.state);
             let tab = guard
@@ -815,7 +966,12 @@ impl MuxManager {
                 .get_mut(&tab_id)
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
             if !tab.pane.is_alive() {
+                tab.initial_prompt_pending = false;
                 return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
+            }
+            tab.initial_prompt_pending = false;
+            if let Some(observer) = notify_observer.as_deref() {
+                register_tab_watch(&mut tab.watchers, &tab_id, observer, true);
             }
             let use_queue = tab.prompt_count > 0;
             tab.prompt_count = tab.prompt_count.saturating_add(1);
@@ -854,6 +1010,7 @@ impl MuxManager {
             entry: chat_entry,
         });
         self.emit(MuxEvent::TabUpdated { tab: updated_tab });
+        self.tab_notify.notify_waiters();
         Ok(())
     }
 
@@ -863,6 +1020,9 @@ impl MuxManager {
             let Some(mut tab) = guard.tabs.remove(&tab_id) else {
                 return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
             };
+            for other in guard.tabs.values_mut() {
+                other.watchers.remove(&tab_id);
+            }
             guard.panes.remove(&tab.dto.pane_id);
             for sub in tab.subagents.values() {
                 sub.cancel.cancel();
@@ -901,6 +1061,7 @@ impl MuxManager {
 
         self.emit(MuxEvent::TabClosed { tab_id });
         self.sub_notify.notify_waiters();
+        self.tab_notify.notify_waiters();
         Ok(())
     }
 
@@ -1056,7 +1217,8 @@ impl MuxManager {
             return self.apply_subagent_hook(tab_id, child_sub_id, &action);
         }
 
-        let (updated_tab, chat_entries, passive_updates) = self.apply_tab_hook(tab_id, action)?;
+        let (updated_tab, chat_entries, passive_updates, enqueued_notice) =
+            self.apply_tab_hook(tab_id, action)?;
         for entry in chat_entries {
             self.emit(MuxEvent::ChatMessage {
                 tab_id: tab_id.to_owned(),
@@ -1069,7 +1231,12 @@ impl MuxManager {
                 subagent,
             });
         }
+        let became_idle = updated_tab.status == TabStatus::Idle;
         self.emit(MuxEvent::TabUpdated { tab: updated_tab });
+        self.tab_notify.notify_waiters();
+        if enqueued_notice || became_idle {
+            self.inbox_notify.notify_waiters();
+        }
         Ok(())
     }
 
@@ -1103,12 +1270,15 @@ impl MuxManager {
         &self,
         tab_id: &str,
         action: crate::mux::hooks::ParsedHookAction,
-    ) -> Result<(TabDto, Vec<ChatTurnEntry>, Vec<SubagentPaneDto>)> {
+    ) -> Result<(TabDto, Vec<ChatTurnEntry>, Vec<SubagentPaneDto>, bool)> {
+        let (notify_enabled, _) = self.orchestrator_notify_config();
         let mut guard = lock_unpoisoned(&self.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
         };
         let now = now_unix_ms();
+        let prev_status = tab.dto.status;
+        let turn_finished = action.turn_finished;
         if let Some(status) = action.status {
             tab.dto.status = status;
         }
@@ -1134,7 +1304,15 @@ impl MuxManager {
             action.passive_subagent_stop,
         );
         tab.dto.updated_at_ms = now;
-        Ok((tab.snapshot_dto(), chats, passive))
+        let dto = tab.snapshot_dto();
+        let enqueued = on_tab_status_transition_locked(
+            &mut guard,
+            tab_id,
+            prev_status,
+            turn_finished,
+            notify_enabled,
+        );
+        Ok((dto, chats, passive, enqueued))
     }
 
     async fn sub_spawn_inner(
@@ -1420,6 +1598,262 @@ impl MuxManager {
         }
     }
 
+    fn mark_pane_human_input(&self, pane_id: &str) {
+        let now = Instant::now();
+        let mut guard = lock_unpoisoned(&self.state);
+        for tab in guard.tabs.values_mut() {
+            if tab.dto.pane_id == pane_id {
+                tab.inbox.mark_human_input(now);
+                break;
+            }
+        }
+    }
+
+    fn resolve_wait_targets(
+        &self,
+        workspace_id: Option<&str>,
+        requested: &[String],
+    ) -> Result<(Vec<String>, HashMap<String, TabStatus>)> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(ws_id) = workspace_id
+            && !guard.workspaces.contains_key(ws_id)
+        {
+            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+        }
+        let mut target_ids = Vec::new();
+        let mut initial_status = HashMap::new();
+        if requested.is_empty() {
+            let mut in_scope: Vec<(usize, String, TabStatus)> = guard
+                .tabs
+                .values()
+                .filter(|t| t.dto.effective_role() == TabRole::Session)
+                .filter(|t| workspace_id.is_none_or(|ws| t.dto.workspace_id.as_deref() == Some(ws)))
+                .map(|t| (t.dto.index, t.dto.id.clone(), t.dto.status))
+                .collect();
+            in_scope.sort_by_key(|(idx, _, _)| *idx);
+            for (_, id, status) in in_scope {
+                initial_status.insert(id.clone(), status);
+                target_ids.push(id);
+            }
+            return Ok((target_ids, initial_status));
+        }
+
+        for raw in requested {
+            let id = raw.trim();
+            if id.is_empty() || initial_status.contains_key(id) {
+                continue;
+            }
+            let tab = guard
+                .tabs
+                .get(id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{id}`")))?;
+            if let Some(ws_id) = workspace_id
+                && (tab.dto.effective_role() == TabRole::Director
+                    || tab.dto.workspace_id.as_deref() != Some(ws_id))
+            {
+                return Err(HrnError::Auth(format!(
+                    "tab `{id}` is outside workspace `{ws_id}`"
+                )));
+            }
+            initial_status.insert(id.to_owned(), tab.dto.status);
+            target_ids.push(id.to_owned());
+        }
+        Ok((target_ids, initial_status))
+    }
+
+    async fn wait_tabs_inner(
+        &self,
+        workspace_id: Option<String>,
+        req: WaitTabsRequest,
+    ) -> Result<WaitTabsResponse> {
+        let (target_ids, initial_status) =
+            self.resolve_wait_targets(workspace_id.as_deref(), &req.tab_ids)?;
+        if target_ids.is_empty() {
+            return Ok(WaitTabsResponse::default());
+        }
+        let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_TAB_WAIT_TIMEOUT_SECS);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let notified = self.tab_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (matched_tab_ids, tabs, satisfied) = {
+                let guard = lock_unpoisoned(&self.state);
+                let mut matched = Vec::new();
+                let mut snapshots = Vec::with_capacity(target_ids.len());
+                for tid in &target_ids {
+                    if let Some(tab) = guard.tabs.get(tid) {
+                        let dto = tab.snapshot_dto();
+                        if tab_matches_wait_mode(
+                            req.mode,
+                            &dto,
+                            tab.pane.is_alive(),
+                            tab.initial_prompt_pending,
+                            initial_status.get(tid).copied(),
+                        ) {
+                            matched.push(tid.clone());
+                        }
+                        snapshots.push(dto);
+                    } else {
+                        matched.push(tid.clone());
+                    }
+                }
+                let ok = if req.any {
+                    !matched.is_empty()
+                } else {
+                    matched.len() == target_ids.len()
+                };
+                (matched, snapshots, ok)
+            };
+
+            if satisfied {
+                return Ok(WaitTabsResponse {
+                    timed_out: false,
+                    matched_tab_ids,
+                    tabs,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.dispatcher_cancel.is_cancelled() {
+                return Ok(WaitTabsResponse {
+                    timed_out: true,
+                    matched_tab_ids,
+                    tabs,
+                });
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    fn drain_ready_orchestrator_deliveries(&self) -> DrainWakeupsOutput {
+        let (notify_enabled, max_per_hour) = self.orchestrator_notify_config();
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let mut deliveries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut min_sleep: Option<Duration> = None;
+
+        let mut guard = lock_unpoisoned(&self.state);
+        if !notify_enabled {
+            for tab in guard.tabs.values_mut() {
+                tab.inbox.clear_pending();
+            }
+            return DrainWakeupsOutput {
+                deliveries,
+                warnings,
+                next_sleep: None,
+            };
+        }
+
+        for tab in guard.tabs.values_mut() {
+            if tab.dto.effective_role() == TabRole::Session || tab.inbox.is_empty() {
+                continue;
+            }
+            if !tab.pane.is_alive() || tab.dto.status != TabStatus::Idle {
+                continue;
+            }
+            match tab.inbox.readiness(now, max_per_hour) {
+                InboxReadiness::Empty => {}
+                InboxReadiness::Wait(delay) => {
+                    min_sleep = Some(min_sleep.map_or(delay, |cur| cur.min(delay)));
+                }
+                InboxReadiness::RateLimited {
+                    retry_after,
+                    should_warn,
+                } => {
+                    min_sleep = Some(min_sleep.map_or(retry_after, |cur| cur.min(retry_after)));
+                    if should_warn {
+                        let text = format_rate_limit_warning(max_per_hour);
+                        let entry = ChatTurnEntry {
+                            role: "system".to_owned(),
+                            text: text.clone(),
+                            timestamp_ms: now_ms,
+                        };
+                        tab.dto.last_message = Some(preview_text(&text, 300));
+                        tab.dto.updated_at_ms = now_ms;
+                        push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+                        warnings.push(WakeupRateLimitWarning {
+                            tab_id: tab.dto.id.clone(),
+                            entry,
+                            tab: tab.snapshot_dto(),
+                        });
+                    }
+                }
+                InboxReadiness::Ready => {
+                    let batch = tab.inbox.take_batch(now);
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let prompt = format_wakeup_prompt(&batch);
+                    let use_queue = tab.prompt_count > 0;
+                    tab.prompt_count = tab.prompt_count.saturating_add(1);
+                    if tab.dto.driver != AgentDriverKind::Shell {
+                        tab.dto.status = TabStatus::Working;
+                    }
+                    tab.dto.updated_at_ms = now_ms;
+                    let entry = ChatTurnEntry {
+                        role: "system".to_owned(),
+                        text: prompt.clone(),
+                        timestamp_ms: now_ms,
+                    };
+                    push_chat_entry(&mut tab.dto.chat_history, entry.clone());
+                    deliveries.push(ReadyWakeupDelivery {
+                        tab_id: tab.dto.id.clone(),
+                        driver: tab.dto.driver,
+                        cwd: tab.cwd.clone(),
+                        pane: Arc::clone(&tab.pane),
+                        cli_session_id: tab.dto.cli_session_id.clone(),
+                        use_codex_queue: use_queue,
+                        prompt,
+                        updated_tab: tab.snapshot_dto(),
+                        chat_entry: entry,
+                    });
+                }
+            }
+        }
+        DrainWakeupsOutput {
+            deliveries,
+            warnings,
+            next_sleep: min_sleep,
+        }
+    }
+
+    async fn deliver_orchestrator_wakeup(&self, delivery: ReadyWakeupDelivery) {
+        let submit = submit_prompt_to_pane(
+            delivery.driver,
+            &delivery.cwd,
+            &delivery.pane,
+            delivery.cli_session_id.as_deref(),
+            delivery.use_codex_queue,
+            &delivery.prompt,
+        )
+        .await;
+        if submit.is_ok() {
+            self.emit(MuxEvent::ChatMessage {
+                tab_id: delivery.tab_id,
+                entry: delivery.chat_entry,
+            });
+            self.emit(MuxEvent::TabUpdated {
+                tab: delivery.updated_tab,
+            });
+            self.tab_notify.notify_waiters();
+        } else if delivery.driver != AgentDriverKind::Shell && delivery.pane.is_alive() {
+            let reverted = {
+                let mut guard = lock_unpoisoned(&self.state);
+                guard.tabs.get_mut(&delivery.tab_id).map(|tab| {
+                    tab.dto.status = TabStatus::Idle;
+                    tab.dto.updated_at_ms = now_unix_ms();
+                    tab.snapshot_dto()
+                })
+            };
+            if let Some(tab) = reverted {
+                self.emit(MuxEvent::TabUpdated { tab });
+                self.tab_notify.notify_waiters();
+            }
+        }
+    }
+
     fn ensure_tab_in_workspace(&self, workspace_id: &str, tab_id: &str) -> Result<()> {
         let guard = lock_unpoisoned(&self.state);
         if !guard.workspaces.contains_key(workspace_id) {
@@ -1561,6 +1995,11 @@ impl MuxBackend for MuxBackendHandle {
         Box::pin(async move { this.prune_tabs_inner(None).await })
     }
 
+    fn wait_tabs(&self, req: WaitTabsRequest) -> BoxFuture<Result<WaitTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.wait_tabs_inner(None, req).await })
+    }
+
     fn pane_snapshot(&self, pane_id: String) -> BoxFuture<Result<PaneSnapshotDto>> {
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
@@ -1586,6 +2025,7 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
+        self.0.mark_pane_human_input(&pane_id);
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
@@ -1597,6 +2037,7 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>> {
+        self.0.mark_pane_human_input(&pane_id);
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
@@ -1862,6 +2303,8 @@ impl MuxBackend for MuxBackendHandle {
                     "workspace Sub-director for `{workspace_id}` cannot target `{explicit}`"
                 )));
             }
+            let _ =
+                this.validate_notify_observer(req.notify_tab_id.as_deref(), Some(&workspace_id))?;
             let ws_cwd = {
                 let guard = lock_unpoisoned(&this.state);
                 guard
@@ -1889,6 +2332,8 @@ impl MuxBackend for MuxBackendHandle {
         let this = Arc::clone(&self.0);
         Box::pin(async move {
             this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            let _ =
+                this.validate_notify_observer(req.notify_tab_id.as_deref(), Some(&workspace_id))?;
             this.send_prompt_inner(tab_id, req).await
         })
     }
@@ -1917,6 +2362,15 @@ impl MuxBackend for MuxBackendHandle {
     fn prune_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<PruneTabsResponse>> {
         let this = Arc::clone(&self.0);
         Box::pin(async move { this.prune_tabs_inner(Some(workspace_id)).await })
+    }
+
+    fn wait_workspace_tabs(
+        &self,
+        workspace_id: String,
+        req: WaitTabsRequest,
+    ) -> BoxFuture<Result<WaitTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.wait_tabs_inner(Some(workspace_id), req).await })
     }
 
     fn workspace_pane_snapshot(
@@ -1969,6 +2423,139 @@ fn spawn_tab_pane_and_job(
     Ok((job, pane, launch.cleanup_guards))
 }
 
+struct ReadyWakeupDelivery {
+    tab_id: String,
+    driver: AgentDriverKind,
+    cwd: PathBuf,
+    pane: Arc<PtyPane>,
+    cli_session_id: Option<String>,
+    use_codex_queue: bool,
+    prompt: String,
+    updated_tab: TabDto,
+    chat_entry: ChatTurnEntry,
+}
+
+struct WakeupRateLimitWarning {
+    tab_id: String,
+    entry: ChatTurnEntry,
+    tab: TabDto,
+}
+
+struct DrainWakeupsOutput {
+    deliveries: Vec<ReadyWakeupDelivery>,
+    warnings: Vec<WakeupRateLimitWarning>,
+    next_sleep: Option<Duration>,
+}
+
+fn on_tab_status_transition_locked(
+    state: &mut MuxState,
+    tab_id: &str,
+    prev_status: TabStatus,
+    turn_finished_hook: bool,
+    notify_enabled: bool,
+) -> bool {
+    let now = Instant::now();
+    let Some(tab) = state.tabs.get_mut(tab_id) else {
+        return false;
+    };
+    let next_status = tab.dto.status;
+    if next_status == TabStatus::Idle && prev_status != TabStatus::Idle {
+        tab.inbox.mark_became_idle(now);
+    }
+    if !notify_enabled || tab.watchers.is_empty() {
+        return false;
+    }
+
+    let mut fired = Vec::new();
+    for (observer_id, watch) in &mut tab.watchers {
+        if let Some(kind) =
+            classify_transition_notice(prev_status, next_status, turn_finished_hook, watch)
+        {
+            fired.push((observer_id.clone(), kind));
+        }
+    }
+    if fired.is_empty() {
+        return false;
+    }
+
+    let source_index = tab.dto.index;
+    let workspace_id = tab.dto.workspace_id.clone();
+    let title = tab.dto.title.clone();
+    let driver = tab.dto.driver;
+    let exit_code = tab.dto.exit_code;
+    let summary = tab.dto.last_message.clone();
+
+    let mut enqueued = false;
+    for (observer_id, kind) in fired {
+        if let Some(observer) = state.tabs.get_mut(&observer_id)
+            && observer.dto.effective_role() != TabRole::Session
+        {
+            observer.inbox.enqueue(
+                PendingOrchestratorNotice {
+                    source_tab_id: tab_id.to_owned(),
+                    source_index,
+                    workspace_id: workspace_id.clone(),
+                    title: title.clone(),
+                    driver,
+                    kind,
+                    exit_code,
+                    summary: summary.clone(),
+                },
+                now,
+            );
+            enqueued = true;
+        }
+    }
+    enqueued
+}
+
+async fn run_notification_dispatcher(weak: Weak<MuxManager>) {
+    loop {
+        let Some(mgr) = weak.upgrade() else {
+            return;
+        };
+        if mgr.dispatcher_cancel.is_cancelled() {
+            return;
+        }
+        let inbox_notify = Arc::clone(&mgr.inbox_notify);
+        let cancel = mgr.dispatcher_cancel.clone();
+        let notified = inbox_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let DrainWakeupsOutput {
+            deliveries,
+            warnings,
+            next_sleep,
+        } = mgr.drain_ready_orchestrator_deliveries();
+        for warning in warnings {
+            mgr.emit(MuxEvent::ChatMessage {
+                tab_id: warning.tab_id,
+                entry: warning.entry,
+            });
+            mgr.emit(MuxEvent::TabUpdated { tab: warning.tab });
+        }
+        if !deliveries.is_empty() {
+            for delivery in deliveries {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                mgr.deliver_orchestrator_wakeup(delivery).await;
+            }
+            continue;
+        }
+        drop(mgr);
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Some(delay) = next_sleep {
+            let _ = tokio::time::timeout(delay, notified).await;
+        } else {
+            notified.await;
+        }
+    }
+}
+
 fn spawn_pane_exit_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
@@ -1976,11 +2563,14 @@ fn spawn_pane_exit_watcher(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let exit = pane.wait().await;
-        let updated = {
+        let (notify_enabled, _) = mgr.orchestrator_notify_config();
+        let (updated, enqueued) = {
             let mut guard = lock_unpoisoned(&mgr.state);
             let Some(tab) = guard.tabs.get_mut(&tab_id) else {
                 return;
             };
+            let prev_status = tab.dto.status;
+            tab.initial_prompt_pending = false;
             tab.dto.exit_code = exit.exit_code;
             tab.dto.status = if exit.killed || exit.exit_code.unwrap_or(0) == 0 {
                 TabStatus::Exited
@@ -1988,9 +2578,21 @@ fn spawn_pane_exit_watcher(
                 TabStatus::Error
             };
             tab.dto.updated_at_ms = now_unix_ms();
-            tab.snapshot_dto()
+            let dto = tab.snapshot_dto();
+            let enqueued = on_tab_status_transition_locked(
+                &mut guard,
+                &tab_id,
+                prev_status,
+                false,
+                notify_enabled,
+            );
+            (dto, enqueued)
         };
         mgr.emit(MuxEvent::TabUpdated { tab: updated });
+        mgr.tab_notify.notify_waiters();
+        if enqueued {
+            mgr.inbox_notify.notify_waiters();
+        }
     })
 }
 
@@ -2304,6 +2906,7 @@ fn record_passive_subagents(
 }
 
 fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -> bool {
+    let (notify_enabled, _) = mgr.orchestrator_notify_config();
     let updated = {
         let mut guard = lock_unpoisoned(&mgr.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
@@ -2314,9 +2917,14 @@ fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -
         }
         tab.dto.status = TabStatus::Idle;
         tab.dto.updated_at_ms = now_unix_ms();
-        tab.snapshot_dto()
+        let dto = tab.snapshot_dto();
+        let _ =
+            on_tab_status_transition_locked(&mut guard, tab_id, expected, false, notify_enabled);
+        dto
     };
     mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    mgr.tab_notify.notify_waiters();
+    mgr.inbox_notify.notify_waiters();
     true
 }
 

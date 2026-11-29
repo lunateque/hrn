@@ -207,6 +207,7 @@ pub(crate) async fn run_daemon(
     let bound = handle.addr();
     mux.set_daemon_addr(bound);
     mux.restore_saved_workspaces();
+    mux.ensure_notification_dispatcher();
     let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
     write_run_file(

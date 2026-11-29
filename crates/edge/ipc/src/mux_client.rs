@@ -7,7 +7,7 @@ use crate::mux_protocol::{
     CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto,
     PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
     RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, TabDto, WorkspaceDto,
+    SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -174,11 +174,29 @@ impl IpcClient {
         tab_id: &str,
         prompt: String,
     ) -> Result<()> {
+        self.ws_send_tab_prompt_req(
+            workspace_id,
+            tab_id,
+            &SendPromptRequest {
+                prompt,
+                notify_tab_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Send a prompt request (including optional wakeup target) to a tab inside `workspace_id`.
+    pub async fn ws_send_tab_prompt_req(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+        req: &SendPromptRequest,
+    ) -> Result<()> {
         let _: OkResponse = self
             .request_json(
                 Method::POST,
                 &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/prompt"),
-                Some(&SendPromptRequest { prompt }),
+                Some(req),
             )
             .await?;
         Ok(())
@@ -217,6 +235,22 @@ impl IpcClient {
             Method::POST,
             &format!("/v1/ws/{workspace_id}/tabs/prune"),
             Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Wait for one or more tabs strictly inside `workspace_id` (`POST /v1/ws/{ws_id}/tabs/wait`).
+    pub async fn ws_wait_tabs(
+        &self,
+        workspace_id: &str,
+        req: &WaitTabsRequest,
+    ) -> Result<WaitTabsResponse> {
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300).saturating_add(15));
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/wait"),
+            Some(req),
+            timeout,
         )
         .await
     }
@@ -303,11 +337,23 @@ impl IpcClient {
 
     /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
     pub async fn send_tab_prompt(&self, tab_id: &str, prompt: String) -> Result<()> {
+        self.send_tab_prompt_req(
+            tab_id,
+            &SendPromptRequest {
+                prompt,
+                notify_tab_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Submit a prompt request (including optional wakeup target) to `tab_id`.
+    pub async fn send_tab_prompt_req(&self, tab_id: &str, req: &SendPromptRequest) -> Result<()> {
         let _: OkResponse = self
             .request_json(
                 Method::POST,
                 &format!("/v1/mux/tabs/{tab_id}/prompt"),
-                Some(&SendPromptRequest { prompt }),
+                Some(req),
             )
             .await?;
         Ok(())
@@ -328,6 +374,13 @@ impl IpcClient {
     /// Prune exited or errored non-orchestrator tabs across the daemon (`POST /v1/mux/tabs/prune`).
     pub async fn prune_tabs(&self) -> Result<PruneTabsResponse> {
         self.request_json(Method::POST, "/v1/mux/tabs/prune", Option::<&()>::None)
+            .await
+    }
+
+    /// Wait for one or more tabs across the daemon (`POST /v1/mux/tabs/wait`).
+    pub async fn wait_tabs(&self, req: &WaitTabsRequest) -> Result<WaitTabsResponse> {
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300).saturating_add(15));
+        self.request_json_with_timeout(Method::POST, "/v1/mux/tabs/wait", Some(req), timeout)
             .await
     }
 
@@ -505,12 +558,23 @@ impl IpcClient {
         tab_id: &str,
         req: &SubBatchRequest,
     ) -> Result<Vec<SubagentPaneDto>> {
-        self.request_json(
-            Method::POST,
-            &format!("/v1/tabs/{tab_id}/sub/batch"),
-            Some(req),
-        )
-        .await
+        if req.wait {
+            let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).saturating_add(15));
+            self.request_json_with_timeout(
+                Method::POST,
+                &format!("/v1/tabs/{tab_id}/sub/batch"),
+                Some(req),
+                timeout,
+            )
+            .await
+        } else {
+            self.request_json(
+                Method::POST,
+                &format!("/v1/tabs/{tab_id}/sub/batch"),
+                Some(req),
+            )
+            .await
+        }
     }
 
     /// Wait for leaf subagents inside `tab_id` (`POST /v1/tabs/{tab_id}/sub/wait`).
@@ -519,10 +583,12 @@ impl IpcClient {
         tab_id: &str,
         req: &SubWaitRequest,
     ) -> Result<Vec<SubagentPaneDto>> {
-        self.request_json(
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).saturating_add(15));
+        self.request_json_with_timeout(
             Method::POST,
             &format!("/v1/tabs/{tab_id}/sub/wait"),
             Some(req),
+            timeout,
         )
         .await
     }

@@ -14,7 +14,8 @@ use hrn_edge_ipc::{
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
     PaneSnapshotDto, PtyInputRequest, SendPromptRequest, SessionSummaryDto, StartTurnRequest,
     SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
-    SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WorkspaceDto, ct_eq, post_hook_sync,
+    SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto, ct_eq, post_hook_sync,
 };
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::collections::HashMap;
@@ -587,6 +588,43 @@ impl MuxBackend for MockMuxBackend {
             }
         })
     }
+
+    fn wait_tabs(&self, req: WaitTabsRequest) -> BoxFuture<Result<WaitTabsResponse>> {
+        let tabs = self.tabs.lock().unwrap().clone();
+        Box::pin(async move {
+            let matched: Vec<TabDto> = tabs
+                .into_iter()
+                .filter(|t| req.tab_ids.is_empty() || req.tab_ids.contains(&t.id))
+                .collect();
+            let matched_tab_ids = matched.iter().map(|t| t.id.clone()).collect();
+            Ok(WaitTabsResponse {
+                timed_out: false,
+                matched_tab_ids,
+                tabs: matched,
+            })
+        })
+    }
+
+    fn wait_workspace_tabs(
+        &self,
+        workspace_id: String,
+        req: WaitTabsRequest,
+    ) -> BoxFuture<Result<WaitTabsResponse>> {
+        let tabs = self.tabs.lock().unwrap().clone();
+        Box::pin(async move {
+            let matched: Vec<TabDto> = tabs
+                .into_iter()
+                .filter(|t| t.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                .filter(|t| req.tab_ids.is_empty() || req.tab_ids.contains(&t.id))
+                .collect();
+            let matched_tab_ids = matched.iter().map(|t| t.id.clone()).collect();
+            Ok(WaitTabsResponse {
+                timed_out: false,
+                matched_tab_ids,
+                tabs: matched,
+            })
+        })
+    }
 }
 
 #[tokio::test]
@@ -811,10 +849,14 @@ async fn mux_config_get_and_put_roundtrip() {
     ));
     let mut cfg = admin.get_mux_config().await.expect("get_mux_config");
     assert!(!cfg.configured);
+    assert!(cfg.orchestrator_notify);
+    assert_eq!(cfg.notify_max_per_hour, 30);
     cfg.configured = true;
     cfg.startup = MuxStartupView::Director;
     cfg.director.driver = AgentDriverKind::Claude;
     cfg.subdirector.driver = AgentDriverKind::Codex;
+    cfg.orchestrator_notify = false;
+    cfg.notify_max_per_hour = 12;
     let saved = admin
         .update_mux_config(&cfg)
         .await
@@ -823,6 +865,8 @@ async fn mux_config_get_and_put_roundtrip() {
     assert_eq!(saved.startup, MuxStartupView::Director);
     assert_eq!(saved.director.driver, AgentDriverKind::Claude);
     assert_eq!(saved.subdirector.driver, AgentDriverKind::Codex);
+    assert!(!saved.orchestrator_notify);
+    assert_eq!(saved.notify_max_per_hour, 12);
 
     handle.shutdown().await;
 }
@@ -862,6 +906,7 @@ async fn workspace_token_enforces_subdirector_isolation() {
                 cols: None,
                 rows: None,
                 initial_prompt: None,
+                notify_tab_id: None,
             },
         )
         .await
@@ -876,6 +921,21 @@ async fn workspace_token_enforces_subdirector_isolation() {
     ws1.ws_send_tab_prompt("ws_1", &created.id, "hi".to_owned())
         .await
         .expect("ws1 prompt");
+    let waited = ws1
+        .ws_wait_tabs(
+            "ws_1",
+            &WaitTabsRequest {
+                tab_ids: vec![created.id.clone()],
+                any: true,
+                mode: WaitTabsMode::Idle,
+                timeout_secs: Some(5),
+            },
+        )
+        .await
+        .expect("ws1 wait");
+    assert!(!waited.timed_out);
+    assert_eq!(waited.matched_tab_ids, vec![created.id.clone()]);
+    assert_eq!(waited.tabs.len(), 1);
     let snap = ws1
         .ws_pane_snapshot("ws_1", "pane_tab_1")
         .await
@@ -886,23 +946,46 @@ async fn workspace_token_enforces_subdirector_isolation() {
         .expect("ws1 close");
 
     // 2. Cross-workspace, role escalation, Director tab, and admin endpoints MUST be denied.
+    assert_ws1_isolation_denials(&ws1).await;
+
+    handle.shutdown().await;
+}
+
+async fn assert_ws1_isolation_denials(ws1: &IpcClient) {
     assert!(matches!(
-        ws1.ws_list_tabs("ws_2")
-            .await
-            .expect_err("ws1 denied on ws2"),
-        HrnError::Auth(_)
+        ws1.ws_wait_tabs(
+            "ws_2",
+            &WaitTabsRequest {
+                tab_ids: Vec::new(),
+                any: true,
+                mode: WaitTabsMode::Idle,
+                timeout_secs: Some(5),
+            },
+        )
+        .await,
+        Err(HrnError::Auth(_))
     ));
     assert!(matches!(
-        ws1.ws_get_tab("ws_1", "tab_2")
-            .await
-            .expect_err("ws1 denied on ws2 tab_2"),
-        HrnError::Auth(_)
+        ws1.wait_tabs(&WaitTabsRequest {
+            tab_ids: Vec::new(),
+            any: true,
+            mode: WaitTabsMode::Idle,
+            timeout_secs: Some(5),
+        })
+        .await,
+        Err(HrnError::Auth(_))
     ));
     assert!(matches!(
-        ws1.ws_get_tab("ws_1", "tab_0")
-            .await
-            .expect_err("ws1 denied on Director tab_0"),
-        HrnError::Auth(_)
+        ws1.ws_list_tabs("ws_2").await,
+        Err(HrnError::Auth(_))
+    ));
+    assert!(matches!(
+        ws1.ws_get_tab("ws_1", "tab_2").await,
+        Err(HrnError::Auth(_))
+    ));
+    assert!(matches!(
+        ws1.ws_get_tab("ws_1", "tab_0").await,
+        Err(HrnError::Auth(_))
     ));
     assert!(matches!(
         ws1.ws_create_tab(
@@ -918,22 +1001,15 @@ async fn workspace_token_enforces_subdirector_isolation() {
                 cols: None,
                 rows: None,
                 initial_prompt: None,
+                notify_tab_id: None,
             },
         )
-        .await
-        .expect_err("ws1 cannot escalate to Director"),
-        HrnError::Auth(_)
+        .await,
+        Err(HrnError::Auth(_))
     ));
     assert!(matches!(
-        ws1.list_workspaces()
-            .await
-            .expect_err("ws1 denied on admin ws"),
-        HrnError::Auth(_)
+        ws1.list_workspaces().await,
+        Err(HrnError::Auth(_))
     ));
-    assert!(matches!(
-        ws1.shutdown().await.expect_err("ws1 denied on shutdown"),
-        HrnError::Auth(_)
-    ));
-
-    handle.shutdown().await;
+    assert!(matches!(ws1.shutdown().await, Err(HrnError::Auth(_))));
 }
