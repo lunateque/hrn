@@ -160,7 +160,7 @@ impl PtyPane {
 
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let writer = Arc::new(Mutex::new(Some(raw_writer)));
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+        let parser = Arc::new(Mutex::new(crate::vt::parser(
             rows,
             cols,
             config.scrollback_len,
@@ -277,7 +277,9 @@ impl PtyPane {
                 })
                 .map_err(|e| pty_error("resize pty", e))?;
         }
-        lock(&self.parser).screen_mut().set_size(rows, cols);
+        lock(&self.parser)
+            .screen_mut()
+            .set_size(crate::vt::dim(rows), crate::vt::dim(cols));
         Ok(())
     }
 
@@ -301,7 +303,7 @@ impl PtyPane {
 
     /// Current terminal dimensions as `(cols, rows)`.
     pub fn size(&self) -> (u16, u16) {
-        let (rows, cols) = self.with_screen(vt100::Screen::size);
+        let (rows, cols) = self.with_screen(crate::vt::size);
         (cols, rows)
     }
 
@@ -513,13 +515,12 @@ fn serialize_screen_with_scrollback(parser: &mut vt100::Parser) -> Vec<u8> {
     let mut out = Vec::new();
     if parser.screen().alternate_screen() {
         out.extend_from_slice(b"\x1b[?1049h");
-        out.extend_from_slice(&parser.screen().state_formatted());
+        out.extend_from_slice(parser.screen().state_formatted().as_bytes());
         return out;
     }
 
-    let (rows, cols) = parser.screen().size();
-    parser.screen_mut().set_scrollback(usize::MAX);
-    let replay_count = parser.screen().scrollback().min(DEFAULT_SCROLLBACK_LEN);
+    let (rows, cols) = crate::vt::size(parser.screen());
+    let replay_count = parser.screen().scrollback_len().min(DEFAULT_SCROLLBACK_LEN);
 
     if replay_count > 0 && rows > 0 && cols > 0 {
         let mut remaining = replay_count;
@@ -542,7 +543,7 @@ fn serialize_screen_with_scrollback(parser: &mut vt100::Parser) -> Vec<u8> {
     }
 
     parser.screen_mut().set_scrollback(0);
-    out.extend_from_slice(&parser.screen().state_formatted());
+    out.extend_from_slice(parser.screen().state_formatted().as_bytes());
     out
 }
 
@@ -638,11 +639,22 @@ pub(crate) fn read_loop(
 ) {
     let mut scanner = TerminalQueryScanner::new();
     let mut raw = vec![0u8; PTY_READ_BUF_BYTES];
+    #[cfg(windows)]
+    let mut clusters = crate::ClusterWidthFilter::new();
+    #[cfg(windows)]
+    let mut rewritten = Vec::with_capacity(PTY_READ_BUF_BYTES);
     loop {
         match reader.read(&mut raw) {
             Ok(0) => break,
             Ok(n) => {
                 let chunk = raw.get(..n).unwrap_or_default();
+                // conhost lays out emoji clusters as one wide glyph; vt100 and xterm.js do not.
+                #[cfg(windows)]
+                let chunk = {
+                    rewritten.clear();
+                    clusters.filter(chunk, &mut rewritten);
+                    rewritten.as_slice()
+                };
                 let should_reply = reply_queries.load(Ordering::Acquire);
                 let replies = {
                     let mut guard = lock(parser);
@@ -807,7 +819,7 @@ mod tests {
 
     #[test]
     fn screen_state_formatted_replays_colored_scrollback_and_visible_viewport() {
-        let mut src = vt100::Parser::new(5, 20, 200);
+        let mut src = crate::vt::parser(5, 20, 200);
         for i in 1..=18 {
             let line = if i == 3 {
                 // Exactly fill all 20 columns with ANSI color to test pending-wrap edge case.
@@ -826,7 +838,7 @@ mod tests {
             "source parser must be restored to live offset 0"
         );
 
-        let mut dst = vt100::Parser::new(5, 20, 200);
+        let mut dst = crate::vt::parser(5, 20, 200);
         dst.process(&bytes);
         assert_eq!(dst.screen().contents(), src.screen().contents());
         assert_eq!(
@@ -856,14 +868,14 @@ mod tests {
 
     #[test]
     fn screen_state_formatted_replays_short_scrollback_less_than_viewport() {
-        let mut src = vt100::Parser::new(6, 20, 200);
+        let mut src = crate::vt::parser(6, 20, 200);
         for i in 1..=8 {
             src.process(format!("short-{i}\r\n").as_bytes());
         }
         src.process(b"bottom");
 
         let bytes = serialize_screen_with_scrollback(&mut src);
-        let mut dst = vt100::Parser::new(6, 20, 200);
+        let mut dst = crate::vt::parser(6, 20, 200);
         dst.process(&bytes);
         assert_eq!(dst.screen().contents(), src.screen().contents());
 
@@ -877,12 +889,12 @@ mod tests {
 
     #[test]
     fn screen_state_formatted_preserves_alternate_screen_and_sgr_mouse_mode() {
-        let mut src = vt100::Parser::new(10, 40, 200);
+        let mut src = crate::vt::parser(10, 40, 200);
         src.process(b"primary output\r\n");
         src.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1hALT_CONTENT");
 
         let bytes = serialize_screen_with_scrollback(&mut src);
-        let mut dst = vt100::Parser::new(10, 40, 200);
+        let mut dst = crate::vt::parser(10, 40, 200);
         dst.process(&bytes);
 
         assert!(dst.screen().alternate_screen());

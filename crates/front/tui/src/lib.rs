@@ -92,6 +92,7 @@ mod vim_motion;
 mod vim_normal;
 mod vim_ops;
 mod vim_textobj;
+mod vt;
 mod wrap;
 
 pub use app::ui::Composed;
