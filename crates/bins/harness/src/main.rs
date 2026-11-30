@@ -350,6 +350,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         // dispatch_sync took it; reaching here means the CLI changed shape.
         Command::Tool { .. } => unreachable!("`hrn tool` is answered synchronously"),
         Command::HookSink { .. } => unreachable!("`hrn hook-sink` is answered synchronously"),
+        Command::Statusline { .. } => unreachable!("`hrn statusline` is answered synchronously"),
         Command::Sessions { command } => sessions_command(command.as_ref())?,
         Command::Gc(args) => gc_command(&cli.config, &args)?,
         Command::Stats => stats_command(&cli.config)?,

@@ -8,6 +8,7 @@ pub(crate) mod hooks;
 pub(crate) mod manager;
 pub(crate) mod notify;
 pub(crate) mod session_store;
+pub(crate) mod statusline;
 pub(crate) mod subagents;
 pub(crate) mod tui_client;
 
