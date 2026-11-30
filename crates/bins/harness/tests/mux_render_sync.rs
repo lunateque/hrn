@@ -41,6 +41,7 @@ out.flush()
 
 /// Writes emoji clusters that conhost measures as one wide grapheme (VS16, ZWJ, skin tones),
 /// redraws them in place, then dumps conhost's own buffer as the ground truth.
+#[cfg(windows)]
 const CLUSTER_GENERATOR: &str = r#"
 import ctypes, sys, time
 from ctypes import wintypes
@@ -375,6 +376,7 @@ async fn mirror_survives_resize_during_streaming() -> Result<(), String> {
 }
 
 /// ASCII cells only, so conhost's wide-cell encoding and `vt100` cluster storage compare cleanly.
+#[cfg(windows)]
 fn ascii_grid(screen: &vt100::Screen) -> Vec<String> {
     let (rows, cols) = hrn_edge_proc::vt::size(screen);
     (0..rows)
