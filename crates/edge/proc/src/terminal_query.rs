@@ -309,7 +309,7 @@ mod tests {
             b"n tail\x1b[?2026$p\x1b]10;?\x07done",
         ];
 
-        let mut bulk_parser = vt100::Parser::new(24, 80, 0);
+        let mut bulk_parser = crate::vt::parser(24, 80, 0);
         let mut bulk_scanner = TerminalQueryScanner::new();
         let mut bulk_replies = Vec::new();
         let mut slice_calls = 0usize;
@@ -328,7 +328,7 @@ mod tests {
             ));
         }
 
-        let mut byte_parser = vt100::Parser::new(24, 80, 0);
+        let mut byte_parser = crate::vt::parser(24, 80, 0);
         let mut byte_scanner = TerminalQueryScanner::new();
         let mut byte_replies = Vec::new();
         for chunk in chunks {

@@ -119,7 +119,7 @@ impl MuxAppState {
             sidebar_view: SidebarView::Full,
             modal: None,
             active_pane_id: None,
-            parser: vt100::Parser::new(pane_rows, pane_cols, DEFAULT_SCROLLBACK),
+            parser: crate::vt::parser(pane_rows, pane_cols, DEFAULT_SCROLLBACK),
             pane_cols,
             pane_rows,
             inspected_sub_result: None,
@@ -304,12 +304,14 @@ impl MuxAppState {
                 if self.active_pane_id.as_deref() == Some(pane_id.as_str()) {
                     let c = cols.max(1);
                     let r = rows.max(1);
-                    self.parser = vt100::Parser::new(r, c, DEFAULT_SCROLLBACK);
+                    self.parser = crate::vt::parser(r, c, DEFAULT_SCROLLBACK);
                     self.parser.process(&initial_state);
                     if c != self.pane_cols || r != self.pane_rows {
-                        self.parser
-                            .screen_mut()
-                            .set_size(self.pane_rows, self.pane_cols);
+                        crate::vt::set_size(
+                            self.parser.screen_mut(),
+                            self.pane_rows,
+                            self.pane_cols,
+                        );
                     }
                     true
                 } else {
@@ -337,8 +339,7 @@ impl MuxAppState {
             MuxUiUpdate::DaemonReconnected { notice } => {
                 backend.detach_pane();
                 self.active_pane_id = None;
-                self.parser =
-                    vt100::Parser::new(self.pane_rows, self.pane_cols, DEFAULT_SCROLLBACK);
+                self.parser = crate::vt::parser(self.pane_rows, self.pane_cols, DEFAULT_SCROLLBACK);
                 self.mode = MuxMode::Nav;
                 self.prefix_active = false;
                 self.status_notice = Some(notice);
@@ -603,7 +604,7 @@ impl MuxAppState {
         }
         self.pane_cols = cols;
         self.pane_rows = rows;
-        self.parser.screen_mut().set_size(rows, cols);
+        crate::vt::set_size(self.parser.screen_mut(), rows, cols);
         if let Some(pane_id) = self.active_pane_id.as_deref() {
             let _ = backend.resize_pty(pane_id, cols, rows);
         }
@@ -620,7 +621,7 @@ impl MuxAppState {
         let desired_pane = self.selected_pane_id();
         if desired_pane != self.active_pane_id {
             self.active_pane_id.clone_from(&desired_pane);
-            self.parser = vt100::Parser::new(self.pane_rows, self.pane_cols, DEFAULT_SCROLLBACK);
+            self.parser = crate::vt::parser(self.pane_rows, self.pane_cols, DEFAULT_SCROLLBACK);
             if let Some(pane_id) = desired_pane {
                 if let Err(err) = backend.attach_pane(&pane_id, self.pane_cols, self.pane_rows) {
                     self.status_notice = Some(err);

@@ -5,6 +5,7 @@
 
 mod ansi;
 mod capture;
+pub mod cluster_width;
 pub mod git;
 mod jobs;
 mod jobs_proc;
@@ -22,6 +23,7 @@ pub mod temp;
 pub mod terminal_query;
 #[cfg(windows)]
 mod tree_guard;
+pub mod vt;
 pub mod worktree;
 
 use capture::{Capture, Utf8Chunker};
@@ -38,6 +40,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(windows)]
 pub use tree_guard::{CREATE_BREAKAWAY_FROM_JOB, guard_process_tree};
 
+pub use cluster_width::ClusterWidthFilter;
 pub use jobs::{
     Adopted, JobChunk, JobFeed, JobHandle, JobInfo, JobManager, JobSpec, JobStatus, terminal_input,
 };

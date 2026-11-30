@@ -287,7 +287,7 @@ fn run_vt100_blit_bench(
     dense: bool,
     iters: usize,
 ) -> Result<(), String> {
-    let mut parser = vt100::Parser::new(rows, cols, 0);
+    let mut parser = crate::vt::parser(rows, cols, 0);
     if dense {
         parser.process(&make_dense_ansi_screen(cols, rows));
     } else {

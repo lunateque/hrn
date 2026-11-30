@@ -1243,6 +1243,7 @@ pub(crate) fn render_vt100_screen(
     show_cursor: bool,
 ) {
     let (screen_rows, screen_cols) = screen.size();
+    let (screen_rows, screen_cols) = (screen_rows.get(), screen_cols.get());
     let buf = frame.buffer_mut();
     let max_rows = area
         .height
@@ -1635,7 +1636,7 @@ mod tests {
 
     #[test]
     fn renders_colored_and_inverse_vt100_screen_into_ratatui_buffer() {
-        let mut parser = vt100::Parser::new(10, 40, 0);
+        let mut parser = crate::vt::parser(10, 40, 0);
         parser.process(b"\x1b[32mhello\x1b[0m\x1b[7m!\x1b[0m");
         let backend = TestBackend::new(40, 10);
         let mut term = Terminal::new(backend).expect("test terminal");

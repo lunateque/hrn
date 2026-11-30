@@ -31,7 +31,7 @@ fn make_ansi_payload(total_bytes: usize) -> Vec<u8> {
 }
 
 fn bench_read_loop_case(name: &str, payload: &[u8], with_subscriber: bool) {
-    let parser = Mutex::new(vt100::Parser::new(40, 120, 1000));
+    let parser = Mutex::new(crate::vt::parser(40, 120, 1000));
     let writer: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(Some(Box::new(std::io::sink())));
     let (broadcast_tx, mut rx) = broadcast::channel::<Vec<u8>>(256);
     if !with_subscriber {
