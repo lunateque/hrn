@@ -12,11 +12,11 @@
 2. **Dual-Channel ConPTY (Live Interactive PTY + Structured Side-Channel):**
    - **Channel 1 (Raw PTY):** Live interactive terminal via `portable-pty` + headless `vt100` screen buffer, attachable from local `hrn` TUI or browser/mobile `xterm.js` over WebSocket. No headless black boxes, no ANSI screen scraping.
    - **Channel 2 (Structured Control):** Native CLI hooks POSTing JSON to a loopback HTTP sink + read-only JSONL/SQLite transcript tailers for busy/idle state, turn completion, mobile chat cards, and subagent result delivery.
-3. **2D Isolation Model (Horizontal Wall × Vertical Fan-Out):**
-   - **Horizontal (Tab ↔ Tab):** Each top-level tab is an isolated workspace ecosystem (`HRN_TAB_ID`, isolated Win32 Job Object, private artifacts directory). Sibling tabs cannot observe or address one another.
-   - **Vertical (Inside a Tab):** Every tab can fan out its own private tree of subagents across any configured runtime/model (`local-aigw`, API, `codex`, `claude`, `agy`) strictly scoped to that tab.
-   - **Flat Depth Invariant (`depth = 1`):** Subagents are always leaves (`main → leaf`). Every subagent runs with an explicit leaf role system prompt, narrow scope, and stripped spawn capabilities — a subagent cannot spawn further subagents.
-   - **Optional Tab `#0` (Control Room / Conductor):** An opt-in top-level tab explicitly granted `HRN_HUB_ADMIN=1` for cross-tab visibility and dispatch when multi-project coordination is desired.
+3. **4-Tier Authority & 2D Isolation Model (Horizontal Wall × Vertical Fan-Out):**
+   - **L3 Global Director (Optional Tab `#0`):** Cross-workspace orchestrator explicitly granted `HRN_HUB_ADMIN=1` + `HRN_MUX_ADMIN_TOKEN`.
+   - **L2 Workspace Sub-directors:** Per-workspace orchestrators strictly scoped to one workspace (`HRN_WORKSPACE_ID` + `HRN_WS_TOKEN`) — cannot see or dispatch to sibling workspaces.
+   - **L1 Project Sessions (Horizontal Wall):** Each top-level tab is an isolated workspace session (`HRN_TAB_ID` + `HRN_TAB_TOKEN`, isolated Win32 Job Object, private artifacts directory). Sibling tabs cannot observe or address one another.
+   - **L0 Flat Leaf Subagents (`depth = 1`):** Every tab can fan out its own private tree of subagents across any configured runtime/model (`local-aigw`, API, `codex`, `claude`, `agy`) strictly scoped to that tab. Subagents are always leaves (`main → leaf`) with `HRN_SUB_LEAF=1`, stripped spawn tokens, and disabled recursion tools.
 4. **CLI-First Subagent Interface (Zero MCP Sprawl):**
    - Subagent fan-out uses a single `hrn sub` CLI (`batch`, `spawn`, `wait`, `result`) injected via `PATH` + a compact rule snippet (with an optional single unified `hrn_task` MCP bridge only if empirically needed).
 5. **Workspace Safety Invariants:**
@@ -48,9 +48,9 @@ At extreme load (20 simultaneous live ConPTY tabs + 20 active `local-aigw` Nativ
 
 ```mermaid
 flowchart TD
-    UI["Local hrn TUI / Mobile PWA (Chat + Live xterm.js)"]
-    Daemon["hrn-mux Daemon (Root Job + Loopback Hook Sink)"]
-    Dir["Tab #0: Conductor (Optional · HRN_HUB_ADMIN=1)"]
+    UI["Local hrn TUI / Monitor Dashboard (auto-reconnect)"]
+    Daemon["hrn-mux Daemon (Root Job + Loopback Hook Sink + Session Store)"]
+    Dir["L3 · Tab #0: Director (Optional · HRN_HUB_ADMIN=1)"]
 
     subgraph T1 ["Tab #1: project-a (Win32 Job #1 · HRN_TAB_ID=tab_01 · depth=0)"]
         M1["Main: claude (Live ConPTY)"]
@@ -180,21 +180,25 @@ OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks
 
 ---
 
-## 5. Mapping onto Existing `hrn` Crates
+## 5. Implemented Modules & Extensions
 
-| Capability | Existing Module | Delta Needed |
+| Capability | Implemented Location | Summary |
 |---|---|---|
-| **PTY & Win32 Jobs** | [`Cargo.toml`](../Cargo.toml) (`portable-pty = "0.9.0"`, `vt100 = "0.15"`, `win32job = "2.1.0"`), [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | Wire `PtyPane` into daemon tab registry + per-tab `win32job::Job` lifecycle |
-| **Loopback Daemon & Mobile PWA** | [`crates/bins/harness/src/daemon.rs`](../crates/bins/harness/src/daemon.rs), [`crates/edge/ipc/src/mobile_web.rs`](../crates/edge/ipc/src/mobile_web.rs), [`crates/edge/ipc/src/relay_ws.rs`](../crates/edge/ipc/src/relay_ws.rs), [`crates/edge/ipc/src/qr.rs`](../crates/edge/ipc/src/qr.rs) | Add `/api/hooks/{tab_id}` loopback receiver, `/ws/pty/{pane_id}` binary PTY + resize stream, Tab/Tree DTOs, and dual-view (`Chat` \| `Terminal xterm.js`) in `mobile_pwa.html` |
-| **Flat Leaf Subagents & Worktrees** | [`crates/harness/src/subagent.rs`](../crates/harness/src/subagent.rs), [`crates/harness/src/profiles.rs`](../crates/harness/src/profiles.rs), [`crates/edge/proc/src/worktree.rs`](../crates/edge/proc/src/worktree.rs) | Enforce `max_recursion_depth = 1` default; add Tier C driver dispatch; expose scoped `hrn sub {batch,spawn,wait,result}` CLI |
-| **TUI Multiplexer UI** | [`crates/front/tui/src/agents_hub.rs`](../crates/front/tui/src/agents_hub.rs), [`crates/front/tui/src/hub.rs`](../crates/front/tui/src/hub.rs), [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs) | Bare `hrn` enters mux (auto-connecting to daemon; `hrn chat` remains standalone); render collapsible `Tab → Leaf Subagents` tree + raw PTY attach/detach |
+| **PTY & Win32 Jobs** | [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | `PtyPane` (`portable-pty 0.9` + synchronous DSR `6n`/DA1 `c` responder + `vt100 0.16` screen state + per-tab `win32job::Job` lifecycle) |
+| **Mux Daemon, Drivers & IPC** | [`crates/bins/harness/src/mux/`](../crates/bins/harness/src/mux/) (`manager.rs`, `drivers.rs`, `hooks.rs`, `bootstrap.rs`, `config_store.rs`), [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs) | 4-tier token isolation (`Director` / `Sub-director` / `Session` / `Leaf`), refcounted hook merge/restore guards, loopback `/api/hooks/{tab_id}` + `/ws/pty/{pane_id}`, session caps & auto-prune |
+| **Zero-Token Coordination** | [`crates/bins/harness/src/mux/notify.rs`](../crates/bins/harness/src/mux/notify.rs), [`crates/bins/harness/src/mux/bootstrap.rs`](../crates/bins/harness/src/mux/bootstrap.rs) | `hrn mux wait` (0 API tokens) and Director/Sub-director Wakeup Inbox with coalescing, debounce, human-takeover protection, subagent-aware turn hold, and hourly delivery caps |
+| **Session Persistence & Auto-Reconnect** | [`crates/bins/harness/src/mux/session_store.rs`](../crates/bins/harness/src/mux/session_store.rs), [`crates/bins/harness/src/mux/tui_client.rs`](../crates/bins/harness/src/mux/tui_client.rs) | Atomic `mux-sessions.json` persistence with validated per-driver native `--resume` on daemon boot and automatic `run.json` swap/reconnect in attached TUI clients |
+| **Native CLI Statuslines** | [`crates/bins/harness/src/mux/statusline.rs`](../crates/bins/harness/src/mux/statusline.rs), [`crates/bins/harness/src/mux/drivers.rs`](../crates/bins/harness/src/mux/drivers.rs) | Synchronous `hrn statusline --driver <auto\|claude\|agy>` Tokyo Night renderer + per-tab injection for `claude`, `codex`, and `agy` (respecting existing user configs and skipping leaf subagents) |
+| **Flat Leaf Subagents & Worktrees** | [`crates/bins/harness/src/mux/subagents.rs`](../crates/bins/harness/src/mux/subagents.rs), [`crates/bins/harness/src/sub_cmd.rs`](../crates/bins/harness/src/sub_cmd.rs), [`crates/edge/proc/src/worktree.rs`](../crates/edge/proc/src/worktree.rs) | `hrn sub {batch,spawn,wait,result}` routing Tier A (`hrn NativeLoop`), Tier B (passive native), and Tier C (child ConPTY) under strict `depth = 1` isolation |
+| **TUI Multiplexer UI** | [`crates/front/tui/src/mux.rs`](../crates/front/tui/src/mux.rs), [`crates/front/tui/src/mux_draw_monitor.rs`](../crates/front/tui/src/mux_draw_monitor.rs), [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs) | Bare `hrn` launches the multiplexer (auto-starting/attaching to daemon), Monitor Dashboard + collapsible workspace/tab/subagent tree, live PTY attach with touchpad/RDP scrollback |
 
 ---
 
-## 6. Phased Implementation Plan
+## 6. Implementation Status
 
-1. **Phase 0 — `hrn` TUI Hygiene (Done):** Bracketed Paste (`?2004h`) + `Event::Paste` on Windows in `crates/front/tui/src/{term.rs,input.rs}` and clean `Ctrl+C`×2 / `Ctrl+D` exit in ConPTY.
-2. **Phase 1 — Core ConPTY Pane Engine (`hrn-edge-proc` + `hrn-edge-ipc`):** `PtyPane` (`portable-pty` + synchronous DSR `6n`/DA1 `c` responder + `vt100` screen state + per-tab `win32job::Job`), `hrn hook-sink` subcommand, and loopback hook receiver + tab registry in `hrn daemon`.
-3. **Phase 2 — Verified CLI Drivers (`claude`, `codex`, `agy`, `hrn`):** Implement launch/trust/hook/submit/transcript/teardown adapters per Section 4 (native `codex.exe` resolver, PowerShell `&` hooks, `codex queue` Turn 2+, `agy` `transcript_full.jsonl` tailer) with automated Windows ConPTY smoke tests.
-4. **Phase 3 — Vertical Leaf Subagents (`hrn sub`, `depth = 1`):** Scoped `HRN_TAB_ID`/`HRN_TAB_TOKEN` enforcement, `hrn sub batch --wait` + async `spawn`/`wait`/`result`, routing cleanly to Tier A (`hrn NativeLoop`) and Tier C (child ConPTY under parent Job Object) with double-enforced leaf isolation.
-5. **Phase 4 — Bare `hrn` Mux TUI + Mobile PWA (`Chat` \| `xterm.js`) + Optional Tab `#0`:** Bare `hrn` launches the multiplexer (auto-starting/attaching to daemon), collapsible tree + live PTY attach/detach in `hrn` TUI, WebSocket binary PTY bridge + `xterm.js` toggle in `mobile_pwa.html`, and opt-in Tab `#0` (`HRN_HUB_ADMIN=1`) supervision.
+1. **Phase 0 — `hrn` TUI Hygiene (Shipped):** Bracketed Paste (`?2004h`) + `Event::Paste` on Windows in `crates/front/tui/src/{term.rs,input.rs}` and clean ConPTY exit.
+2. **Phase 1 — Core ConPTY Pane Engine (Shipped · PR #6):** `PtyPane`, synchronous ConPTY handshake responder, `hrn hook-sink`, loopback hook receiver, per-tab `win32job::Job`, and Monitor Dashboard.
+3. **Phase 2 — Verified CLI Drivers & 4-Tier Hierarchy (Shipped · PR #6–#7):** `claude`, native `codex.exe`, `agy`, `hrn`, and `shell` drivers with refcounted hook guards, L3 Director / L2 Sub-director / L1 Session / L0 Leaf scoping, session caps & prune, and touchpad/RDP scrollback.
+4. **Phase 3 — Zero-Token Coordination (Shipped · PR #8–#9):** `hrn mux wait` and Director/Sub-director Wakeup Inbox with subagent-aware turn gating and persistent autonomous watch.
+5. **Phase 4 — Persistent Sessions & Auto-Reconnect (Shipped · PR #10):** Atomic `mux-sessions.json` persistence, validated native `--resume` across restarts, and automatic TUI reconnect on daemon restart.
+6. **Phase 5 — Per-Provider Native Statuslines (Shipped · PR #11):** Fast synchronous `hrn statusline` renderer and non-destructive per-tab injection for `claude`, `codex`, and `agy`.

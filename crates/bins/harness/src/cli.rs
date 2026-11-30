@@ -14,7 +14,7 @@ pub(crate) use cli_sub::{
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};
 
-/// `hrn`: a multi-agent coding harness.
+/// `hrn`: multi-agent `ConPTY` multiplexer and modular coding harness.
 #[derive(Debug, Parser)]
 #[command(name = "hrn", version, about)]
 pub(crate) struct Cli {
