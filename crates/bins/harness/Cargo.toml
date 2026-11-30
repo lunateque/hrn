@@ -1,5 +1,8 @@
 [package]
 name = "hrn"
+description = "Multi-agent terminal multiplexer (ConPTY) and modular Rust coding harness for Claude Code, Codex, AGY, and native LLM loops"
+keywords = ["ai-agents", "cli", "coding-agent", "multiplexer", "tui"]
+categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

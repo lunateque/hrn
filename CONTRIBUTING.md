@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing to `hrn`!
 
-`hrn` is a standalone, modular Rust coding harness inspired by [`oh-my-pi`](https://github.com/can1357/oh-my-pi). The workspace enforces strict architectural boundaries and code hygiene checks so the codebase stays fast to build, easy to reason about, and safe to extend.
+`hrn` is a multi-agent ConPTY terminal multiplexer (`hrn-mux`) and modular Rust coding harness (whose standalone agent loop was originally inspired by [`oh-my-pi`](https://github.com/can1357/oh-my-pi)). The workspace enforces strict architectural boundaries and code hygiene checks so the codebase stays fast to build, easy to reason about, and safe to extend. See [`docs/HRN_MUX_SPEC.md`](docs/HRN_MUX_SPEC.md) for ConPTY driver contracts and multiplexer invariants.
 
 ## Prerequisites
 
@@ -36,12 +36,13 @@ cargo fmt --all -- --check
 # 2. Architectural gate (crate graph, deps.allow, module feature isolation)
 cargo xtask check
 
-# 3. Clippy lints (default & all features, zero warnings)
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# 3. Clippy lints & rustdoc (zero warnings)
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 
-# 4. Workspace tests
-cargo test --workspace --all-features
+# 4. Minimal core & workspace tests
+cargo check -p hrn --no-default-features --locked
+cargo test --workspace --all-features --locked
 ```
 
 ### Cross-Platform Tips (Windows & Linux)

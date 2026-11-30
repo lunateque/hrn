@@ -268,7 +268,44 @@ codex = ["opus", "flash"]
 # [mcp.headers]
 # Authorization = "Bearer ${DOCS_MCP_TOKEN}"
 
-# ── Optional Module Environment Overrides ────────────────────────────────────
+# ── Optional Module & Mux Environment Overrides ──────────────────────────────
 # Browser (module `browser`):
 #   HRN_BROWSER_BIN      = path to chrome.exe / msedge.exe / brave.exe
 #   HRN_BROWSER_CDP_URL  = attach to an existing local CDP endpoint (e.g. http://127.0.0.1:9222)
+#
+# Multi-agent ConPTY multiplexer (`hrn-mux`):
+#   HRN_CLAUDE_BIN       = explicit path to `claude` binary
+#   HRN_CODEX_BIN        = explicit path to native `codex.exe` / `codex` binary
+#   HRN_AGY_BIN          = explicit path to `agy` binary
+#   HRN_SHELL_BIN        = override default shell driver (`pwsh.exe` / `$SHELL`)
+#   HRN_NO_STATUSLINE=1  = disable automatic per-provider statusline injection in mux tabs
+
+# ── Multi-Agent ConPTY Multiplexer (`hrn-mux`) ───────────────────────────────
+# Bare `hrn` starts or attaches to the background `hrn daemon` using these settings
+# (also configurable interactively via `hrn mux config`).
+# [mux]
+# configured = true
+# startup = "monitor"                # monitor | director | last_session
+# default_session_driver = "hrn"     # hrn | claude | codex | agy | shell
+# persist_workspaces = true          # sync workspace changes back to [[mux.workspaces]]
+# persist_sessions = true            # save & natively --resume tabs across daemon restarts
+# max_tabs_per_workspace = 8         # 0 = unlimited
+# max_total_tabs = 24                # 0 = unlimited
+# orchestrator_notify = true         # zero-token wakeup inbox for idle Director / Sub-directors
+# notify_max_per_hour = 30           # 0 = unlimited
+#
+# [mux.director]
+# driver = "claude"                  # L3 Global Director (#0) driver
+# # model = "opus"
+# auto_start = false
+#
+# [mux.subdirector]
+# driver = "claude"                  # L2 Workspace Sub-director default driver
+# # model = "sonnet"
+# auto_start = false
+#
+# [[mux.workspaces]]
+# name = "my-project"
+# cwd = "/path/to/my-project"
+# # subdirector_driver = "claude"
+# # subdirector_model = "sonnet"
