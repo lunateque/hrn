@@ -78,6 +78,10 @@ pub(super) fn run(cli: &Cli) -> Option<Result<ExitCode>> {
             crate::term::out("{}\n");
             Some(Ok(ExitCode::SUCCESS))
         }
+        Command::Statusline { driver } => {
+            crate::mux::statusline::run_statusline_command(driver);
+            Some(Ok(ExitCode::SUCCESS))
+        }
         Command::Sessions { command } => Some(ok_unit(sessions_command(command.as_ref()))),
         Command::Gc(args) => Some(ok_unit(gc_command(&cli.config, args))),
         Command::Stats => Some(ok_unit(stats_command(&cli.config))),

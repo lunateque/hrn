@@ -7,7 +7,8 @@ use hrn_edge_ipc::AgentDriverKind;
 use hrn_edge_proc::{
     ProcessJob, PtyPane, PtyPaneConfig, RunSpec, TempFileGuard, resolve_on_path, run_streaming,
 };
-use hrn_kernel::{CancelFlag, HrnError, Result};
+use hrn_edge_tools::StdWorkspaceFs;
+use hrn_kernel::{CancelFlag, HrnError, Result, WorkspaceFs};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ const CLAUDE_TRUST_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const CLAUDE_TRUST_WATCH_TIMEOUT: Duration = Duration::from_secs(12);
 const CODEX_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
 const HRN_MUX_HOOK_TAG: &str = "hrn-mux";
+const CODEX_STATUS_LINE_TOML: &str = r#"tui.status_line=["model-with-reasoning","context-used","git-branch","five-hour-limit","weekly-limit"]"#;
+const CODEX_STATUS_LINE_COLORS_TOML: &str = "tui.status_line_use_colors=true";
 
 static TEMP_JSON_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -346,7 +349,9 @@ fn build_claude_spec(
     system_prompt: &str,
     is_leaf: bool,
 ) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
-    let settings_json = build_claude_settings_json(hrn_exe);
+    let inject_statusline =
+        !is_leaf && !statusline_disabled_by_env() && !claude_has_user_statusline(&ctx.cwd);
+    let settings_json = build_claude_settings_json_with_statusline(hrn_exe, inject_statusline);
     let seq = TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
     let settings_path =
         std::env::temp_dir().join(format!("hrn-mux-claude-{}-{seq}.json", std::process::id()));
@@ -384,8 +389,19 @@ fn build_claude_spec(
 }
 
 fn build_codex_args(ctx: &TabLaunchContext, system_prompt: &str, is_leaf: bool) -> Vec<String> {
+    let inject_statusline =
+        !is_leaf && !statusline_disabled_by_env() && !codex_has_user_statusline(&ctx.cwd);
+    build_codex_args_with_statusline(ctx, system_prompt, is_leaf, inject_statusline)
+}
+
+fn build_codex_args_with_statusline(
+    ctx: &TabLaunchContext,
+    system_prompt: &str,
+    is_leaf: bool,
+    inject_statusline: bool,
+) -> Vec<String> {
     let resume_id = clean_resume_session_id(ctx, is_leaf);
-    let mut args = Vec::with_capacity(14);
+    let mut args = Vec::with_capacity(18);
     if resume_id.is_some() {
         args.push("resume".to_owned());
     }
@@ -401,6 +417,12 @@ fn build_codex_args(ctx: &TabLaunchContext, system_prompt: &str, is_leaf: bool) 
             toml_basic_string(system_prompt)
         ),
     ]);
+    if inject_statusline && !is_leaf {
+        args.push("-c".to_owned());
+        args.push(CODEX_STATUS_LINE_TOML.to_owned());
+        args.push("-c".to_owned());
+        args.push(CODEX_STATUS_LINE_COLORS_TOML.to_owned());
+    }
     if is_leaf {
         args.push("-c".to_owned());
         args.push("features.multi_agent=false".to_owned());
@@ -436,12 +458,33 @@ fn build_codex_spec(
     Ok((codex_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
-fn build_agy_args(ctx: &TabLaunchContext, is_leaf: bool) -> Result<Vec<String>> {
+fn build_agy_args(hrn_exe: &Path, ctx: &TabLaunchContext, is_leaf: bool) -> Result<Vec<String>> {
+    let inject_statusline =
+        !is_leaf && !statusline_disabled_by_env() && !agy_has_user_statusline(&ctx.cwd);
+    build_agy_args_with_statusline(hrn_exe, ctx, is_leaf, inject_statusline)
+}
+
+fn build_agy_args_with_statusline(
+    hrn_exe: &Path,
+    ctx: &TabLaunchContext,
+    is_leaf: bool,
+    inject_statusline: bool,
+) -> Result<Vec<String>> {
     let canonical = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let clean_path = strip_verbatim_prefix(&canonical);
-    let settings = serde_json::to_string(&json!({
-        "trustedWorkspaces": [clean_path]
-    }))?;
+    let mut settings_obj = serde_json::Map::new();
+    settings_obj.insert("trustedWorkspaces".to_owned(), json!([clean_path]));
+    if inject_statusline && !is_leaf {
+        settings_obj.insert(
+            "statusLine".to_owned(),
+            json!({
+                "type": "command",
+                "command": statusline_command(hrn_exe, "agy"),
+                "enabled": true
+            }),
+        );
+    }
+    let settings = serde_json::to_string(&Value::Object(settings_obj))?;
     let mut args = vec!["--settings".to_owned(), settings];
     if let Some(model) = ctx
         .model
@@ -470,7 +513,7 @@ fn build_agy_spec(
     let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
         merge_agy_hooks_json(existing, &exe_owned)
     })?;
-    let args = build_agy_args(ctx, is_leaf)?;
+    let args = build_agy_args(hrn_exe, ctx, is_leaf)?;
     Ok((agy_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
@@ -662,7 +705,17 @@ pub(crate) fn resolve_agy_binary() -> Result<String> {
 
 /// Build the per-tab Claude `--settings` JSON wiring `SessionStart`, `UserPromptSubmit`, `Stop`,
 /// `Notification`, `SubagentStart`, and `SubagentStop` to `hrn hook-sink`.
+#[cfg(test)]
 pub(crate) fn build_claude_settings_json(hrn_exe: &Path) -> Value {
+    build_claude_settings_json_with_statusline(hrn_exe, false)
+}
+
+/// Build the per-tab Claude `--settings` JSON with hooks and an optional native `statusLine`
+/// wired to `hrn statusline --driver claude`.
+pub(crate) fn build_claude_settings_json_with_statusline(
+    hrn_exe: &Path,
+    inject_statusline: bool,
+) -> Value {
     let exe = quote_shell_arg(&hook_exe_path_for_shell(hrn_exe));
     let make_event = |event: &str| {
         let cmd = format!("{exe} hook-sink --driver claude --event {event}");
@@ -678,16 +731,133 @@ pub(crate) fn build_claude_settings_json(hrn_exe: &Path) -> Value {
             }
         ])
     };
-    json!({
-        "hooks": {
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "hooks".to_owned(),
+        json!({
             "SessionStart": make_event("SessionStart"),
             "UserPromptSubmit": make_event("UserPromptSubmit"),
             "Stop": make_event("Stop"),
             "Notification": make_event("Notification"),
             "SubagentStart": make_event("SubagentStart"),
             "SubagentStop": make_event("SubagentStop")
-        }
-    })
+        }),
+    );
+    if inject_statusline {
+        root.insert(
+            "statusLine".to_owned(),
+            json!({
+                "type": "command",
+                "command": statusline_command(hrn_exe, "claude")
+            }),
+        );
+    }
+    Value::Object(root)
+}
+
+fn statusline_command(hrn_exe: &Path, driver: &str) -> String {
+    let exe = quote_shell_arg(&hook_exe_path_for_shell(hrn_exe));
+    format!("{exe} statusline --driver {driver}")
+}
+
+fn statusline_disabled_by_env() -> bool {
+    std::env::var("HRN_NO_STATUSLINE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn env_dir_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn json_file_has_statusline(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    val.get("statusLine").is_some_and(|v| !v.is_null())
+}
+
+fn toml_file_has_codex_statusline(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return false;
+    };
+    val.get("tui")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| t.contains_key("status_line"))
+}
+
+fn claude_has_user_statusline(cwd: &Path) -> bool {
+    claude_has_user_statusline_in(
+        cwd,
+        StdWorkspaceFs.home_dir().as_deref(),
+        env_dir_path("CLAUDE_CONFIG_DIR").as_deref(),
+    )
+}
+
+fn claude_has_user_statusline_in(
+    cwd: &Path,
+    home: Option<&Path>,
+    config_dir_override: Option<&Path>,
+) -> bool {
+    let global = config_dir_override
+        .map(|d| d.join("settings.json"))
+        .or_else(|| home.map(|h| h.join(".claude").join("settings.json")));
+    if global.as_deref().is_some_and(json_file_has_statusline) {
+        return true;
+    }
+    json_file_has_statusline(&cwd.join(".claude").join("settings.json"))
+        || json_file_has_statusline(&cwd.join(".claude").join("settings.local.json"))
+}
+
+fn codex_has_user_statusline(cwd: &Path) -> bool {
+    codex_has_user_statusline_in(
+        cwd,
+        StdWorkspaceFs.home_dir().as_deref(),
+        env_dir_path("CODEX_HOME").as_deref(),
+    )
+}
+
+fn codex_has_user_statusline_in(
+    cwd: &Path,
+    home: Option<&Path>,
+    codex_home_override: Option<&Path>,
+) -> bool {
+    let global = codex_home_override
+        .map(|d| d.join("config.toml"))
+        .or_else(|| home.map(|h| h.join(".codex").join("config.toml")));
+    if global
+        .as_deref()
+        .is_some_and(toml_file_has_codex_statusline)
+    {
+        return true;
+    }
+    toml_file_has_codex_statusline(&cwd.join(".codex").join("config.toml"))
+}
+
+fn agy_has_user_statusline(cwd: &Path) -> bool {
+    agy_has_user_statusline_in(cwd, StdWorkspaceFs.home_dir().as_deref())
+}
+
+fn agy_has_user_statusline_in(cwd: &Path, home: Option<&Path>) -> bool {
+    let global = home.map(|h| {
+        h.join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json")
+    });
+    if global.as_deref().is_some_and(json_file_has_statusline) {
+        return true;
+    }
+    json_file_has_statusline(&cwd.join(".agents").join("settings.json"))
+        || json_file_has_statusline(&cwd.join(".gemini").join("settings.json"))
 }
 
 /// Merge `hrn-mux` hook entries into `.codex/hooks.json`, preserving any existing user hooks.
@@ -1472,6 +1642,7 @@ mod tests {
         assert_ne!(codex_fresh.first().map(String::as_str), Some("resume"));
 
         let agy_resume = build_agy_args(
+            hrn_exe,
             &sample_resume_ctx(&job, AgentDriverKind::Agy, Some("conv-agy-3"), main_role()),
             false,
         )
@@ -1537,6 +1708,7 @@ mod tests {
         assert!(!codex_leaf.iter().any(|a| a == "sess-codex-2"));
 
         let agy_leaf = build_agy_args(
+            hrn_exe,
             &sample_resume_ctx(&job, AgentDriverKind::Agy, Some("conv-agy-3"), leaf_role()),
             true,
         )
@@ -1551,5 +1723,142 @@ mod tests {
         );
         assert!(!hrn_leaf.iter().any(|a| a == "--resume"));
         assert!(hrn_leaf.iter().any(|a| a == "--no-session"));
+    }
+
+    #[test]
+    fn provider_statuslines_injected_when_enabled_and_skipped_for_leaf() {
+        let verbatim = Path::new(r"\\?\C:\Users\Anek\.cargo\bin\hrn.exe");
+
+        // Claude
+        let claude_on = build_claude_settings_json_with_statusline(verbatim, true);
+        assert_eq!(claude_on["statusLine"]["type"], "command");
+        let claude_cmd = claude_on["statusLine"]["command"]
+            .as_str()
+            .expect("claude statusline cmd");
+        assert_eq!(
+            claude_cmd,
+            "\"C:/Users/Anek/.cargo/bin/hrn.exe\" statusline --driver claude"
+        );
+        assert!(!claude_cmd.contains('\\'), "{claude_cmd}");
+
+        let claude_off = build_claude_settings_json_with_statusline(verbatim, false);
+        assert!(claude_off.get("statusLine").is_none());
+
+        // Codex
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let main_role = TabLaunchRole::Main {
+            tab_id: "tab_1".to_owned(),
+            tab_token: "t1".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        };
+        let codex_ctx = sample_resume_ctx(&job, AgentDriverKind::Codex, Some("sid-42"), main_role);
+        let codex_on = build_codex_args_with_statusline(&codex_ctx, "sys", false, true);
+        let status_pos = codex_on
+            .iter()
+            .position(|a| a == CODEX_STATUS_LINE_TOML)
+            .expect("codex status_line flag");
+        let colors_pos = codex_on
+            .iter()
+            .position(|a| a == CODEX_STATUS_LINE_COLORS_TOML)
+            .expect("codex colors flag");
+        let sid_pos = codex_on
+            .iter()
+            .position(|a| a == "sid-42")
+            .expect("codex resume id");
+        assert!(status_pos < sid_pos && colors_pos < sid_pos);
+
+        let codex_off = build_codex_args_with_statusline(&codex_ctx, "sys", false, false);
+        assert!(!codex_off.iter().any(|a| a.contains("tui.status_line")));
+
+        let codex_leaf = build_codex_args_with_statusline(&codex_ctx, "sys", true, true);
+        assert!(!codex_leaf.iter().any(|a| a.contains("tui.status_line")));
+
+        // AGY
+        let agy_role = TabLaunchRole::Main {
+            tab_id: "tab_2".to_owned(),
+            tab_token: "t2".to_owned(),
+            workspace_id: None,
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        };
+        let agy_ctx = sample_resume_ctx(&job, AgentDriverKind::Agy, None, agy_role);
+        let agy_on = build_agy_args_with_statusline(verbatim, &agy_ctx, false, true).expect("agy");
+        let settings_idx = agy_on
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings");
+        let parsed: Value =
+            serde_json::from_str(&agy_on[settings_idx + 1]).expect("agy settings json");
+        assert!(parsed["trustedWorkspaces"].is_array());
+        assert_eq!(parsed["statusLine"]["type"], "command");
+        assert_eq!(parsed["statusLine"]["enabled"], true);
+        assert_eq!(
+            parsed["statusLine"]["command"].as_str(),
+            Some("\"C:/Users/Anek/.cargo/bin/hrn.exe\" statusline --driver agy")
+        );
+
+        let agy_off =
+            build_agy_args_with_statusline(verbatim, &agy_ctx, false, false).expect("off");
+        let parsed_off: Value = serde_json::from_str(&agy_off[1]).expect("agy off json");
+        assert!(parsed_off.get("statusLine").is_none());
+
+        let agy_leaf =
+            build_agy_args_with_statusline(verbatim, &agy_ctx, true, true).expect("leaf");
+        let parsed_leaf: Value = serde_json::from_str(&agy_leaf[1]).expect("agy leaf json");
+        assert!(parsed_leaf.get("statusLine").is_none());
+    }
+
+    #[test]
+    fn user_statusline_detection_respects_global_and_project_overrides() {
+        let base = std::env::temp_dir().join(format!(
+            "hrn-mux-statusline-detect-{}-{}",
+            std::process::id(),
+            TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = base.join("home");
+        let cwd = base.join("project");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+
+        // Clean slate: none configured
+        assert!(!claude_has_user_statusline_in(&cwd, Some(&home), None));
+        assert!(!codex_has_user_statusline_in(&cwd, Some(&home), None));
+        assert!(!agy_has_user_statusline_in(&cwd, Some(&home)));
+
+        // Claude null value does not count; real statusLine in home does
+        std::fs::create_dir_all(home.join(".claude")).expect("mkdir");
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"statusLine": null}"#,
+        )
+        .expect("write");
+        assert!(!claude_has_user_statusline_in(&cwd, Some(&home), None));
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"statusLine": {"type": "command", "command": "custom-sl"}}"#,
+        )
+        .expect("write");
+        assert!(claude_has_user_statusline_in(&cwd, Some(&home), None));
+
+        // Codex TOML [tui] status_line in project overrides
+        std::fs::create_dir_all(cwd.join(".codex")).expect("mkdir");
+        std::fs::write(
+            cwd.join(".codex").join("config.toml"),
+            "[tui]\nstatus_line = [\"model-with-reasoning\"]\n",
+        )
+        .expect("write");
+        assert!(codex_has_user_statusline_in(&cwd, Some(&home), None));
+
+        // AGY statusLine in ~/.gemini/antigravity-cli/settings.json (like agy-kit)
+        let agy_cfg_dir = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&agy_cfg_dir).expect("mkdir");
+        std::fs::write(
+            agy_cfg_dir.join("settings.json"),
+            r#"{"statusLine": {"type": "command", "command": "agy-kit.exe statusline", "enabled": true}}"#,
+        )
+        .expect("write");
+        assert!(agy_has_user_statusline_in(&cwd, Some(&home)));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -84,6 +84,14 @@ pub(crate) enum Command {
         #[arg(long, default_value = "event")]
         event: String,
     },
+    /// Fast synchronous statusline renderer invoked by native agent CLIs (`claude`, `agy`)
+    /// inside `hrn-mux`. Reads JSON telemetry from stdin and writes a single ANSI line.
+    #[command(name = "statusline", hide = true)]
+    Statusline {
+        /// Reporting driver hint (`auto`, `claude`, `agy`).
+        #[arg(long, default_value = "auto")]
+        driver: String,
+    },
     /// List stored sessions (pinned first, then most recently updated); `export`, `delete`,
     /// `rename`, `pin`, `unpin`, and `import` act on one.
     Sessions {
