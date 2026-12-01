@@ -643,6 +643,8 @@ pub(crate) fn read_loop(
     let mut clusters = crate::ClusterWidthFilter::new();
     #[cfg(windows)]
     let mut rewritten = Vec::with_capacity(PTY_READ_BUF_BYTES);
+    let mut wrap_fix = crate::cursor_fix::CursorFix::new();
+    let mut fed = Vec::with_capacity(PTY_READ_BUF_BYTES);
     loop {
         match reader.read(&mut raw) {
             Ok(0) => break,
@@ -656,20 +658,26 @@ pub(crate) fn read_loop(
                     rewritten.as_slice()
                 };
                 let should_reply = reply_queries.load(Ordering::Acquire);
+                fed.clear();
                 let replies = {
                     let mut guard = lock(parser);
+                    let mut ctx = (&mut *guard, &mut wrap_fix, &mut fed);
                     if should_reply && (scanner.in_escape() || chunk.contains(&0x1B)) {
                         scanner.scan_chunk_with_processor(
                             chunk,
-                            &mut *guard,
-                            vt100::Parser::process,
-                            |parser| {
-                                let (row, col) = parser.screen().cursor_position();
+                            &mut ctx,
+                            |(parser, fix, fed), slice| fix.feed(parser, slice, fed),
+                            |(parser, _, _)| {
+                                let (rows_cols, (row, col)) =
+                                    (parser.screen().size(), parser.screen().cursor_position());
+                                // A cursor parked past the edge reports the last column, like xterm.
+                                let col = col.min(rows_cols.1.get().saturating_sub(1));
                                 (row.saturating_add(1), col.saturating_add(1))
                             },
                         )
                     } else {
-                        guard.process(chunk);
+                        let (parser, fix, fed) = &mut ctx;
+                        fix.feed(parser, chunk, fed);
                         Vec::new()
                     }
                 };
@@ -679,7 +687,7 @@ pub(crate) fn read_loop(
                     let _ = input.write_all(&replies).and_then(|()| input.flush());
                 }
                 if broadcast_tx.receiver_count() > 0 {
-                    let _ = broadcast_tx.send(chunk.to_vec());
+                    let _ = broadcast_tx.send(fed.clone());
                 }
             }
             // The PTY closing mid-read surfaces as BrokenPipe on Windows and EIO (5) on Linux.

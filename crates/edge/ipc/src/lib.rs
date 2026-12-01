@@ -37,11 +37,11 @@ pub use mux_protocol::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest,
     DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR,
     DriverAvailabilityDto, HookIngestBody, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope,
-    MuxPtyAttachment, MuxStartupView, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest,
-    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RoleAgentConfigDto,
-    SavedWorkspaceDto, SendPromptRequest, SubBatchItem, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
-    TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    MuxPtyAttachment, MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse,
+    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    RoleAgentConfigDto, SavedWorkspaceDto, SendPromptRequest, SubBatchItem, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,

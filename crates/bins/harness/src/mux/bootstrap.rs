@@ -836,6 +836,10 @@ async fn run_config_subcommand(client: &IpcClient, args: MuxConfigArgs) -> Resul
         cfg.notify_max_per_hour = cap;
         mutated = true;
     }
+    if let Some(mode) = args.notify_sound {
+        cfg.notify_sound = mode;
+        mutated = true;
+    }
     if mutated {
         cfg.configured = true;
         cfg = client.update_mux_config(&cfg).await?;
@@ -997,7 +1001,7 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         }
     };
     out(&format!(
-        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  persist_sessions:     {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  orchestrator_notify:  {}\n  notify_max_per_hour:  {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
+        "hrn daemon config (configured={})\n  startup:              {}\n  director.driver:      {}\n  director.model:       {}\n  director.auto_start:  {}\n  subdirector.driver:   {}\n  subdirector.model:    {}\n  subdirector.auto:     {}\n  default_session_drv:  {}\n  persist_workspaces:   {}\n  persist_sessions:     {}\n  max_tabs_per_ws:      {}\n  max_total_tabs:       {}\n  orchestrator_notify:  {}\n  notify_max_per_hour:  {}\n  notify_sound:         {}\n  saved_workspaces:     {}\n  detected_drivers:     {}\n",
         cfg.configured,
         cfg.startup.as_str(),
         cfg.director.driver.as_str(),
@@ -1013,6 +1017,7 @@ fn print_mux_config(cfg: &MuxConfigDto, json: bool) -> Result<()> {
         fmt_cap(cfg.max_total_tabs),
         cfg.orchestrator_notify,
         fmt_cap(cfg.notify_max_per_hour),
+        cfg.notify_sound,
         cfg.workspaces.len(),
         if detected.is_empty() {
             "-".to_owned()
@@ -1392,6 +1397,7 @@ mod tests {
             transcript_path: None,
             last_message: None,
             exit_code: None,
+            turn_done_at_ms: None,
             chat_history: Vec::new(),
             subagents: Vec::new(),
         }

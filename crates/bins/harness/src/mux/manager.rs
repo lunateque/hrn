@@ -2992,6 +2992,7 @@ fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
         created_at_ms: now,
         updated_at_ms: now,
         exit_code: None,
+        turn_done_at_ms: None,
         subagents: Vec::new(),
     }
 }
@@ -3286,6 +3287,63 @@ fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -
     true
 }
 
+/// Stamp `turn_done_at_ms` once an idle tab has held still; `idle_stamp` is the `updated_at_ms` the
+/// watcher saw when the tab went idle, so a newer hook (a new turn) cancels the confirmation.
+fn confirm_turn_done(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
+    let updated = {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if tab.dto.status != TabStatus::Idle || tab.dto.updated_at_ms != idle_stamp {
+            return false;
+        }
+        let now = now_unix_ms();
+        tab.dto.turn_done_at_ms = Some(now);
+        tab.dto.updated_at_ms = now;
+        tab.snapshot_dto()
+    };
+    mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    true
+}
+
+/// agy reports `Stop` between steps of a turn that is still running; put such a tab back to
+/// `Working` while its screen still shows the spinner.
+fn reopen_false_idle(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
+    let (notify_enabled, _) = mgr.orchestrator_notify_config();
+    let updated = {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if tab.dto.status != TabStatus::Idle || tab.dto.updated_at_ms != idle_stamp {
+            return false;
+        }
+        tab.dto.status = TabStatus::Working;
+        tab.dto.updated_at_ms = now_unix_ms();
+        let dto = tab.snapshot_dto();
+        let _ = on_tab_status_transition_locked(
+            &mut guard,
+            tab_id,
+            TabStatus::Idle,
+            false,
+            notify_enabled,
+        );
+        dto
+    };
+    mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    mgr.tab_notify.notify_waiters();
+    true
+}
+
+/// How long an idle tab's output must stay quiet before its turn counts as finished.
+const fn turn_done_quiet(driver: AgentDriverKind) -> Duration {
+    match driver {
+        AgentDriverKind::Agy => Duration::from_millis(3000),
+        _ => Duration::from_millis(1200),
+    }
+}
+
 fn spawn_tab_status_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
@@ -3297,6 +3355,9 @@ fn spawn_tab_status_watcher(
         let started_at = Instant::now();
         let mut last_output_at = Instant::now();
         let mut last_working_stamp: Option<u64> = None;
+        let mut prev_status: Option<TabStatus> = None;
+        // `updated_at_ms` of the `Working -> Idle` flip still waiting to be confirmed.
+        let mut pending_done: Option<u64> = None;
 
         loop {
             if !pane.is_alive() {
@@ -3312,6 +3373,34 @@ fn spawn_tab_status_watcher(
             let Some((status, updated_at_ms)) = status_and_stamp else {
                 return;
             };
+
+            if status == TabStatus::Idle && driver != AgentDriverKind::Shell {
+                if prev_status == Some(TabStatus::Working) {
+                    pending_done = Some(updated_at_ms);
+                }
+            } else {
+                pending_done = None;
+            }
+            prev_status = Some(status);
+            if let Some(idle_stamp) = pending_done
+                && last_output_at.elapsed() >= turn_done_quiet(driver)
+            {
+                let screen = pane.screen_text();
+                if screen_shows_work(&screen) {
+                    if driver == AgentDriverKind::Agy
+                        && reopen_false_idle(&mgr, &tab_id, idle_stamp)
+                    {
+                        pending_done = None;
+                        continue;
+                    }
+                } else {
+                    pending_done = None;
+                    if confirm_turn_done(&mgr, &tab_id, idle_stamp) {
+                        prev_status = Some(TabStatus::Idle);
+                        continue;
+                    }
+                }
+            }
 
             if status == TabStatus::Working {
                 if last_working_stamp != Some(updated_at_ms) {
@@ -3376,17 +3465,41 @@ fn bottom_non_empty_lines(screen: &str, max_lines: usize) -> Vec<&str> {
     lines
 }
 
+/// A spinner or "interrupt" hint near the bottom of the screen: the agent is mid-turn.
+fn line_shows_work(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    // agy (and other Ink TUIs) prefix the live status line with a braille spinner frame.
+    let mut chars = trimmed.chars();
+    if chars
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+        && chars.next().is_some_and(char::is_whitespace)
+    {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("esc to interrupt")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("working (")
+        || lower.contains("running…")
+        || lower.contains("thinking…")
+        || lower.contains("compacting…")
+        || lower.contains("generating...")
+        || lower.contains("generating…")
+}
+
+fn screen_shows_work(screen: &str) -> bool {
+    bottom_non_empty_lines(screen, 10)
+        .iter()
+        .any(|line| line_shows_work(line))
+}
+
 fn has_active_busy_or_prompt_blocker(lines: &[&str]) -> bool {
     lines.iter().any(|line| {
         let lower = line.to_ascii_lowercase();
-        lower.contains("esc to interrupt")
-            || lower.contains("ctrl+c to interrupt")
+        line_shows_work(line)
             || lower.contains("esc to cancel")
             || lower.contains("ctrl+c to cancel")
-            || lower.contains("working (")
-            || lower.contains("running…")
-            || lower.contains("thinking…")
-            || lower.contains("compacting…")
             || lower.contains("no, exit")
             || lower.contains("yes, i trust")
             || lower.contains("do you want to proceed")
@@ -3510,6 +3623,26 @@ fn select_oldest_prunable_id(candidates: &[PrunableCandidate]) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bottom of a live agy 1.5.20 screen, captured behind `ConPTY` mid-turn and after it.
+    const AGY_GENERATING: &str = "> list three primes\n⣽  Generating...\n────────\n>\n────────\nNeon (XHigh) │ ctx 0% │ ◎ Opus │ gem 5h 97%\n";
+    const AGY_THINKING: &str = "> list three primes\n⣷  Identifying three prime numbers greater than 100...\n└ Tip: Press ctrl+b to send a long task to the background.\n────────\n>\n────────\nNeon (XHigh) │ ctx 0% │ ◎ Opus\n";
+    const AGY_DONE: &str = "▸ Thought for 4s, 274 tokens\n  • 101 — The smallest three-digit prime.\n  • 107 — A safe prime.\n────────\n>\n────────\nNeon (XHigh) │ ctx 1% (9.4k/1.0M) │ call: 64 t/s │ ◎ Opus\nquota: gem 5h 97% (1h31m)\n";
+
+    #[test]
+    fn agy_spinner_counts_as_work_and_blocks_the_idle_settle() {
+        assert!(screen_shows_work(AGY_GENERATING));
+        assert!(screen_shows_work(AGY_THINKING));
+        assert!(!screen_shows_work(AGY_DONE));
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Agy,
+            AGY_THINKING
+        ));
+        assert!(is_screen_idle_after_work(AgentDriverKind::Agy, AGY_DONE));
+        assert!(!screen_shows_work(
+            "⠀  blank braille is not a spinner\n> \n"
+        ));
+    }
 
     #[test]
     fn startup_readiness_markers_detect_interactive_prompts_without_false_positives() {

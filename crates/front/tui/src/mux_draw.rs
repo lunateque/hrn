@@ -2,6 +2,7 @@
 //! per-workspace top tab bar, live colored `vt100` PTY canvas, Tier A/B read-only artifact viewer,
 //! mouse hit-test map, and slim footer.
 
+use crate::mux_draw_activity::{activity_panel_height, draw_activity_panel};
 use crate::mux_draw_modals::draw_modal;
 use crate::mux_draw_monitor::{MonitorHitTarget, draw_monitor_dashboard};
 use crate::mux_state::{MuxAppState, MuxMode, NavEntry, SIDEBAR_COMPACT_WIDTH, SidebarView};
@@ -43,6 +44,7 @@ pub(crate) struct MuxHitMap {
     pub(crate) quit_btn_rect: Option<Rect>,
     pub(crate) monitor_pill_rect: Option<Rect>,
     pub(crate) tab_bar_rects: Vec<(Rect, String)>,
+    pub(crate) activity_rects: Vec<(Rect, String)>,
     pub(crate) tab_bar_add_rect: Option<Rect>,
     pub(crate) mode_pill_rect: Option<Rect>,
     pub(crate) monitor_hits: Vec<(Rect, MonitorHitTarget)>,
@@ -64,6 +66,7 @@ impl MuxHitMap {
         self.quit_btn_rect = None;
         self.monitor_pill_rect = None;
         self.tab_bar_rects.clear();
+        self.activity_rects.clear();
         self.tab_bar_add_rect = None;
         self.mode_pill_rect = None;
         self.monitor_hits.clear();
@@ -87,6 +90,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &mut MuxAppState) {
     state.hit_map.clear();
     if area.width < 10 || area.height < 4 {
         return;
+    }
+    if let Some((id, done)) = state
+        .displayed_tab()
+        .map(|t| (t.id.clone(), t.turn_done_at_ms))
+    {
+        state.activity.mark_seen(&id, done);
     }
     let mut hit_map = std::mem::take(&mut state.hit_map);
     let pal = &state.palette;
@@ -162,13 +171,20 @@ fn draw_full_sidebar(
         return;
     }
 
-    // Reserve bottom 2 rows for divider + pinned utility bar (`[c]Cfg [?]Help [q]Quit`).
-    let top_h = inner.height.saturating_sub(2);
+    // Reserve bottom 2 rows for divider + pinned utility bar (`[c]Cfg [?]Help [q]Quit`), and
+    // the activity panel right above it.
+    let column_h = inner.height.saturating_sub(2);
+    let now_ms = crate::mux_activity::now_unix_ms();
+    let activity = state.activity.rows(&state.tabs, now_ms);
+    let panel_h = activity_panel_height(activity.len(), column_h);
+    let top_h = column_h.saturating_sub(panel_h);
     let top_area = Rect::new(inner.x, inner.y, inner.width, top_h);
-    let bottom_area = Rect::new(inner.x, inner.y.saturating_add(top_h), inner.width, 2);
+    let panel_area = Rect::new(inner.x, inner.y.saturating_add(top_h), inner.width, panel_h);
+    let bottom_area = Rect::new(inner.x, inner.y.saturating_add(column_h), inner.width, 2);
 
     let y = draw_sidebar_control_and_spaces(frame, top_area, state, hit_map, pal);
     draw_sidebar_sessions(frame, top_area, y, state, hit_map, pal);
+    draw_activity_panel(frame, panel_area, &activity, hit_map, pal, now_ms);
     draw_sidebar_utility_bar(frame, bottom_area, hit_map, pal);
 }
 

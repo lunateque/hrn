@@ -133,6 +133,7 @@ impl MockMuxBackend {
             created_at_ms: 1,
             updated_at_ms: 1,
             exit_code: None,
+            turn_done_at_ms: None,
             subagents: Vec::new(),
         }
     }

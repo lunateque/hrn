@@ -189,6 +189,52 @@ impl FromStr for MuxStartupView {
     }
 }
 
+/// When the TUI rings the terminal bell after an agent's turn ends or it starts waiting on input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifySound {
+    /// Never ring.
+    Off,
+    /// Ring only for tabs that are not on screen.
+    #[default]
+    Background,
+    /// Ring for every tab, including the one being watched.
+    All,
+}
+
+impl NotifySound {
+    /// Canonical config identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Background => "background",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for NotifySound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NotifySound {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Ok(Self::Off),
+            "background" | "bg" => Ok(Self::Background),
+            "all" | "always" | "true" => Ok(Self::All),
+            other => Err(format!(
+                "unknown notify sound `{other}` (expected one of: off, background, all)"
+            )),
+        }
+    }
+}
+
 /// Driver, model override, and auto-start policy for Director or Sub-director roles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleAgentConfigDto {
@@ -326,6 +372,9 @@ pub struct MuxConfigDto {
     /// Maximum daemon wakeup deliveries per orchestrator tab per hour (`0` = unlimited, default `30`).
     #[serde(default = "default_notify_max_per_hour")]
     pub notify_max_per_hour: usize,
+    /// Terminal bell policy for finished turns and input prompts.
+    #[serde(default)]
+    pub notify_sound: NotifySound,
     /// Persisted workspaces restored when `hrn daemon` starts.
     #[serde(default)]
     pub workspaces: Vec<SavedWorkspaceDto>,
@@ -348,6 +397,7 @@ impl Default for MuxConfigDto {
             max_total_tabs: default_max_total_tabs(),
             orchestrator_notify: default_orchestrator_notify(),
             notify_max_per_hour: default_notify_max_per_hour(),
+            notify_sound: NotifySound::default(),
             workspaces: Vec::new(),
             detected_drivers: Vec::new(),
         }
@@ -638,6 +688,10 @@ pub struct TabDto {
     /// OS process exit code if the main pane has exited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// When the daemon last confirmed a finished turn (Unix ms): the tab went idle, its output
+    /// stayed quiet and its screen showed no busy marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_done_at_ms: Option<u64>,
     /// Flat (`depth = 1`) leaf subagents belonging exclusively to this tab.
     #[serde(default)]
     pub subagents: Vec<SubagentPaneDto>,

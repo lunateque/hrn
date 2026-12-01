@@ -457,6 +457,9 @@ pub(crate) struct MuxConfigArgs {
     /// Maximum daemon wakeup deliveries per orchestrator tab per rolling hour (`0` = unlimited, default `30`).
     #[arg(long, value_name = "N")]
     pub(crate) notify_max_per_hour: Option<usize>,
+    /// Terminal bell when an agent finishes a turn or waits on input (`off`, `background`, `all`).
+    #[arg(long, value_name = "MODE")]
+    pub(crate) notify_sound: Option<hrn_edge_ipc::NotifySound>,
 }
 
 /// `hrn mux ws <command>`: create, list, rename, and close project workspaces.

@@ -662,6 +662,7 @@ impl MockMuxBackend {
             transcript_path: None,
             last_message: Some("Ready".to_owned()),
             exit_code: None,
+            turn_done_at_ms: None,
             chat_history: vec![ChatTurnEntry {
                 role: "assistant".to_owned(),
                 text: "Ready".to_owned(),
@@ -726,6 +727,7 @@ impl MuxBackend for MockMuxBackend {
             transcript_path: None,
             last_message: None,
             exit_code: None,
+            turn_done_at_ms: None,
             chat_history: Vec::new(),
             subagents: Vec::new(),
         };

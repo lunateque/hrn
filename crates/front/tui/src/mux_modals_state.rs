@@ -342,6 +342,7 @@ impl DaemonConfigForm {
             max_total_tabs: self.max_total_tabs,
             orchestrator_notify: self.orchestrator_notify,
             notify_max_per_hour: self.notify_max_per_hour,
+            notify_sound: hrn_edge_ipc::NotifySound::default(),
             workspaces: self.workspaces.clone(),
             detected_drivers: self.detected_drivers.clone(),
         }

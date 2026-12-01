@@ -118,6 +118,7 @@ fn build_mux_toml_table(cfg: &MuxConfigDto) -> Table {
         "notify_max_per_hour",
         value(i64::try_from(cfg.notify_max_per_hour).unwrap_or(i64::MAX)),
     );
+    mux.insert("notify_sound", value(cfg.notify_sound.as_str()));
     mux.insert("director", Item::Table(build_role_table(&cfg.director)));
     mux.insert(
         "subdirector",
@@ -241,6 +242,7 @@ theme = \"titanium\"
             max_total_tabs: 18,
             orchestrator_notify: false,
             notify_max_per_hour: 15,
+            notify_sound: hrn_edge_ipc::NotifySound::default(),
             workspaces: vec![
                 SavedWorkspaceDto {
                     name: Some("api".to_owned()),
