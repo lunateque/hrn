@@ -422,6 +422,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             exit_code: None,
+            turn_done_at_ms: None,
             subagents: Vec::new(),
         }
     }

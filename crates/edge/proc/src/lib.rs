@@ -6,6 +6,7 @@
 mod ansi;
 mod capture;
 pub mod cluster_width;
+pub mod cursor_fix;
 pub mod git;
 mod jobs;
 mod jobs_proc;

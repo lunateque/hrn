@@ -99,6 +99,7 @@ pub(crate) struct MuxAppState {
     pub(crate) exit_action: Option<MuxExitAction>,
     pub(crate) hit_map: MuxHitMap,
     pub(crate) palette: MuxPalette,
+    pub(crate) activity: crate::mux_activity::ActivityTracker,
 }
 
 impl MuxAppState {
@@ -129,6 +130,7 @@ impl MuxAppState {
             exit_action: None,
             hit_map: MuxHitMap::default(),
             palette: MuxPalette::current(),
+            activity: crate::mux_activity::ActivityTracker::default(),
         };
         state.rebuild_nav_preserving_selection();
         state
@@ -290,6 +292,8 @@ impl MuxAppState {
                 true
             }
             MuxUiUpdate::TabsSnapshot(tabs) => {
+                self.activity
+                    .baseline(&tabs, crate::mux_activity::now_unix_ms());
                 self.replace_tabs(tabs);
                 self.sync_attachment(backend);
                 true
@@ -387,6 +391,13 @@ impl MuxAppState {
                 } else {
                     None
                 };
+                let on_screen = self.displayed_tab().is_some_and(|t| t.id == tab.id);
+                self.activity.observe(
+                    &tab,
+                    on_screen,
+                    self.mux_config.notify_sound,
+                    crate::mux_activity::now_unix_ms(),
+                );
                 self.upsert_tab(tab);
                 self.sync_attachment(backend);
                 if let Some(notice) = exited_notice {
@@ -399,6 +410,7 @@ impl MuxAppState {
                 true
             }
             MuxEvent::TabClosed { tab_id } => {
+                self.activity.forget(&tab_id);
                 self.tabs.retain(|t| t.id != tab_id);
                 self.expanded_tabs.remove(&tab_id);
                 self.last_tab_per_workspace.retain(|_, v| v != &tab_id);
@@ -839,6 +851,16 @@ impl MuxAppState {
             if self.active_pane_id.is_some() {
                 self.try_attach_current();
             }
+            return;
+        }
+        if let Some(tab_id) = self
+            .hit_map
+            .activity_rects
+            .iter()
+            .find_map(|(r, id)| rect_contains(*r, col, row).then(|| id.clone()))
+        {
+            self.select_tab_by_id(&tab_id, backend);
+            self.try_attach_current();
             return;
         }
         if let Some(tab_id) = self
@@ -2328,6 +2350,7 @@ mod tests {
             transcript_path: None,
             last_message: None,
             exit_code: None,
+            turn_done_at_ms: None,
             chat_history: Vec::new(),
             subagents: Vec::new(),
         }

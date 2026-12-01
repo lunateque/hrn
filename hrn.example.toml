@@ -293,6 +293,7 @@ codex = ["opus", "flash"]
 # max_total_tabs = 24                # 0 = unlimited
 # orchestrator_notify = true         # zero-token wakeup inbox for idle Director / Sub-directors
 # notify_max_per_hour = 30           # 0 = unlimited
+# notify_sound = "background"        # bell on finished turn / input prompt: off | background | all
 #
 # [mux.director]
 # driver = "claude"                  # L3 Global Director (#0) driver

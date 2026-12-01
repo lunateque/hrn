@@ -174,6 +174,7 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
             exit_code: None,
+            turn_done_at_ms: None,
             subagents: if i == 1 {
                 subagents.clone()
             } else {

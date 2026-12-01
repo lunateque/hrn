@@ -1,7 +1,7 @@
 //! Fullscreen interactive `hrn-mux` TUI entry point, backend port, and alternate-screen guard.
 
 use crate::mux_draw::draw;
-use crate::mux_state::{MuxAppState, MuxMode};
+use crate::mux_state::{MuxAppState, MuxMode, SidebarView};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyEventKind, MouseButton, MouseEventKind,
@@ -16,7 +16,7 @@ use hrn_edge_ipc::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -25,6 +25,8 @@ use std::time::Duration;
 
 const INPUT_POLL_SLICE: Duration = Duration::from_millis(15);
 const MAX_DRAIN_PER_FRAME: usize = 512;
+/// Redraw cadence for the activity spinner while any session is mid-turn.
+const SPINNER_TICK: Duration = Duration::from_millis(120);
 
 enum MuxLoopEvent {
     Update(MuxUiUpdate),
@@ -396,11 +398,29 @@ fn drive_loop(
             }
             dirty = false;
         }
+        if state.activity.take_bell() {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x07").and_then(|()| out.flush());
+        }
         if let Some(action) = state.exit_action {
             return Ok(action);
         }
-        let Ok(first) = rx.recv() else {
-            return Ok(MuxExitAction::Detached);
+        let first = if state.sidebar_view == SidebarView::Full
+            && crate::mux_activity::ActivityTracker::any_working(&state.tabs)
+        {
+            match rx.recv_timeout(SPINNER_TICK) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    dirty = true;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(MuxExitAction::Detached),
+            }
+        } else {
+            let Ok(ev) = rx.recv() else {
+                return Ok(MuxExitAction::Detached);
+            };
+            ev
         };
         dirty |= apply_loop_event(first, state, backend, &mut term_cols, &mut term_rows);
     }
