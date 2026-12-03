@@ -524,11 +524,23 @@ impl MuxAppState {
                     .iter()
                     .filter(|t| t.effective_role() == TabRole::Session),
             )
-            .find(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error))
+            .find(|t| {
+                !t.transport.is_acp() && !matches!(t.status, TabStatus::Exited | TabStatus::Error)
+            })
+            .or_else(|| {
+                self.active_workspace_sessions()
+                    .into_iter()
+                    .chain(
+                        self.tabs
+                            .iter()
+                            .filter(|t| t.effective_role() == TabRole::Session),
+                    )
+                    .find(|t| !matches!(t.status, TabStatus::Exited | TabStatus::Error))
+            })
             .map(|t| t.id.clone());
         if let Some(tab_id) = candidate {
             self.select_tab_by_id(&tab_id, backend);
-            if self.active_pane_id.is_some() {
+            if self.active_pane_id.is_some() && !self.is_displayed_tab_acp() {
                 self.mode = MuxMode::Attached;
                 self.prefix_active = false;
             }
@@ -639,6 +651,10 @@ impl MuxAppState {
             if let Some(pane_id) = desired_pane {
                 if let Err(err) = backend.attach_pane(&pane_id, self.pane_cols, self.pane_rows) {
                     self.status_notice = Some(err);
+                }
+                if self.is_displayed_tab_acp() && self.mode == MuxMode::Attached {
+                    self.mode = MuxMode::Nav;
+                    self.prefix_active = false;
                 }
             } else {
                 backend.detach_pane();
@@ -1308,7 +1324,26 @@ impl MuxAppState {
         }
     }
 
+    /// Returns `true` when the currently displayed top-level tab is an external read-only ACP tab
+    /// (not a selectable Tier-C PTY subagent underneath it).
+    pub(crate) fn is_displayed_tab_acp(&self) -> bool {
+        self.selected_subagent().is_none()
+            && self.displayed_tab().is_some_and(|t| t.transport.is_acp())
+    }
+
     fn try_attach_current(&mut self) {
+        if self.is_displayed_tab_acp() {
+            let client = self
+                .displayed_tab()
+                .and_then(|t| t.transport.client_badge())
+                .unwrap_or_else(|| "ACP".to_owned());
+            self.mode = MuxMode::Nav;
+            self.prefix_active = false;
+            self.status_notice = Some(format!(
+                "Managed in {client} (ACP) · read-only preview · press [p] to prompt"
+            ));
+            return;
+        }
         let tab_exited = self.selected_subagent().is_none()
             && self.displayed_tab().is_some_and(|t| !is_tab_alive(t));
         if tab_exited {
@@ -2136,6 +2171,16 @@ impl MuxAppState {
             self.open_bulk_restart_modal(self.active_workspace_id.clone());
             return;
         };
+        if tab.transport.is_acp() {
+            self.status_notice = Some(match tab.cli_session_id.as_deref() {
+                Some(sid) => format!(
+                    "ACP tab cannot restart in place — close in IDE or resume via `hrn mux new --driver {} --resume {sid}`",
+                    tab.driver.as_str()
+                ),
+                None => "ACP tab is managed in the IDE and cannot be restarted in place".to_owned(),
+            });
+            return;
+        }
         if !is_tab_alive(&tab) {
             self.restart_tab_in_place(
                 &tab.id,
@@ -2172,9 +2217,10 @@ impl MuxAppState {
             .tabs
             .iter()
             .filter(|t| {
-                workspace_id
-                    .as_deref()
-                    .is_none_or(|ws| t.workspace_id.as_deref() == Some(ws))
+                !t.transport.is_acp()
+                    && workspace_id
+                        .as_deref()
+                        .is_none_or(|ws| t.workspace_id.as_deref() == Some(ws))
             })
             .collect();
         if scoped.is_empty() {
@@ -2785,6 +2831,7 @@ mod tests {
             workspace_id,
             pane_id: format!("pane_{id}"),
             driver,
+            transport: hrn_edge_ipc::TabTransport::Pty,
             title: match role {
                 TabRole::Director => "Director".to_owned(),
                 TabRole::Subdirector => "Sub-director".to_owned(),
@@ -3909,5 +3956,69 @@ mod tests {
         ));
         term.draw(|f| draw(f, &mut state))
             .expect("draw ConfirmCloseTab");
+    }
+
+    #[test]
+    fn acp_tab_is_read_only_in_tui_blocks_restart_and_renders_zed_badge() {
+        let backend = FakeBackend::default();
+        let ws = sample_ws("ws_1", 1, "harness", "/harness");
+        let mut acp_tab = sample_tab_with_role(
+            "tab_1",
+            1,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Agy,
+            TabRole::Session,
+        );
+        acp_tab.title = "Zed Feature".to_owned();
+        acp_tab.transport = hrn_edge_ipc::TabTransport::Acp {
+            client: Some("zed".to_owned()),
+        };
+        acp_tab.cli_session_id = Some("11111111-2222-3333-4444-555555555555".to_owned());
+
+        let mut state = MuxAppState::new(PathBuf::from("/harness"), 120, 40);
+        state.apply_update(MuxUiUpdate::WorkspacesSnapshot(vec![ws]), &backend);
+        state.apply_update(MuxUiUpdate::TabsSnapshot(vec![acp_tab]), &backend);
+        state.select_tab_by_id("tab_1", &backend);
+
+        assert!(state.is_displayed_tab_acp());
+        // Attaches read-only VirtualPane for live preview.
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_1"));
+
+        // Enter stays in Nav mode and displays read-only Zed notice.
+        send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE, &backend);
+        assert_eq!(state.mode, MuxMode::Nav);
+        let notice = state.status_notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("ZED") && notice.contains("read-only"),
+            "notice={notice}"
+        );
+
+        // `R` refuses in-place restart and hints `--resume`.
+        send_key(
+            &mut state,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &backend,
+        );
+        assert!(state.modal.is_none());
+        let restart_notice = state.status_notice.as_deref().unwrap_or("");
+        assert!(
+            restart_notice.contains("--resume")
+                && restart_notice.contains("11111111-2222-3333-4444-555555555555"),
+            "restart_notice={restart_notice}"
+        );
+
+        // Rendering draws `[AGY·ZED]` and ACP pill cleanly without layout panics.
+        let mut term = Terminal::new(TestBackend::new(120, 40)).expect("term");
+        term.draw(|f| draw(f, &mut state)).expect("draw ACP tab");
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("AGY·ZED"), "missing AGY·ZED badge");
+        assert!(rendered.contains("ACP"), "missing ACP pill");
     }
 }

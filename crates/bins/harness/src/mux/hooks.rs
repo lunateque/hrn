@@ -197,6 +197,10 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
         "PostInvocation" => {
             act.status = Some(TabStatus::Working);
         }
+        "Notification" => {
+            act.status = Some(TabStatus::WaitingInput);
+            act.system_note = str_field(payload, &["message", "title", "notification_type"]);
+        }
         "Stop" => {
             let fully_idle = payload
                 .get("fullyIdle")
@@ -247,6 +251,11 @@ fn parse_hrn_hook(event: &str, payload: &Value) -> ParsedHookAction {
         }
         "pre_tool" | "post_tool" => {
             act.status = Some(TabStatus::Working);
+        }
+        "Notification" | "waiting_input" => {
+            act.status = Some(TabStatus::WaitingInput);
+            act.system_note = str_field(data, &["message", "title", "notification_type"])
+                .or_else(|| str_field(payload, &["message", "title", "notification_type"]));
         }
         "turn_end" | "Stop" => {
             act.status = Some(TabStatus::Idle);

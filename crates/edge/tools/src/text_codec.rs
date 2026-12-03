@@ -5,7 +5,28 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
+
+/// Process-wide hook invoked before atomic disk replacement so an ACP host (such as Zed via
+/// `fs/write_text_file`) can intercept UTF-8 text writes into workspace buffers and record native
+/// Keep/Reject diff hunks.
+///
+/// Returning `Some(Ok(()))` signals the write was applied and saved by the host; returning
+/// `Some(Err(e))` aborts the write with `e`; returning `None` falls back to normal atomic disk I/O.
+pub type AtomicWriteInterceptor = Arc<dyn Fn(&Path, &[u8]) -> Option<io::Result<()>> + Send + Sync>;
+
+static WRITE_INTERCEPTOR: OnceLock<RwLock<Option<AtomicWriteInterceptor>>> = OnceLock::new();
+
+/// Install (or clear with `None`) the process-wide [`AtomicWriteInterceptor`] used by
+/// [`write_atomic`].
+pub fn set_atomic_write_interceptor(interceptor: Option<AtomicWriteInterceptor>) {
+    let slot = WRITE_INTERCEPTOR.get_or_init(|| RwLock::new(None));
+    let mut guard = slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = interceptor;
+}
 
 const BOM: &str = "\u{feff}";
 /// Attempts at the final rename (Windows indexers/AV briefly hold files open).
@@ -103,6 +124,17 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
 /// read-only target is refused instead of being silently replaced.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(slot) = WRITE_INTERCEPTOR.get() {
+        let hook = slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(interceptor) = hook
+            && let Some(res) = interceptor(&target, bytes)
+        {
+            return res;
+        }
+    }
     let existing = fs::metadata(&target).ok();
     if let Some(meta) = &existing
         && meta.permissions().readonly()

@@ -407,6 +407,7 @@ mod tests {
             workspace_id: Some("ws_1".to_owned()),
             title: "worker".to_owned(),
             driver: AgentDriverKind::Claude,
+            transport: hrn_edge_ipc::TabTransport::Pty,
             cwd: ".".to_owned(),
             pane_id: "pane_tab_2".to_owned(),
             is_conductor: false,

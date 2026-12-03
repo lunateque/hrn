@@ -161,6 +161,7 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
                 2 => AgentDriverKind::Claude,
                 _ => AgentDriverKind::Codex,
             },
+            transport: hrn_edge_ipc::TabTransport::Pty,
             cwd: format!("C:/work/project-{}", ((i - 1) % 4) + 1),
             pane_id: format!("pane_tab_{i}"),
             role: TabRole::Session,

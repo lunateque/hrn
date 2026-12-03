@@ -719,12 +719,17 @@ fn draw_sidebar_tab_row(
         "▸"
     };
     let (glyph, dot_color) = pal.tab_status_style(tab.status);
-    let tag = driver_tag(tab.driver);
+    let tag: Cow<'_, str> = if tab.transport.is_acp() {
+        Cow::Owned(tab.display_badge())
+    } else {
+        Cow::Borrowed(driver_tag(tab.driver))
+    };
     let tag_color = pal.driver_color(tab.driver);
+    let tag_chars = tag.chars().count();
     let w = usize::from(rect.width);
-    let max_title = w.saturating_sub(6 + tag.len());
+    let max_title = w.saturating_sub(6 + tag_chars);
     let title = clip_chars(&tab.title, max_title);
-    let pad = w.saturating_sub(4 + title.chars().count() + tag.len() + 1);
+    let pad = w.saturating_sub(4 + title.chars().count() + tag_chars + 1);
     let title_style = Style::default()
         .fg(if is_displayed || is_cursor {
             pal.text
@@ -1056,7 +1061,7 @@ fn draw_tab_bar_chip(
 ) -> Option<u16> {
     let (dot, dot_color) = pal.tab_status_style(tab.status);
     let title = clip_chars(&tab.title, 16);
-    let badge = tab.driver.badge();
+    let badge = tab.display_badge();
     let bg = if is_active {
         pal.active_bg
     } else {
@@ -1068,7 +1073,8 @@ fn draw_tab_bar_chip(
         _ if is_active => pal.text,
         _ => pal.muted,
     };
-    let chip_chars = 3 + num.chars().count() + 1 + title.chars().count() + 2 + badge.len() + 2;
+    let chip_chars =
+        3 + num.chars().count() + 1 + title.chars().count() + 2 + badge.chars().count() + 2;
     let chip_w = u16::try_from(chip_chars).unwrap_or(20);
     if x.saturating_add(chip_w) > max_x {
         return None;
@@ -1178,7 +1184,13 @@ fn draw_tab_bar_status_and_pill(
             3 + txt.chars().count(),
         )
     } else {
-        let label = if wide && state.active_pane_id.is_some() {
+        let label = if state.is_displayed_tab_acp() {
+            if wide {
+                " ACP · [p]→Prompt "
+            } else {
+                " ACP "
+            }
+        } else if wide && state.active_pane_id.is_some() {
             " NAV · Enter→PTY "
         } else {
             " NAV "

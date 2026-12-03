@@ -64,7 +64,9 @@ pub use grep::{GrepRequest, GrepStyle, run_grep};
 pub use hashline::{HashlineEditor, HashlineOpts, header_paths, tag_of};
 pub use scope::scope_files;
 pub use snap::PngSnapRenderer;
-pub use text_codec::{TextFile, normalize_eol, write_atomic};
+pub use text_codec::{
+    AtomicWriteInterceptor, TextFile, normalize_eol, set_atomic_write_interceptor, write_atomic,
+};
 pub use urls::{LocalScheme, SkillResolver, SkillScheme};
 pub use web_fetch::PageFetcher;
 pub use web_search::{DEFAULT_RESULTS, MAX_RESULTS, SearchBackend, WebSearchConfig, search_web};

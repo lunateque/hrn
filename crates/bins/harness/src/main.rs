@@ -1,6 +1,7 @@
 //! `hrn`: the single binary of the harness. Wires the edge crates into the core runtime and
 //! exposes the interactive chat (the default), the headless `exec`, `sessions`, and `config`.
 
+mod acp;
 mod auth;
 mod auth_input;
 mod chat;
@@ -347,6 +348,24 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Command::Sub { command } => {
             sub_cmd::run(command).await?;
+        }
+        Command::Acp(args) => {
+            return Box::pin(acp::run_acp(
+                &cli.config,
+                cli.profile,
+                run_file_location()?,
+                args,
+            ))
+            .await;
+        }
+        Command::AcpWorker(args) => {
+            return Box::pin(acp::run_acp_worker(
+                &cli.config,
+                approval_override,
+                database_location()?,
+                args,
+            ))
+            .await;
         }
         Command::Chat(args) => {
             return Box::pin(chat_command(&cli.config, approval_override, args)).await;

@@ -241,6 +241,8 @@ pub(crate) struct Config {
     pub(crate) mcp_tool_budget: usize,
     /// The raw `[<id>]` section of every module, handed to the `Registry`.
     pub(crate) module_tables: BTreeMap<String, serde_json::Value>,
+    /// Programmatic per-module config overrides (merged only when the target module is compiled in).
+    pub(crate) module_overrides: BTreeMap<String, serde_json::Value>,
     /// How long an `ask` form waits for the user (`[tools] ask_timeout_secs`); `None` forever.
     pub(crate) ask_timeout: Option<Duration>,
     /// Whether rarely-used module tools are deferred behind `tool_search` (`[tools]
@@ -544,6 +546,7 @@ impl Config {
                 .budget_tokens
                 .unwrap_or(DEFAULT_MCP_TOOL_BUDGET),
             module_tables: file.modules,
+            module_overrides: BTreeMap::new(),
             ask_timeout: (file.tools.ask_timeout_secs > 0)
                 .then(|| Duration::from_secs(file.tools.ask_timeout_secs)),
             premium_defer: file.tools.premium_defer,

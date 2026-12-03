@@ -709,3 +709,37 @@ fn mux_restart_and_orchestrator_resume_flags_parse() {
         "--resume conflicts with --fresh"
     );
 }
+
+#[test]
+fn acp_and_acp_worker_cli_flags_parse() {
+    let agy = Cli::try_parse_from(["hrn", "acp", "--driver", "agy", "--client", "zed"])
+        .expect("parse hrn acp --driver agy");
+    let Some(Command::Acp(args)) = agy.command else {
+        unreachable!("expected Command::Acp");
+    };
+    assert_eq!(args.driver, "agy");
+    assert_eq!(args.client.as_deref(), Some("zed"));
+
+    let hrn = Cli::try_parse_from(["hrn", "acp", "--driver", "hrn", "--model", "opus"])
+        .expect("parse hrn acp --driver hrn");
+    let Some(Command::Acp(args)) = hrn.command else {
+        unreachable!("expected Command::Acp");
+    };
+    assert_eq!(args.driver, "hrn");
+    assert_eq!(args.model.as_deref(), Some("opus"));
+
+    let worker = Cli::try_parse_from([
+        "hrn",
+        "acp-worker",
+        "--model",
+        "sonnet",
+        "--append-system-prompt",
+        "Use hrn sub",
+    ])
+    .expect("parse hrn acp-worker");
+    let Some(Command::AcpWorker(wargs)) = worker.command else {
+        unreachable!("expected Command::AcpWorker");
+    };
+    assert_eq!(wargs.model.as_deref(), Some("sonnet"));
+    assert_eq!(wargs.append_system_prompt.as_deref(), Some("Use hrn sub"));
+}
