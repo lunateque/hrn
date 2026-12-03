@@ -9,8 +9,8 @@ use crate::http_util::{
 use crate::mux_protocol::{
     CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxConfigDto,
     MuxPtyAttachment, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
-    RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
-    WaitTabsRequest,
+    RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, SendPromptRequest,
+    SubBatchRequest, SubSpawnRequest, SubWaitRequest, WaitTabsRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -268,6 +268,12 @@ async fn route_workspace_scoped(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "ws", _, "tabs", "restart"]) => {
+            handle_ws_restart_tabs(mux, ws_id, req).await
+        }
+        (&Method::POST, ["v1", "ws", _, "tabs", tid, "restart"]) => {
+            handle_ws_restart_tab(mux, ws_id, tid, req).await
+        }
         (&Method::POST, ["v1", "ws", _, "tabs", "prune"]) => {
             match mux.prune_workspace_tabs(ws_id.to_owned()).await {
                 Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
@@ -275,13 +281,7 @@ async fn route_workspace_scoped(
             }
         }
         (&Method::POST, ["v1", "ws", _, "tabs", "wait"]) => {
-            match read_json::<WaitTabsRequest>(req, LOOPBACK_PROFILE).await {
-                Ok(body) => match mux.wait_workspace_tabs(ws_id.to_owned(), body).await {
-                    Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
-                    Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-                },
-                Err(resp) => *resp,
-            }
+            handle_ws_wait_tabs(mux, ws_id, req).await
         }
         (&Method::POST, ["v1", "ws", _, "tabs", tid, "close"])
         | (&Method::DELETE, ["v1", "ws", _, "tabs", tid]) => {
@@ -307,6 +307,52 @@ async fn route_workspace_scoped(
             StatusCode::NOT_FOUND,
             "unknown workspace-scoped mux route",
         ),
+    }
+}
+
+async fn handle_ws_wait_tabs(
+    mux: &Arc<dyn MuxBackend>,
+    ws_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<WaitTabsRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.wait_workspace_tabs(ws_id.to_owned(), body).await {
+            Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_ws_restart_tabs(
+    mux: &Arc<dyn MuxBackend>,
+    ws_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<RestartTabsRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.restart_workspace_tabs(ws_id.to_owned(), body).await {
+            Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_ws_restart_tab(
+    mux: &Arc<dyn MuxBackend>,
+    ws_id: &str,
+    tid: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<RestartTabRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux
+            .restart_workspace_tab(ws_id.to_owned(), tid.to_owned(), body)
+            .await
+        {
+            Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
     }
 }
 
@@ -493,6 +539,12 @@ pub(crate) async fn handle_mux_admin_request(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "mux", "tabs", "restart"]) => {
+            handle_admin_restart_tabs(mux, req).await
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "restart"]) => {
+            handle_admin_restart_tab(mux, id, req).await
+        }
         (&Method::POST, ["v1", "mux", "tabs", "prune"]) => match mux.prune_tabs().await {
             Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
             Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
@@ -527,6 +579,33 @@ pub(crate) async fn handle_mux_admin_request(
             Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
         },
         _ => json_error(LOOPBACK_PROFILE, StatusCode::NOT_FOUND, "unknown mux route"),
+    }
+}
+
+async fn handle_admin_restart_tabs(
+    mux: &Arc<dyn MuxBackend>,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<RestartTabsRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.restart_tabs(body).await {
+            Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &res),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_admin_restart_tab(
+    mux: &Arc<dyn MuxBackend>,
+    id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<RestartTabRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.restart_tab(id.to_owned(), body).await {
+            Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
     }
 }
 

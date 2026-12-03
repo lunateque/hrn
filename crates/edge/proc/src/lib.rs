@@ -184,7 +184,8 @@ pub fn build_wrapped_command(
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .env_remove("HRN_MUX_NATIVE_HOOKS");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -206,7 +207,8 @@ pub fn build_stdio_command(
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .env_remove("HRN_MUX_NATIVE_HOOKS");
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }

@@ -248,6 +248,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             rows: Some(36),
             notify_tab_id: None,
             resume_session_id: None,
+            fresh: false,
         })
         .await
         .map_err(|e| format!("create_tab 1: {e}"))?;
@@ -265,6 +266,7 @@ async fn bench_ipc_rpc_and_ws_attach_latency() -> Result<(), String> {
             rows: Some(36),
             notify_tab_id: None,
             resume_session_id: None,
+            fresh: false,
         })
         .await
         .map_err(|e| format!("create_tab 2: {e}"))?;

@@ -43,6 +43,7 @@ pub(crate) async fn run_json(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_remove("HRN_MUX_NATIVE_HOOKS")
         // The harness runs inside a kill-on-close job, so the tree dies with the session.
         .kill_on_drop(true);
     let mut child = cmd

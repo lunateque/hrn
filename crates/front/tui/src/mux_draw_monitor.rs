@@ -7,7 +7,7 @@
 //! - L1 Main Agent Sessions & L0 Leaf Tasks (Subagents)
 
 use crate::mux_draw::{MuxHitMap, hline_rule, pad_spaces, render_row};
-use crate::mux_state::MuxAppState;
+use crate::mux_state::{MuxAppState, is_tab_alive};
 use crate::mux_theme::{MuxPalette, clip_chars, driver_tag, tab_status_label};
 use hrn_edge_ipc::{SubagentStatus, TabDto, WorkspaceDto};
 use ratatui::Frame;
@@ -232,7 +232,12 @@ fn push_director_running_rows(
         .model
         .as_deref()
         .map_or_else(String::new, |m| format!(" {m}"));
-    let right_cue = " [d] Attach  [p] Prompt ";
+    let alive = is_tab_alive(dir);
+    let right_cue = if alive {
+        " [d] Attach  [p] Prompt "
+    } else {
+        " [d] Resume "
+    };
     let left_str = format!(
         "▎ {dot} ★ {}  {driver_badge}{model_part}  {status_label}",
         clip_chars(&dir.title, 18)
@@ -240,7 +245,7 @@ fn push_director_running_rows(
     let pad = w.saturating_sub(left_str.chars().count() + right_cue.chars().count());
     let prompt_w = 10u16;
     let prompt_x = u16::try_from(w.saturating_sub(11)).unwrap_or(0);
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled("▎ ", Style::default().fg(pal.warning).bg(pal.active_bg)),
         Span::styled(
             format!("{dot} "),
@@ -265,23 +270,34 @@ fn push_director_running_rows(
             Style::default().fg(dot_color).bg(pal.active_bg),
         ),
         Span::styled(pad_spaces(pad), Style::default().bg(pal.active_bg)),
-        Span::styled(
+    ];
+    if alive {
+        spans.push(Span::styled(
             " [d] Attach ",
             Style::default()
                 .fg(pal.text)
                 .bg(pal.active_bg)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
+        ));
+        spans.push(Span::styled(
             " [p] Prompt ",
             Style::default().fg(pal.info).bg(pal.active_bg),
-        ),
-    ]);
+        ));
+    } else {
+        spans.push(Span::styled(
+            " [d] Resume ",
+            Style::default()
+                .fg(pal.pill_fg)
+                .bg(pal.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line = Line::from(spans);
     rows.push(DashboardRow {
         line,
         bg: pal.active_bg,
         primary_hit: Some(MonitorHitTarget::StartOrAttachDirector),
-        trailing_hit: Some((prompt_x, prompt_w, MonitorHitTarget::PromptDirector)),
+        trailing_hit: alive.then_some((prompt_x, prompt_w, MonitorHitTarget::PromptDirector)),
     });
     let detail = dir.last_message.as_deref().map_or_else(
         || "    Running with HRN_ROLE=director · full access across all workspaces".to_owned(),
@@ -497,6 +513,11 @@ fn push_subdirector_row(
     if let Some(sd) = subdirector {
         let (dot, dot_color) = pal.tab_status_style(sd.status);
         let status = tab_status_label(sd.status, sd.exit_code);
+        let resume_cue = if is_tab_alive(sd) {
+            ""
+        } else {
+            " · [s] resume"
+        };
         let msg = sd
             .last_message
             .as_deref()
@@ -522,6 +543,13 @@ fn push_subdirector_row(
                     .bg(pal.panel_bg),
             ),
             Span::styled(status, Style::default().fg(dot_color).bg(pal.panel_bg)),
+            Span::styled(
+                resume_cue,
+                Style::default()
+                    .fg(pal.warning)
+                    .bg(pal.panel_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(msg, Style::default().fg(pal.muted).bg(pal.panel_bg)),
         ]);
         rows.push(DashboardRow::clickable(line, pal.panel_bg, target));

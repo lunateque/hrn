@@ -10,7 +10,8 @@ use crate::mux_keys::{
     encode_mouse_wheel_for_pty,
 };
 use crate::mux_modals_state::{
-    DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget, non_empty,
+    BulkRestartTarget, DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget,
+    non_empty,
 };
 use crate::mux_theme::MuxPalette;
 use crossterm::event::{
@@ -18,7 +19,8 @@ use crossterm::event::{
 };
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEvent,
-    MuxStartupView, SubResultDto, SubagentPaneDto, TabDto, TabRole, TabStatus, WorkspaceDto,
+    MuxStartupView, RestartTabRequest, RestartTabsRequest, SubResultDto, SubagentPaneDto, TabDto,
+    TabRole, TabStatus, WorkspaceDto,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -385,7 +387,7 @@ impl MuxAppState {
                         .exit_code
                         .map_or_else(String::new, |c| format!(" (code {c})"));
                     Some(format!(
-                        "{} exited{code_info} — press [x] close, [m] monitor, or [a] session",
+                        "{} exited{code_info} — press [R] resume, [x] close, or [m] monitor",
                         tab.title
                     ))
                 } else {
@@ -983,7 +985,9 @@ impl MuxAppState {
                 self.jump_or_spawn_director(true, backend);
             }
             MonitorHitTarget::PromptDirector => {
-                if let Some(dir) = self.director_tab() {
+                if let Some(dir) = self.director_tab()
+                    && is_tab_alive(dir)
+                {
                     self.modal = Some(MuxModal::Prompt {
                         tab_id: dir.id.clone(),
                         text: String::new(),
@@ -1038,6 +1042,9 @@ impl MuxAppState {
                 }
                 MuxModal::ConfirmStopDaemon
                 | MuxModal::ConfirmCloseWorkspace { .. }
+                | MuxModal::ConfirmCloseTab { .. }
+                | MuxModal::RestartTab { .. }
+                | MuxModal::BulkRestart { .. }
                 | MuxModal::Help => {}
             }
             return true;
@@ -1171,6 +1178,7 @@ impl MuxAppState {
                 self.jump_or_spawn_workspace_slot(slot, true, backend);
             }
             PrefixAction::RenameActive => self.open_rename_for_displayed_tab(),
+            PrefixAction::RestartTab => self.open_or_run_restart(backend),
             PrefixAction::CloseActiveTab => self.close_selected(backend),
             PrefixAction::ToggleSidebar => {
                 self.sidebar_view = self.sidebar_view.next();
@@ -1261,6 +1269,7 @@ impl MuxAppState {
             KeyCode::Char('n') => self.open_new_tab_modal(),
             KeyCode::Char('W') => self.open_new_workspace_modal(),
             KeyCode::Char('r') => self.open_rename_for_selection(),
+            KeyCode::Char('R') => self.open_or_run_restart(backend),
             KeyCode::Char('p') => self.open_prompt_modal(),
             KeyCode::Char('x') => self.close_selected(backend),
             KeyCode::Char(ch @ '0'..='9') => {
@@ -1301,12 +1310,12 @@ impl MuxAppState {
 
     fn try_attach_current(&mut self) {
         let tab_exited = self.selected_subagent().is_none()
-            && self
-                .displayed_tab()
-                .is_some_and(|t| matches!(t.status, TabStatus::Exited | TabStatus::Error));
+            && self.displayed_tab().is_some_and(|t| !is_tab_alive(t));
         if tab_exited {
+            self.mode = MuxMode::Nav;
+            self.prefix_active = false;
             self.status_notice =
-                Some("Session has exited — press [x] close, [a] hrn, or [t] shell".to_owned());
+                Some("Session has exited — press [R] resume or [x] close".to_owned());
         } else if self.active_pane_id.is_some() {
             self.mode = MuxMode::Attached;
             self.prefix_active = false;
@@ -1348,6 +1357,11 @@ impl MuxAppState {
 
     fn open_prompt_modal(&mut self) {
         if let Some(tab) = self.displayed_tab() {
+            if !is_tab_alive(tab) {
+                self.status_notice =
+                    Some("Session has exited — press [R] resume before prompting".to_owned());
+                return;
+            }
             self.modal = Some(MuxModal::Prompt {
                 tab_id: tab.id.clone(),
                 text: String::new(),
@@ -1355,6 +1369,11 @@ impl MuxAppState {
         } else if self.is_monitor_selected()
             && let Some(dir) = self.director_tab()
         {
+            if !is_tab_alive(dir) {
+                self.status_notice =
+                    Some("Director has exited — press [d] or [R] to resume".to_owned());
+                return;
+            }
             self.modal = Some(MuxModal::Prompt {
                 tab_id: dir.id.clone(),
                 text: String::new(),
@@ -1423,6 +1442,7 @@ impl MuxAppState {
             rows: Some(self.pane_rows),
             notify_tab_id: None,
             resume_session_id: None,
+            fresh: false,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1468,6 +1488,45 @@ impl MuxAppState {
                     self.status_notice = Some(err);
                 }
             }
+            MuxModal::ConfirmCloseTab { tab_id, .. } => {
+                if matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter)
+                    && let Err(err) = backend.close_tab(&tab_id)
+                {
+                    self.status_notice = Some(err);
+                }
+            }
+            MuxModal::RestartTab {
+                tab_id,
+                title,
+                role,
+                driver,
+                same_driver_count,
+            } => {
+                self.handle_restart_tab_modal_key(
+                    tab_id,
+                    title,
+                    role,
+                    driver,
+                    same_driver_count,
+                    key,
+                    backend,
+                );
+            }
+            MuxModal::BulkRestart {
+                workspace_id,
+                workspace_name,
+                targets,
+                selected,
+            } => {
+                self.handle_bulk_restart_modal_key(
+                    workspace_id,
+                    workspace_name,
+                    targets,
+                    selected,
+                    key,
+                    backend,
+                );
+            }
             MuxModal::Prompt { tab_id, mut text } => match key.code {
                 KeyCode::Enter => {
                     let trimmed = text.trim().to_owned();
@@ -1495,6 +1554,139 @@ impl MuxAppState {
             }
             MuxModal::NewTab(form) => self.handle_new_tab_modal_key(form, key, backend),
             MuxModal::NewWorkspace(form) => self.handle_new_workspace_modal_key(form, key, backend),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unpacks MuxModal::RestartTab variant fields directly"
+    )]
+    fn handle_restart_tab_modal_key(
+        &mut self,
+        tab_id: String,
+        title: String,
+        role: TabRole,
+        driver: AgentDriverKind,
+        same_driver_count: usize,
+        key: KeyEvent,
+        backend: &dyn MuxUiBackend,
+    ) {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('r' | 'R') => {
+                self.restart_tab_in_place(
+                    &tab_id,
+                    RestartTabRequest {
+                        fresh: false,
+                        cols: Some(self.pane_cols),
+                        rows: Some(self.pane_rows),
+                        ..RestartTabRequest::default()
+                    },
+                    true,
+                    backend,
+                );
+            }
+            KeyCode::Char('f' | 'F') => {
+                self.restart_tab_in_place(
+                    &tab_id,
+                    RestartTabRequest {
+                        fresh: true,
+                        cols: Some(self.pane_cols),
+                        rows: Some(self.pane_rows),
+                        ..RestartTabRequest::default()
+                    },
+                    true,
+                    backend,
+                );
+            }
+            KeyCode::Char('d' | 'D') if same_driver_count > 1 => {
+                self.run_bulk_restart(
+                    RestartTabsRequest {
+                        driver: Some(driver),
+                        fresh: false,
+                        ..RestartTabsRequest::default()
+                    },
+                    backend,
+                );
+            }
+            KeyCode::Char('n' | 'N' | 'q') => {}
+            _ => {
+                self.modal = Some(MuxModal::RestartTab {
+                    tab_id,
+                    title,
+                    role,
+                    driver,
+                    same_driver_count,
+                });
+            }
+        }
+    }
+
+    fn handle_bulk_restart_modal_key(
+        &mut self,
+        workspace_id: Option<String>,
+        workspace_name: Option<String>,
+        targets: Vec<BulkRestartTarget>,
+        mut selected: usize,
+        key: KeyEvent,
+        backend: &dyn MuxUiBackend,
+    ) {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !targets.is_empty() {
+                    selected = (selected + 1) % targets.len();
+                }
+                self.modal = Some(MuxModal::BulkRestart {
+                    workspace_id,
+                    workspace_name,
+                    targets,
+                    selected,
+                });
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if !targets.is_empty() {
+                    selected = (selected + targets.len() - 1) % targets.len();
+                }
+                self.modal = Some(MuxModal::BulkRestart {
+                    workspace_id,
+                    workspace_name,
+                    targets,
+                    selected,
+                });
+            }
+            KeyCode::Enter | KeyCode::Char('r' | 'R' | 'f' | 'F') => {
+                let fresh = matches!(key.code, KeyCode::Char('f' | 'F'));
+                if let Some(target) = targets.get(selected) {
+                    let req = match target {
+                        BulkRestartTarget::Driver { driver, .. } => RestartTabsRequest {
+                            driver: Some(*driver),
+                            workspace_id,
+                            fresh,
+                            ..RestartTabsRequest::default()
+                        },
+                        BulkRestartTarget::Exited { .. } => RestartTabsRequest {
+                            workspace_id,
+                            only_exited: true,
+                            fresh,
+                            ..RestartTabsRequest::default()
+                        },
+                        BulkRestartTarget::All { .. } => RestartTabsRequest {
+                            workspace_id,
+                            fresh,
+                            ..RestartTabsRequest::default()
+                        },
+                    };
+                    self.run_bulk_restart(req, backend);
+                }
+            }
+            KeyCode::Char('q') => {}
+            _ => {
+                self.modal = Some(MuxModal::BulkRestart {
+                    workspace_id,
+                    workspace_name,
+                    targets,
+                    selected,
+                });
+            }
         }
     }
 
@@ -1667,6 +1859,7 @@ impl MuxAppState {
                     rows: Some(self.pane_rows),
                     notify_tab_id: None,
                     resume_session_id: None,
+                    fresh: false,
                 };
                 match backend.create_tab(req) {
                     Ok(tab) => {
@@ -1756,6 +1949,7 @@ impl MuxAppState {
                                 rows: Some(self.pane_rows),
                                 notify_tab_id: None,
                                 resume_session_id: None,
+                                fresh: false,
                             };
                             match backend.create_tab(tab_req) {
                                 Ok(tab) => {
@@ -1860,8 +2054,8 @@ impl MuxAppState {
         };
         if let Some(next_id) = tabs.get(next_idx).cloned() {
             self.select_tab_by_id(&next_id, backend);
-            if keep_attached && self.active_pane_id.is_some() {
-                self.mode = MuxMode::Attached;
+            if keep_attached {
+                self.try_attach_current();
             }
         }
     }
@@ -1877,22 +2071,195 @@ impl MuxAppState {
     }
 
     fn close_selected(&mut self, backend: &dyn MuxUiBackend) {
-        if let Some(NavEntry::Workspace { workspace_id }) = self.selected_entry().cloned() {
-            if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id) {
-                let tab_count = self.workspace_all_tabs(&workspace_id).len();
-                self.modal = Some(MuxModal::ConfirmCloseWorkspace {
-                    workspace_id: ws.id.clone(),
-                    name: ws.name.clone(),
-                    tab_count,
-                });
+        match self.selected_entry().cloned() {
+            Some(NavEntry::Monitor) => return,
+            Some(NavEntry::Subagent { .. }) => {
+                self.status_notice = Some(
+                    "Subagents cannot be closed directly — select the parent session".to_owned(),
+                );
+                return;
             }
-            return;
+            Some(NavEntry::Workspace { workspace_id }) => {
+                if let Some(ws) = self.workspaces.iter().find(|w| w.id == workspace_id) {
+                    let tab_count = self.workspace_all_tabs(&workspace_id).len();
+                    self.modal = Some(MuxModal::ConfirmCloseWorkspace {
+                        workspace_id: ws.id.clone(),
+                        name: ws.name.clone(),
+                        tab_count,
+                    });
+                }
+                return;
+            }
+            _ => {}
         }
-        let Some(tab_id) = self.displayed_tab().map(|t| t.id.clone()) else {
+        let Some(tab) = self.displayed_tab().cloned() else {
             return;
         };
-        if let Err(err) = backend.close_tab(&tab_id) {
+        if is_tab_alive(&tab) && tab.driver != AgentDriverKind::Shell {
+            let role = tab.effective_role();
+            self.modal = Some(MuxModal::ConfirmCloseTab {
+                tab_id: tab.id,
+                title: tab.title,
+                role,
+                driver: tab.driver,
+            });
+            return;
+        }
+        if let Err(err) = backend.close_tab(&tab.id) {
             self.status_notice = Some(err);
+        }
+    }
+
+    fn open_or_run_restart(&mut self, backend: &dyn MuxUiBackend) {
+        match self.selected_entry().cloned() {
+            Some(NavEntry::Monitor) => {
+                self.open_bulk_restart_modal(None);
+                return;
+            }
+            Some(NavEntry::Workspace { workspace_id }) => {
+                self.open_bulk_restart_modal(Some(workspace_id));
+                return;
+            }
+            Some(NavEntry::Director) if self.director_tab().is_none() => {
+                self.jump_or_spawn_director(true, backend);
+                return;
+            }
+            Some(NavEntry::Subdirector { workspace_id })
+                if self.workspace_subdirector(&workspace_id).is_none() =>
+            {
+                self.jump_or_spawn_subdirector(&workspace_id, true, backend);
+                return;
+            }
+            _ => {}
+        }
+        let Some(tab) = self.displayed_tab().cloned() else {
+            self.open_bulk_restart_modal(self.active_workspace_id.clone());
+            return;
+        };
+        if !is_tab_alive(&tab) {
+            self.restart_tab_in_place(
+                &tab.id,
+                RestartTabRequest {
+                    fresh: false,
+                    cols: Some(self.pane_cols),
+                    rows: Some(self.pane_rows),
+                    ..RestartTabRequest::default()
+                },
+                true,
+                backend,
+            );
+            return;
+        }
+        let same_driver_count = self.tabs.iter().filter(|t| t.driver == tab.driver).count();
+        let role = tab.effective_role();
+        self.modal = Some(MuxModal::RestartTab {
+            tab_id: tab.id,
+            title: tab.title,
+            role,
+            driver: tab.driver,
+            same_driver_count,
+        });
+    }
+
+    fn open_bulk_restart_modal(&mut self, workspace_id: Option<String>) {
+        let workspace_name = workspace_id.as_deref().and_then(|ws_id| {
+            self.workspaces
+                .iter()
+                .find(|w| w.id == ws_id)
+                .map(|w| w.name.clone())
+        });
+        let scoped: Vec<&TabDto> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                workspace_id
+                    .as_deref()
+                    .is_none_or(|ws| t.workspace_id.as_deref() == Some(ws))
+            })
+            .collect();
+        if scoped.is_empty() {
+            self.status_notice = Some("No tabs available to restart".to_owned());
+            return;
+        }
+        let mut targets = Vec::new();
+        for drv in [
+            AgentDriverKind::Agy,
+            AgentDriverKind::Claude,
+            AgentDriverKind::Codex,
+            AgentDriverKind::Hrn,
+            AgentDriverKind::Shell,
+        ] {
+            let count = scoped.iter().filter(|t| t.driver == drv).count();
+            if count > 0 {
+                targets.push(BulkRestartTarget::Driver { driver: drv, count });
+            }
+        }
+        let exited_count = scoped.iter().filter(|t| !is_tab_alive(t)).count();
+        if exited_count > 0 {
+            targets.push(BulkRestartTarget::Exited {
+                count: exited_count,
+            });
+        }
+        if scoped.len() > 1 {
+            targets.push(BulkRestartTarget::All {
+                count: scoped.len(),
+            });
+        }
+        self.modal = Some(MuxModal::BulkRestart {
+            workspace_id,
+            workspace_name,
+            targets,
+            selected: 0,
+        });
+    }
+
+    fn restart_tab_in_place(
+        &mut self,
+        tab_id: &str,
+        req: RestartTabRequest,
+        attach: bool,
+        backend: &dyn MuxUiBackend,
+    ) {
+        let fresh = req.fresh;
+        match backend.restart_tab(tab_id, req) {
+            Ok(tab) => {
+                let id = tab.id.clone();
+                let title = tab.title.clone();
+                let verb = if fresh || tab.cli_session_id.is_none() {
+                    "Restarted"
+                } else {
+                    "Resumed"
+                };
+                self.upsert_tab(tab);
+                self.select_tab_by_id(&id, backend);
+                if attach && self.active_pane_id.is_some() {
+                    self.mode = MuxMode::Attached;
+                    self.prefix_active = false;
+                }
+                self.status_notice = Some(format!("{verb} {title}"));
+            }
+            Err(err) => self.status_notice = Some(err),
+        }
+    }
+
+    fn run_bulk_restart(&mut self, req: RestartTabsRequest, backend: &dyn MuxUiBackend) {
+        match backend.restart_tabs(req) {
+            Ok(resp) => {
+                let restarted_count = resp.restarted.len();
+                let failed_count = resp.failed.len();
+                for tab in resp.restarted {
+                    self.upsert_tab(tab);
+                }
+                self.sync_attachment(backend);
+                self.status_notice = Some(if restarted_count == 0 && failed_count == 0 {
+                    "No matching tabs to restart".to_owned()
+                } else if failed_count == 0 {
+                    format!("Restarted {restarted_count} tab(s)")
+                } else {
+                    format!("Restarted {restarted_count} tab(s), {failed_count} failed")
+                });
+            }
+            Err(err) => self.status_notice = Some(err),
         }
     }
 
@@ -1918,19 +2285,33 @@ impl MuxAppState {
             });
         if let Some(tab_id) = target_id {
             self.select_tab_by_id(&tab_id, backend);
-            if keep_attached && self.active_pane_id.is_some() {
-                self.mode = MuxMode::Attached;
+            if keep_attached {
+                self.try_attach_current();
             }
         }
     }
 
-    /// Focus (or spawn on demand) the L3 Global Director using `[mux.director]` settings.
+    /// Focus (or spawn/resume on demand) the L3 Global Director using `[mux.director]` settings.
     pub(crate) fn jump_or_spawn_director(&mut self, attach: bool, backend: &dyn MuxUiBackend) {
-        if self.director_tab().is_some() {
-            self.select_director(backend);
-            if attach && self.active_pane_id.is_some() {
-                self.mode = MuxMode::Attached;
-                self.prefix_active = false;
+        if let Some(dir) = self.director_tab().cloned() {
+            if is_tab_alive(&dir) {
+                self.select_director(backend);
+                if attach && self.active_pane_id.is_some() {
+                    self.mode = MuxMode::Attached;
+                    self.prefix_active = false;
+                }
+            } else {
+                self.restart_tab_in_place(
+                    &dir.id,
+                    RestartTabRequest {
+                        fresh: false,
+                        cols: Some(self.pane_cols),
+                        rows: Some(self.pane_rows),
+                        ..RestartTabRequest::default()
+                    },
+                    attach,
+                    backend,
+                );
             }
             return;
         }
@@ -1947,6 +2328,7 @@ impl MuxAppState {
             rows: Some(self.pane_rows),
             notify_tab_id: None,
             resume_session_id: None,
+            fresh: false,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1990,7 +2372,7 @@ impl MuxAppState {
         self.jump_or_spawn_subdirector(&ws_id, attach, backend);
     }
 
-    /// Focus (or spawn on demand) the L2 Sub-director strictly scoped to `workspace_id`.
+    /// Focus (or spawn/resume on demand) the L2 Sub-director strictly scoped to `workspace_id`.
     pub(crate) fn jump_or_spawn_subdirector(
         &mut self,
         workspace_id: &str,
@@ -2001,11 +2383,25 @@ impl MuxAppState {
             self.active_workspace_id = Some(workspace_id.to_owned());
             self.rebuild_nav_preserving_selection();
         }
-        if self.workspace_subdirector(workspace_id).is_some() {
-            self.select_subdirector(workspace_id, backend);
-            if attach && self.active_pane_id.is_some() {
-                self.mode = MuxMode::Attached;
-                self.prefix_active = false;
+        if let Some(sd) = self.workspace_subdirector(workspace_id).cloned() {
+            if is_tab_alive(&sd) {
+                self.select_subdirector(workspace_id, backend);
+                if attach && self.active_pane_id.is_some() {
+                    self.mode = MuxMode::Attached;
+                    self.prefix_active = false;
+                }
+            } else {
+                self.restart_tab_in_place(
+                    &sd.id,
+                    RestartTabRequest {
+                        fresh: false,
+                        cols: Some(self.pane_cols),
+                        rows: Some(self.pane_rows),
+                        ..RestartTabRequest::default()
+                    },
+                    attach,
+                    backend,
+                );
             }
             return;
         }
@@ -2031,6 +2427,7 @@ impl MuxAppState {
             rows: Some(self.pane_rows),
             notify_tab_id: None,
             resume_session_id: None,
+            fresh: false,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -2087,6 +2484,11 @@ impl MuxAppState {
             self.sync_attachment(backend);
         }
     }
+}
+
+/// Return `true` when `tab` is still running (`Starting`, `Idle`, `Working`, or `WaitingInput`).
+pub(crate) const fn is_tab_alive(tab: &TabDto) -> bool {
+    !matches!(tab.status, TabStatus::Exited | TabStatus::Error)
 }
 
 fn sidebar_width_for(term_cols: u16, view: SidebarView) -> u16 {
@@ -2146,7 +2548,11 @@ mod tests {
         created_workspaces: Mutex<Vec<CreateWorkspaceRequest>>,
         renamed_tabs: Mutex<Vec<(String, String)>>,
         renamed_workspaces: Mutex<Vec<(String, String)>>,
+        closed_tabs: Mutex<Vec<String>>,
         closed_workspaces: Mutex<Vec<String>>,
+        restarted_tabs: Mutex<Vec<(String, RestartTabRequest)>>,
+        bulk_restarts: Mutex<Vec<RestartTabsRequest>>,
+        restart_templates: Mutex<HashMap<String, TabDto>>,
         prompts: Mutex<Vec<(String, String)>>,
         updated_configs: Mutex<Vec<MuxConfigDto>>,
         shutdowns: Mutex<usize>,
@@ -2249,8 +2655,55 @@ mod tests {
             Ok(())
         }
 
-        fn close_tab(&self, _tab_id: &str) -> Result<(), String> {
+        fn close_tab(&self, tab_id: &str) -> Result<(), String> {
+            self.closed_tabs
+                .lock()
+                .expect("lock")
+                .push(tab_id.to_owned());
             Ok(())
+        }
+
+        fn restart_tab(&self, tab_id: &str, req: RestartTabRequest) -> Result<TabDto, String> {
+            self.restarted_tabs
+                .lock()
+                .expect("lock")
+                .push((tab_id.to_owned(), req.clone()));
+            let mut tab = self
+                .restart_templates
+                .lock()
+                .expect("lock")
+                .get(tab_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let role = if tab_id == "tab_0" {
+                        TabRole::Director
+                    } else {
+                        TabRole::Session
+                    };
+                    let idx = usize::from(tab_id != "tab_0");
+                    sample_tab_with_role(
+                        tab_id,
+                        idx,
+                        (role != TabRole::Director).then(|| "ws_1".to_owned()),
+                        req.driver.unwrap_or(AgentDriverKind::Claude),
+                        role,
+                    )
+                });
+            tab.pane_id = format!("pane_{tab_id}_r2");
+            tab.status = TabStatus::Starting;
+            tab.exit_code = None;
+            if req.fresh {
+                tab.cli_session_id = None;
+            }
+            Ok(tab)
+        }
+
+        fn restart_tabs(
+            &self,
+            req: RestartTabsRequest,
+        ) -> Result<hrn_edge_ipc::RestartTabsResponse, String> {
+            self.bulk_restarts.lock().expect("lock").push(req);
+            Ok(hrn_edge_ipc::RestartTabsResponse::default())
         }
 
         fn attach_pane(&self, pane_id: &str, _cols: u16, _rows: u16) -> Result<(), String> {
@@ -3117,5 +3570,344 @@ mod tests {
             backend.attached.lock().expect("lock").as_slice(),
             &["pane_tab_0".to_owned()]
         );
+    }
+
+    fn send_key(state: &mut MuxAppState, code: KeyCode, mods: KeyModifiers, backend: &FakeBackend) {
+        state.handle_terminal_event(key_ev(code, mods), 120, 40, backend);
+    }
+
+    #[test]
+    fn close_confirm_protects_all_live_agent_tabs() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
+        let live_dir =
+            sample_tab_with_role("tab_0", 0, None, AgentDriverKind::Agy, TabRole::Director);
+        let live_sd = sample_tab_with_role(
+            "tab_1",
+            1,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Claude,
+            TabRole::Subdirector,
+        );
+        let mut live_sess = sample_tab_with_role(
+            "tab_2",
+            2,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Agy,
+            TabRole::Session,
+        );
+        live_sess.status = TabStatus::Working;
+
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![live_dir, live_sd, live_sess]),
+            &backend,
+        );
+
+        // Live Director requires confirmation; Esc cancels; `y` closes.
+        state.select_director(&backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::ConfirmCloseTab { ref tab_id, role: TabRole::Director, .. }) if tab_id == "tab_0"
+        ));
+        assert!(backend.closed_tabs.lock().expect("lock").is_empty());
+        send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE, &backend);
+        assert!(state.modal.is_none());
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        send_key(&mut state, KeyCode::Char('y'), KeyModifiers::NONE, &backend);
+        assert_eq!(
+            backend.closed_tabs.lock().expect("lock").as_slice(),
+            &["tab_0"]
+        );
+        backend.closed_tabs.lock().expect("lock").clear();
+
+        // Live Sub-director requires confirmation.
+        state.select_subdirector("ws_1", &backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::ConfirmCloseTab { ref tab_id, role: TabRole::Subdirector, .. }) if tab_id == "tab_1"
+        ));
+        send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE, &backend);
+        assert_eq!(
+            backend.closed_tabs.lock().expect("lock").as_slice(),
+            &["tab_1"]
+        );
+        backend.closed_tabs.lock().expect("lock").clear();
+
+        // Live L1 Agent Session requires confirmation.
+        state.select_tab_by_id("tab_2", &backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::ConfirmCloseTab { ref tab_id, role: TabRole::Session, .. }) if tab_id == "tab_2"
+        ));
+        send_key(&mut state, KeyCode::Esc, KeyModifiers::NONE, &backend);
+        assert!(backend.closed_tabs.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn close_skips_confirm_for_exited_shell_and_ignores_subagents() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
+        let mut live_sess = sample_tab_with_role(
+            "tab_2",
+            2,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Agy,
+            TabRole::Session,
+        );
+        live_sess
+            .subagents
+            .push(sample_sub("tab_2", "sub_01", None, SubagentTier::TierA));
+        let mut exited_sess = sample_tab_with_role(
+            "tab_3",
+            3,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Claude,
+            TabRole::Session,
+        );
+        exited_sess.status = TabStatus::Exited;
+        let live_shell = sample_tab_with_role(
+            "tab_4",
+            4,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Shell,
+            TabRole::Session,
+        );
+
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![live_sess, exited_sess, live_shell]),
+            &backend,
+        );
+
+        // Selecting a Subagent entry and pressing `x` does NOT close the parent tab.
+        let sub_pos = state
+            .nav_items
+            .iter()
+            .position(|e| matches!(e, NavEntry::Subagent { tab_id, sub_id } if tab_id == "tab_2" && sub_id == "sub_01"))
+            .expect("subagent nav entry");
+        state.selected = sub_pos;
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(state.modal.is_none());
+        assert!(backend.closed_tabs.lock().expect("lock").is_empty());
+
+        // Exited agent session closes immediately without modal.
+        state.select_tab_by_id("tab_3", &backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(state.modal.is_none());
+        assert_eq!(
+            backend.closed_tabs.lock().expect("lock").as_slice(),
+            &["tab_3"]
+        );
+        backend.closed_tabs.lock().expect("lock").clear();
+
+        // Live Shell tab closes immediately without modal.
+        state.select_tab_by_id("tab_4", &backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(state.modal.is_none());
+        assert_eq!(
+            backend.closed_tabs.lock().expect("lock").as_slice(),
+            &["tab_4"]
+        );
+    }
+
+    #[test]
+    fn exited_director_and_subdirector_resume_while_exited_session_enter_is_view_only() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
+        let mut dead_dir =
+            sample_tab_with_role("tab_0", 0, None, AgentDriverKind::Agy, TabRole::Director);
+        dead_dir.status = TabStatus::Exited;
+        dead_dir.cli_session_id = Some("11111111-2222-3333-4444-555555555555".to_owned());
+        let mut dead_sd = sample_tab_with_role(
+            "tab_5",
+            5,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Claude,
+            TabRole::Subdirector,
+        );
+        dead_sd.status = TabStatus::Exited;
+        dead_sd.cli_session_id = Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned());
+        let mut dead_sess = sample_tab_with_role(
+            "tab_2",
+            2,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Claude,
+            TabRole::Session,
+        );
+        dead_sess.status = TabStatus::Exited;
+        dead_sess.cli_session_id = Some("bbbbbbbb-cccc-dddd-eeee-ffffffffffff".to_owned());
+
+        {
+            let mut templates = backend.restart_templates.lock().expect("lock");
+            templates.insert("tab_0".to_owned(), dead_dir.clone());
+            templates.insert("tab_5".to_owned(), dead_sd.clone());
+            templates.insert("tab_2".to_owned(), dead_sess.clone());
+        }
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(
+            MuxUiUpdate::TabsSnapshot(vec![dead_dir, dead_sd, dead_sess]),
+            &backend,
+        );
+
+        // Regular Exited session: Enter is view-only (stays in Nav, no restart, hints [R] resume).
+        state.select_tab_by_id("tab_2", &backend);
+        send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE, &backend);
+        assert_eq!(state.mode, MuxMode::Nav);
+        assert!(backend.restarted_tabs.lock().expect("lock").is_empty());
+        assert!(
+            state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("[R] resume"))
+        );
+
+        // Explicit `R` on Exited session restarts it with fresh=false and attaches to new pane.
+        send_key(
+            &mut state,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &backend,
+        );
+        assert_eq!(state.mode, MuxMode::Attached);
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_2_r2"));
+        {
+            let restarted = backend.restarted_tabs.lock().expect("lock");
+            assert_eq!(restarted.len(), 1);
+            assert_eq!(restarted[0].0, "tab_2");
+            assert!(!restarted[0].1.fresh);
+        }
+        backend.restarted_tabs.lock().expect("lock").clear();
+
+        // Exited Director: `d` resumes in place and attaches to new pane.
+        state.mode = MuxMode::Nav;
+        send_key(&mut state, KeyCode::Char('d'), KeyModifiers::NONE, &backend);
+        assert_eq!(state.mode, MuxMode::Attached);
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_0_r2"));
+        {
+            let restarted = backend.restarted_tabs.lock().expect("lock");
+            assert_eq!(restarted.len(), 1);
+            assert_eq!(restarted[0].0, "tab_0");
+            assert!(!restarted[0].1.fresh);
+        }
+        backend.restarted_tabs.lock().expect("lock").clear();
+
+        // Exited Sub-director: `s` resumes in place and attaches to new pane.
+        state.mode = MuxMode::Nav;
+        send_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE, &backend);
+        assert_eq!(state.mode, MuxMode::Attached);
+        assert_eq!(state.active_pane_id.as_deref(), Some("pane_tab_5_r2"));
+        {
+            let restarted = backend.restarted_tabs.lock().expect("lock");
+            assert_eq!(restarted.len(), 1);
+            assert_eq!(restarted[0].0, "tab_5");
+            assert!(!restarted[0].1.fresh);
+        }
+    }
+
+    #[test]
+    fn restart_modals_handle_single_fresh_driver_group_and_render_cleanly() {
+        let backend = FakeBackend::default();
+        let mut state = MuxAppState::new(PathBuf::from("/proj"), 120, 40);
+        let dir = sample_tab_with_role("tab_0", 0, None, AgentDriverKind::Agy, TabRole::Director);
+        let agy2 = sample_tab_with_role(
+            "tab_2",
+            2,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Agy,
+            TabRole::Session,
+        );
+        let claude = sample_tab_with_role(
+            "tab_3",
+            3,
+            Some("ws_1".to_owned()),
+            AgentDriverKind::Claude,
+            TabRole::Session,
+        );
+        state.apply_update(
+            MuxUiUpdate::WorkspacesSnapshot(vec![sample_ws("ws_1", 1, "proj", "/proj")]),
+            &backend,
+        );
+        state.apply_update(MuxUiUpdate::TabsSnapshot(vec![dir, agy2, claude]), &backend);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).expect("term");
+
+        // `R` on live AGY tab opens RestartTab modal with same_driver_count == 2; `d` bulk-restarts AGY.
+        state.select_tab_by_id("tab_2", &backend);
+        send_key(
+            &mut state,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &backend,
+        );
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::RestartTab { ref tab_id, same_driver_count: 2, .. }) if tab_id == "tab_2"
+        ));
+        term.draw(|f| draw(f, &mut state)).expect("draw RestartTab");
+        send_key(&mut state, KeyCode::Char('d'), KeyModifiers::NONE, &backend);
+        assert!(state.modal.is_none());
+        assert_eq!(
+            backend.bulk_restarts.lock().expect("lock")[0].driver,
+            Some(AgentDriverKind::Agy)
+        );
+        backend.bulk_restarts.lock().expect("lock").clear();
+
+        // `Ctrl+b R` from Attached mode opens RestartTab, and `f` triggers fresh restart.
+        state.select_tab_by_id("tab_2", &backend);
+        state.mode = MuxMode::Attached;
+        send_key(
+            &mut state,
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL,
+            &backend,
+        );
+        send_key(
+            &mut state,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &backend,
+        );
+        assert!(matches!(state.modal, Some(MuxModal::RestartTab { .. })));
+        send_key(&mut state, KeyCode::Char('f'), KeyModifiers::NONE, &backend);
+        assert!(backend.restarted_tabs.lock().expect("lock")[0].1.fresh);
+
+        // `R` on Monitor opens BulkRestart modal; Enter restarts first target (AGY).
+        state.select_monitor(&backend);
+        send_key(
+            &mut state,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &backend,
+        );
+        assert!(matches!(state.modal, Some(MuxModal::BulkRestart { .. })));
+        term.draw(|f| draw(f, &mut state))
+            .expect("draw BulkRestart");
+        send_key(&mut state, KeyCode::Enter, KeyModifiers::NONE, &backend);
+        assert_eq!(
+            backend.bulk_restarts.lock().expect("lock")[0].driver,
+            Some(AgentDriverKind::Agy)
+        );
+
+        // Render ConfirmCloseTab modal too to ensure no layout panics.
+        state.select_director(&backend);
+        send_key(&mut state, KeyCode::Char('x'), KeyModifiers::NONE, &backend);
+        assert!(matches!(
+            state.modal,
+            Some(MuxModal::ConfirmCloseTab { .. })
+        ));
+        term.draw(|f| draw(f, &mut state))
+            .expect("draw ConfirmCloseTab");
     }
 }

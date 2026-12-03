@@ -5,7 +5,9 @@
 use crate::mux_draw_activity::{activity_panel_height, draw_activity_panel};
 use crate::mux_draw_modals::draw_modal;
 use crate::mux_draw_monitor::{MonitorHitTarget, draw_monitor_dashboard};
-use crate::mux_state::{MuxAppState, MuxMode, NavEntry, SIDEBAR_COMPACT_WIDTH, SidebarView};
+use crate::mux_state::{
+    MuxAppState, MuxMode, NavEntry, SIDEBAR_COMPACT_WIDTH, SidebarView, is_tab_alive,
+};
 use crate::mux_theme::{MuxPalette, clip_chars, driver_tag, tab_status_label};
 use hrn_edge_ipc::{SubagentPaneDto, SubagentTier, TabDto, TabRole, TabStatus, WorkspaceDto};
 use ratatui::Frame;
@@ -1506,6 +1508,55 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mu
     );
 }
 
+const FOOTER_PREFIX_PAIRS: &[(&str, &str)] = &[
+    ("m", "monitor"),
+    ("0/D", "director"),
+    ("s", "sub-dir"),
+    ("a", "session"),
+    ("t", "shell"),
+    ("c", "new"),
+    ("R", "restart"),
+    ("W", "space"),
+    ("C", "config"),
+    ("b", "sidebar"),
+    ("d", "detach"),
+    ("?", "help"),
+];
+
+const FOOTER_ATTACHED_PAIRS: &[(&str, &str)] = &[
+    ("^B", "prefix"),
+    ("^B m", "monitor"),
+    ("^B a", "session"),
+    ("^B R", "restart"),
+    ("F12", "nav"),
+    ("^B d", "detach"),
+];
+
+const FOOTER_MONITOR_PAIRS: &[(&str, &str)] = &[
+    ("d", "director"),
+    ("s", "sub-dir"),
+    ("W", "+space"),
+    ("a", "+session"),
+    ("t", "shell"),
+    ("n", "pick"),
+    ("R", "restart"),
+    ("c", "config"),
+    ("?", "help"),
+    ("q", "detach"),
+    ("Q", "stop"),
+];
+
+const FOOTER_EXITED_PAIRS: &[(&str, &str)] = &[
+    ("R", "resume"),
+    ("x", "close"),
+    ("m", "monitor"),
+    ("d", "dir"),
+    ("s", "sub"),
+    ("a", "+sess"),
+    ("?", "help"),
+    ("q", "detach"),
+];
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
     if let Some(notice) = &state.status_notice {
         let line = Line::from(vec![
@@ -1539,41 +1590,13 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
     }
 
     let pairs: &[(&str, &str)] = if state.mode == MuxMode::Attached && state.prefix_active {
-        &[
-            ("m", "monitor"),
-            ("0/D", "director"),
-            ("s", "sub-dir"),
-            ("a", "session"),
-            ("t", "shell"),
-            ("c", "new"),
-            ("W", "space"),
-            ("C", "config"),
-            ("b", "sidebar"),
-            ("d", "detach"),
-            ("?", "help"),
-        ]
+        FOOTER_PREFIX_PAIRS
     } else if state.mode == MuxMode::Attached {
-        &[
-            ("^B", "prefix"),
-            ("^B m", "monitor"),
-            ("^B a", "session"),
-            ("^B t", "shell"),
-            ("F12", "nav"),
-            ("^B d", "detach"),
-        ]
+        FOOTER_ATTACHED_PAIRS
     } else if state.is_monitor_selected() {
-        &[
-            ("d", "director"),
-            ("s", "sub-dir"),
-            ("W", "+space"),
-            ("a", "+session"),
-            ("t", "shell"),
-            ("n", "pick"),
-            ("c", "config"),
-            ("?", "help"),
-            ("q", "detach"),
-            ("Q", "stop"),
-        ]
+        FOOTER_MONITOR_PAIRS
+    } else if state.displayed_tab().is_some_and(|t| !is_tab_alive(t)) {
+        FOOTER_EXITED_PAIRS
     } else {
         let sidebar_label = match state.sidebar_view {
             SidebarView::Full => "compact",
@@ -1590,8 +1613,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &Mux
                 ("s", "sub"),
                 ("a", "+sess"),
                 ("t", "sh"),
-                ("c", "cfg"),
                 ("r", "ren"),
+                ("R", "restart"),
                 ("x", "close"),
                 ("b", sidebar_label),
                 ("?", "help"),

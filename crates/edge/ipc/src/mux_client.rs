@@ -6,8 +6,9 @@ use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
     CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto,
     PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
-    RenameWorkspaceRequest, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
+    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -23,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RESTART_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_WS_HEAD_BYTES: usize = 32 * 1024;
 
 /// Streaming SSE subscriber yielding [`MuxEventEnvelope`]s from `GET /v1/mux/events`.
@@ -229,6 +231,37 @@ impl IpcClient {
         Ok(())
     }
 
+    /// Restart a tab strictly inside `workspace_id` (`POST /v1/ws/{ws_id}/tabs/{tab_id}/restart`).
+    pub async fn ws_restart_tab(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+        req: &RestartTabRequest,
+    ) -> Result<TabDto> {
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/restart"),
+            Some(req),
+            RESTART_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Restart matching L1 tabs strictly inside `workspace_id` (`POST /v1/ws/{ws_id}/tabs/restart`).
+    pub async fn ws_restart_tabs(
+        &self,
+        workspace_id: &str,
+        req: &RestartTabsRequest,
+    ) -> Result<RestartTabsResponse> {
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/restart"),
+            Some(req),
+            RESTART_TIMEOUT,
+        )
+        .await
+    }
+
     /// Prune exited or errored non-orchestrator tabs strictly inside `workspace_id`.
     pub async fn ws_prune_tabs(&self, workspace_id: &str) -> Result<PruneTabsResponse> {
         self.request_json(
@@ -369,6 +402,28 @@ impl IpcClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Restart `tab_id` in place (`POST /v1/mux/tabs/{id}/restart`).
+    pub async fn restart_tab(&self, tab_id: &str, req: &RestartTabRequest) -> Result<TabDto> {
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/restart"),
+            Some(req),
+            RESTART_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Restart multiple tabs matching `req` in place (`POST /v1/mux/tabs/restart`).
+    pub async fn restart_tabs(&self, req: &RestartTabsRequest) -> Result<RestartTabsResponse> {
+        self.request_json_with_timeout(
+            Method::POST,
+            "/v1/mux/tabs/restart",
+            Some(req),
+            RESTART_TIMEOUT,
+        )
+        .await
     }
 
     /// Prune exited or errored non-orchestrator tabs across the daemon (`POST /v1/mux/tabs/prune`).

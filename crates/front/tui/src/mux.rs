@@ -12,7 +12,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use hrn_edge_ipc::{
     CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, MuxStartupView,
-    SubResultDto, TabDto, WorkspaceDto,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SubResultDto, TabDto, WorkspaceDto,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -146,6 +146,10 @@ pub trait MuxUiBackend: Send {
     fn send_prompt(&self, tab_id: &str, prompt: String) -> Result<(), String>;
     /// Close `tab_id` and tear down its `ProcessJob`.
     fn close_tab(&self, tab_id: &str) -> Result<(), String>;
+    /// Restart `tab_id` in place (resuming its saved CLI session unless `req.fresh` is set).
+    fn restart_tab(&self, tab_id: &str, req: RestartTabRequest) -> Result<TabDto, String>;
+    /// Restart multiple tabs matching `req` in place.
+    fn restart_tabs(&self, req: RestartTabsRequest) -> Result<RestartTabsResponse, String>;
     /// Attach the live binary PTY WebSocket to `pane_id` and resize it to `(cols, rows)`.
     fn attach_pane(&self, pane_id: &str, cols: u16, rows: u16) -> Result<(), String>;
     /// Detach any currently active PTY WebSocket stream.

@@ -3,10 +3,10 @@
 //! `ConfirmStopDaemon`, `Help`).
 
 use crate::mux_modals_state::{
-    DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget,
+    BulkRestartTarget, DaemonConfigForm, MuxModal, NewTabForm, NewWorkspaceForm, RenameTarget,
 };
 use crate::mux_theme::{MuxPalette, clip_chars};
-use hrn_edge_ipc::MuxStartupView;
+use hrn_edge_ipc::{AgentDriverKind, MuxStartupView, TabRole};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -21,6 +21,32 @@ pub(crate) fn draw_modal(frame: &mut Frame<'_>, area: Rect, modal: &MuxModal, pa
         MuxModal::ConfirmCloseWorkspace {
             name, tab_count, ..
         } => draw_confirm_close_workspace(frame, area, name, *tab_count, pal),
+        MuxModal::ConfirmCloseTab {
+            title,
+            role,
+            driver,
+            ..
+        } => draw_confirm_close_tab(frame, area, title, *role, *driver, pal),
+        MuxModal::RestartTab {
+            title,
+            role,
+            driver,
+            same_driver_count,
+            ..
+        } => draw_restart_tab_modal(frame, area, title, *role, *driver, *same_driver_count, pal),
+        MuxModal::BulkRestart {
+            workspace_name,
+            targets,
+            selected,
+            ..
+        } => draw_bulk_restart_modal(
+            frame,
+            area,
+            workspace_name.as_deref(),
+            targets,
+            *selected,
+            pal,
+        ),
         MuxModal::Prompt { tab_id, text } => draw_prompt_modal(frame, area, tab_id, text, pal),
         MuxModal::Rename { target, text } => draw_rename_modal(frame, area, target, text, pal),
         MuxModal::NewTab(form) => draw_new_tab_modal(frame, area, form, pal),
@@ -428,6 +454,199 @@ fn draw_confirm_close_workspace(
     );
 }
 
+fn draw_confirm_close_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    role: TabRole,
+    driver: AgentDriverKind,
+    pal: &MuxPalette,
+) {
+    let popup = centered_rect(area, 64, 10);
+    frame.render_widget(Clear, popup);
+    let modal_title = format!(" Close {}? ", role.label());
+    let block = modal_block(&modal_title, pal.danger, pal);
+    let summary = format!(
+        "Close running {} `{}` [{}]?",
+        role.label(),
+        clip_chars(title, 28),
+        driver.badge()
+    );
+    let detail = match role {
+        TabRole::Director => "Conversation history stays saved — press [d] later to resume it.",
+        TabRole::Subdirector => "Conversation history stays saved — press [s] later to resume it.",
+        TabRole::Session => "The running agent process and any child subagents will be stopped.",
+    };
+    let lines = vec![
+        Line::styled(summary, Style::default().fg(pal.text)),
+        Line::styled(detail, Style::default().fg(pal.muted)),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                " y / Enter ",
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Close   ", Style::default().fg(pal.subtext)),
+            Span::styled(
+                " Esc / n ",
+                Style::default()
+                    .fg(pal.text)
+                    .bg(pal.active_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Cancel", Style::default().fg(pal.subtext)),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.modal_bg))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn draw_restart_tab_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    role: TabRole,
+    driver: AgentDriverKind,
+    same_driver_count: usize,
+    pal: &MuxPalette,
+) {
+    let height = if same_driver_count > 1 { 11 } else { 10 };
+    let popup = centered_rect(area, 66, height);
+    frame.render_widget(Clear, popup);
+    let heading = format!(
+        " Restart {} `{}` [{}] ",
+        role.label(),
+        clip_chars(title, 24),
+        driver.badge()
+    );
+    let block = modal_block(&heading, pal.border_focus, pal);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                " r / Enter ",
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " Restart & resume saved session",
+                Style::default().fg(pal.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "     f     ",
+                Style::default()
+                    .fg(pal.text)
+                    .bg(pal.active_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " Restart fresh (new conversation)",
+                Style::default().fg(pal.subtext),
+            ),
+        ]),
+    ];
+    if same_driver_count > 1 {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "     d     ",
+                Style::default()
+                    .fg(pal.pill_fg)
+                    .bg(pal.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " Restart all {same_driver_count} {} tabs (--resume)",
+                    driver.badge()
+                ),
+                Style::default().fg(pal.text),
+            ),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Esc / n cancel",
+        Style::default().fg(pal.muted),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.modal_bg))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn draw_bulk_restart_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    workspace_name: Option<&str>,
+    targets: &[BulkRestartTarget],
+    selected: usize,
+    pal: &MuxPalette,
+) {
+    let h = u16::try_from(targets.len().saturating_add(7)).unwrap_or(12);
+    let popup = centered_rect(area, 64, h.clamp(9, 18));
+    frame.render_widget(Clear, popup);
+    let heading = match workspace_name {
+        Some(ws) => format!(" Bulk Restart · {} ", clip_chars(ws, 28)),
+        None => " Bulk Restart Tabs ".to_owned(),
+    };
+    let block = modal_block(&heading, pal.border_focus, pal);
+    let mut lines = Vec::with_capacity(targets.len() + 3);
+    for (idx, target) in targets.iter().enumerate() {
+        let active = idx == selected;
+        let label = match target {
+            BulkRestartTarget::Driver { driver, count } => {
+                format!("All [{}] tabs ({count})", driver.badge())
+            }
+            BulkRestartTarget::Exited { count } => {
+                format!("All exited / errored tabs ({count})")
+            }
+            BulkRestartTarget::All { count } => format!("All tabs in scope ({count})"),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if active { "▎ " } else { "  " },
+                Style::default().fg(pal.accent),
+            ),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if active { pal.text } else { pal.subtext })
+                    .bg(if active { pal.active_bg } else { pal.modal_bg })
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "  ↑/↓ select · Enter/r resume · f fresh · Esc cancel",
+        Style::default().fg(pal.muted),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::default().bg(pal.modal_bg)),
+        popup,
+    );
+}
+
 fn draw_prompt_modal(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -666,9 +885,10 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
             "a session · t shell · n/c new · W space · 1-9 tab · [/] cycle",
         ),
         row(
-            "Ctrl+b r / x / d",
-            "Rename active session / Close session / Detach TUI",
+            "Ctrl+b r / R / x",
+            "Rename / Restart (--resume or group) / Close session",
         ),
+        row("Ctrl+b d", "Detach TUI (daemon and tabs stay alive)"),
         row(
             "Wheel / S-PgUp",
             "Scroll PTY app or local scrollback (End/Esc returns to live)",
@@ -688,8 +908,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
             "Quick default session / Shell / Pick session driver",
         ),
         row(
-            "W / r / p / x",
-            "New workspace / Rename / Send prompt / Close item",
+            "W / r / R / p / x",
+            "New space / Rename / Restart-resume / Prompt / Close",
         ),
         row(
             "h / l  or  1..9",

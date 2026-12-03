@@ -1,9 +1,12 @@
 //! Native zero-subprocess HTTP hook sink for `hrn-mux`.
 //!
-//! Automatically activates when all three environment variables `HRN_MUX_URL`, `HRN_TAB_ID`, and
-//! `HRN_TAB_TOKEN` are set and non-empty. Posts compact JSON lifecycle payloads directly over
-//! `hrn-edge-http` to `{HRN_MUX_URL}/v1/tabs/{HRN_TAB_ID}/hooks` with a short timeout and strict
-//! fail-open semantics so an unreachable or slow mux daemon never blocks agent execution.
+//! Automatically activates only for top-level `hrn` driver panes inside `hrn-mux`, when
+//! `HRN_MUX_NATIVE_HOOKS=1` (and `HRN_MUX_DRIVER=hrn` if set) alongside `HRN_MUX_URL`,
+//! `HRN_TAB_ID`, and `HRN_TAB_TOKEN` are set and non-empty. Child tools/subprocesses spawned by
+//! agents never inherit `HRN_MUX_NATIVE_HOOKS`, preventing nested `hrn exec` / MCP invocations from
+//! polluting the owning tab's `cli_session_id` or status. Posts compact JSON lifecycle payloads
+//! directly over `hrn-edge-http` to `{HRN_MUX_URL}/v1/tabs/{HRN_TAB_ID}/hooks` with a short timeout
+//! and strict fail-open semantics so an unreachable or slow mux daemon never blocks agent execution.
 
 use crate::decision::{Decision, interpret};
 use hrn_edge_http::HttpClient;
@@ -19,6 +22,11 @@ pub(crate) const ENV_MUX_URL: &str = "HRN_MUX_URL";
 pub(crate) const ENV_TAB_ID: &str = "HRN_TAB_ID";
 /// Environment variable carrying the bearer authentication token for this tab.
 pub(crate) const ENV_TAB_TOKEN: &str = "HRN_TAB_TOKEN";
+/// Explicit opt-in set ONLY on top-level `driver = hrn` panes (never on `agy`/`claude`/`codex`/
+/// `shell` panes, and stripped from child shell/tool subprocesses).
+pub(crate) const ENV_NATIVE_HOOKS: &str = "HRN_MUX_NATIVE_HOOKS";
+/// Driver name exported by `hrn-mux` for the owning pane (`hrn`, `claude`, `codex`, `agy`, `shell`).
+pub(crate) const ENV_MUX_DRIVER: &str = "HRN_MUX_DRIVER";
 /// Short wall-clock ceiling so a stalled mux daemon never delays tool execution noticeably.
 pub(crate) const DEFAULT_MUX_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -34,8 +42,8 @@ pub(crate) struct MuxSinkConfig {
 impl MuxSinkConfig {
     /// Load mux sink configuration from the current process environment.
     ///
-    /// Returns `None` unless `HRN_MUX_URL`, `HRN_TAB_ID`, and `HRN_TAB_TOKEN` are all present
-    /// and non-empty after trimming.
+    /// Returns `None` unless `HRN_MUX_NATIVE_HOOKS=1` (with `HRN_MUX_DRIVER=hrn` when present)
+    /// and `HRN_MUX_URL`, `HRN_TAB_ID`, and `HRN_TAB_TOKEN` are all present and non-empty.
     pub(crate) fn from_env() -> Option<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -46,6 +54,14 @@ impl MuxSinkConfig {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
+        if non_empty(ENV_NATIVE_HOOKS).as_deref() != Some("1") {
+            return None;
+        }
+        if let Some(driver) = non_empty(ENV_MUX_DRIVER)
+            && !driver.eq_ignore_ascii_case("hrn")
+        {
+            return None;
+        }
         Some(Self {
             base_url: non_empty(ENV_MUX_URL)?,
             tab_id: non_empty(ENV_TAB_ID)?,
@@ -247,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn mux_config_requires_all_three_non_empty_env_vars() {
+    fn mux_config_requires_native_opt_in_hrn_driver_and_credentials() {
         let lookup = |entries: &[(&str, &str)]| {
             let map: BTreeMap<String, String> = entries
                 .iter()
@@ -257,11 +273,34 @@ mod tests {
         };
         assert!(lookup(&[]).is_none());
         assert!(lookup(&[(ENV_MUX_URL, "http://127.0.0.1:9999")]).is_none());
+        // Missing HRN_MUX_NATIVE_HOOKS=1 must stay disabled (e.g. child `hrn exec` inside AGY tab).
+        assert!(
+            lookup(&[
+                (ENV_MUX_URL, "http://127.0.0.1:9999"),
+                (ENV_TAB_ID, "tab-1"),
+                (ENV_TAB_TOKEN, "tok-xyz"),
+                (ENV_MUX_DRIVER, "agy"),
+            ])
+            .is_none()
+        );
+        // Non-hrn driver must be rejected even if HRN_MUX_NATIVE_HOOKS=1 somehow leaked.
+        assert!(
+            lookup(&[
+                (ENV_MUX_URL, "http://127.0.0.1:9999"),
+                (ENV_TAB_ID, "tab-1"),
+                (ENV_TAB_TOKEN, "tok-xyz"),
+                (ENV_NATIVE_HOOKS, "1"),
+                (ENV_MUX_DRIVER, "agy"),
+            ])
+            .is_none()
+        );
         assert!(
             lookup(&[
                 (ENV_MUX_URL, "http://127.0.0.1:9999"),
                 (ENV_TAB_ID, "tab-1"),
                 (ENV_TAB_TOKEN, "   "),
+                (ENV_NATIVE_HOOKS, "1"),
+                (ENV_MUX_DRIVER, "hrn"),
             ])
             .is_none()
         );
@@ -269,6 +308,8 @@ mod tests {
             (ENV_MUX_URL, " http://127.0.0.1:9999/ "),
             (ENV_TAB_ID, "tab-1"),
             (ENV_TAB_TOKEN, "tok-xyz"),
+            (ENV_NATIVE_HOOKS, "1"),
+            (ENV_MUX_DRIVER, "hrn"),
         ])
         .expect("complete config");
         assert_eq!(cfg.endpoint(), "http://127.0.0.1:9999/v1/tabs/tab-1/hooks");

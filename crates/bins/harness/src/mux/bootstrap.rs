@@ -1,13 +1,16 @@
 //! Detached daemon auto-bootstrap, admin scope enforcement, and `hrn mux` CLI commands.
 
-use crate::cli::{MuxCommand, MuxConfigArgs, MuxWorkspaceCommand};
+use crate::cli::{
+    MuxCommand, MuxConfigArgs, MuxDirectorArgs, MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs,
+    MuxWorkspaceCommand,
+};
 use crate::sub_cmd::{is_leaf_subagent_env, parse_loopback_url_addr};
 use crate::term::out;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
-    MuxStartupView, SendPromptRequest, TabDto, TabRole, WaitTabsMode, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto,
+    MuxStartupView, RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
+    TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -118,6 +121,7 @@ fn spawn_detached_daemon(log_path: &Path) -> Result<()> {
         let mut cmd = Command::new(&exe);
         cmd.arg("daemon")
             .env("HRN_DAEMON_STARTUP_LOG", log_path)
+            .env_remove("HRN_MUX_NATIVE_HOOKS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
@@ -178,6 +182,7 @@ fn spawn_detached_daemon_windows(
         ])
         .env("HRN_DAEMON_EXE", exe)
         .env("HRN_DAEMON_STARTUP_LOG", log_path)
+        .env_remove("HRN_MUX_NATIVE_HOOKS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -214,6 +219,7 @@ fn try_spawn_direct_windows(
         let mut cmd = Command::new(exe);
         cmd.arg("daemon")
             .env("HRN_DAEMON_STARTUP_LOG", log_path)
+            .env_remove("HRN_MUX_NATIVE_HOOKS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -366,7 +372,7 @@ pub(crate) async fn run_mux_command(
                     Ok(())
                 }
             }
-            Some(cmd) => run_admin_subcommand(&client, cmd).await,
+            Some(cmd) => Box::pin(run_admin_subcommand(&client, cmd)).await,
         },
         MuxCliScope::Workspace {
             client,
@@ -374,10 +380,12 @@ pub(crate) async fn run_mux_command(
         } => match command {
             None => Err(HrnError::Auth(
                 "interactive `hrn` monitor requires host or Global Director scope; \
-                 Sub-directors use `hrn mux ls|new|send|screen|rename|close|prune`"
+                 Sub-directors use `hrn mux ls|new|send|wait|screen|rename|restart|close|prune`"
                     .to_owned(),
             )),
-            Some(cmd) => run_workspace_scoped_subcommand(&client, &workspace_id, cmd).await,
+            Some(cmd) => {
+                Box::pin(run_workspace_scoped_subcommand(&client, &workspace_id, cmd)).await
+            }
         },
     }
 }
@@ -431,75 +439,15 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             let tabs = client.list_tabs().await?;
             print_tabs(&tabs, json)?;
         }
-        MuxCommand::New {
-            driver_pos,
-            driver,
-            cwd,
-            workspace,
-            title,
-            model,
-            resume,
-            prompt,
-            notify,
-            no_notify,
-            json,
-        } => {
-            let observer = resolve_cli_notify_tab_id(notify, no_notify, true);
-            run_new_session_subcommand(
-                client,
-                driver.or(driver_pos),
-                cwd,
-                workspace,
-                title,
-                model,
-                resume,
-                prompt,
-                observer,
-                json,
-            )
-            .await?;
-        }
+        MuxCommand::New(args) => run_new_session_subcommand(client, *args).await?,
         MuxCommand::Rename { tab, title } => run_admin_rename_tab(client, &tab, title).await?,
-        MuxCommand::Director {
-            driver,
-            cwd,
-            model,
-            prompt,
-            json,
-        } => {
-            spawn_orchestrator_tab(
-                client,
-                TabRole::Director,
-                None,
-                cwd,
-                driver,
-                model,
-                prompt,
-                json,
-            )
-            .await?;
+        MuxCommand::Director(args) => {
+            Box::pin(spawn_orchestrator_tab(client, (*args).into())).await?;
         }
-        MuxCommand::Subdirector {
-            workspace,
-            cwd,
-            driver,
-            model,
-            prompt,
-            json,
-        } => {
-            spawn_orchestrator_tab(
-                client,
-                TabRole::Subdirector,
-                workspace,
-                cwd,
-                driver,
-                model,
-                prompt,
-                json,
-            )
-            .await?;
+        MuxCommand::Subdirector(args) => {
+            Box::pin(spawn_orchestrator_tab(client, (*args).into())).await?;
         }
-        MuxCommand::Config(args) => run_config_subcommand(client, *args).await?,
+        MuxCommand::Config(args) => Box::pin(run_config_subcommand(client, *args)).await?,
         MuxCommand::Send {
             tab,
             prompt,
@@ -515,6 +463,9 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
         } => run_wait_subcommand(client, None, tabs, any, on.as_deref(), timeout, json).await?,
         MuxCommand::Screen { tab, ansi } => print_tab_screen(client, None, &tab, ansi).await?,
         MuxCommand::Close { tab } => run_admin_close_tab(client, &tab).await?,
+        MuxCommand::Restart(args) => {
+            Box::pin(run_restart_subcommand(client, None, *args)).await?;
+        }
         MuxCommand::Prune { json } => {
             let res = client.prune_tabs().await?;
             print_pruned_tabs(&res.pruned_tab_ids, json)?;
@@ -546,23 +497,9 @@ async fn resolve_admin_tab(client: &IpcClient, selector: &str) -> Result<TabDto>
     resolve_tab_target(&tabs, selector).cloned()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors CLI arguments for `hrn mux new`"
-)]
-async fn run_new_session_subcommand(
-    client: &IpcClient,
-    driver: Option<String>,
-    cwd: Option<PathBuf>,
-    workspace: Option<String>,
-    title: Option<String>,
-    model: Option<String>,
-    resume_session_id: Option<String>,
-    prompt: Option<String>,
-    notify_tab_id: Option<String>,
-    json: bool,
-) -> Result<()> {
-    let resolved_driver = match driver {
+async fn run_new_session_subcommand(client: &IpcClient, args: MuxNewArgs) -> Result<()> {
+    let observer = resolve_cli_notify_tab_id(args.notify, args.no_notify, true);
+    let resolved_driver = match args.driver.or(args.driver_pos) {
         Some(d) => d,
         None => client.get_mux_config().await.map_or_else(
             |_| "hrn".to_owned(),
@@ -573,18 +510,19 @@ async fn run_new_session_subcommand(
         client,
         SpawnTabArgs {
             driver_raw: &resolved_driver,
-            cwd,
-            workspace,
-            title,
-            model,
-            resume_session_id,
-            initial_prompt: prompt,
-            notify_tab_id,
+            cwd: args.cwd,
+            workspace: args.workspace,
+            title: args.title,
+            model: args.model,
+            resume_session_id: args.resume,
+            fresh: false,
+            initial_prompt: args.prompt,
+            notify_tab_id: observer,
             role: TabRole::Session,
         },
     )
     .await?;
-    print_tab_created(&tab, json)
+    print_tab_created(&tab, args.json)
 }
 
 async fn run_send_subcommand(
@@ -622,35 +560,27 @@ async fn run_send_subcommand(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors CLI arguments for workspace-scoped `hrn mux new`"
-)]
 async fn run_ws_new_session_subcommand(
     client: &IpcClient,
     workspace_id: &str,
-    driver: Option<String>,
-    cwd: Option<PathBuf>,
-    workspace: Option<String>,
-    title: Option<String>,
-    model: Option<String>,
-    resume_session_id: Option<String>,
-    prompt: Option<String>,
-    notify: bool,
-    no_notify: bool,
-    json: bool,
+    args: MuxNewArgs,
 ) -> Result<()> {
-    if let Some(target_ws) = workspace.as_deref().filter(|s| !s.trim().is_empty())
+    if let Some(target_ws) = args.workspace.as_deref().filter(|s| !s.trim().is_empty())
         && target_ws != workspace_id
     {
         return Err(HrnError::Auth(format!(
             "Sub-director for `{workspace_id}` cannot spawn sessions in `{target_ws}`"
         )));
     }
-    let driver_raw = driver.unwrap_or_else(|| "hrn".to_owned());
+    let driver_raw = args
+        .driver
+        .or(args.driver_pos)
+        .unwrap_or_else(|| "hrn".to_owned());
     let driver: AgentDriverKind = driver_raw.parse().map_err(HrnError::Config)?;
-    let dir = cwd.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
-    let notify_tab_id = resolve_cli_notify_tab_id(notify, no_notify, false);
+    let dir = args
+        .cwd
+        .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let notify_tab_id = resolve_cli_notify_tab_id(args.notify, args.no_notify, false);
     let tab = client
         .ws_create_tab(
             workspace_id,
@@ -658,19 +588,20 @@ async fn run_ws_new_session_subcommand(
                 driver,
                 cwd: dir,
                 workspace_id: Some(workspace_id.to_owned()),
-                title,
-                model,
-                initial_prompt: prompt,
+                title: args.title,
+                model: args.model,
+                initial_prompt: args.prompt,
                 is_conductor: false,
                 role: TabRole::Session,
                 cols: None,
                 rows: None,
                 notify_tab_id,
-                resume_session_id,
+                resume_session_id: args.resume,
+                fresh: false,
             },
         )
         .await?;
-    print_tab_created(&tab, json)
+    print_tab_created(&tab, args.json)
 }
 
 async fn run_workspace_scoped_subcommand(
@@ -683,35 +614,7 @@ async fn run_workspace_scoped_subcommand(
             let tabs = client.ws_list_tabs(workspace_id).await?;
             print_tabs(&tabs, json)?;
         }
-        MuxCommand::New {
-            driver_pos,
-            driver,
-            cwd,
-            workspace,
-            title,
-            model,
-            resume,
-            prompt,
-            notify,
-            no_notify,
-            json,
-        } => {
-            run_ws_new_session_subcommand(
-                client,
-                workspace_id,
-                driver.or(driver_pos),
-                cwd,
-                workspace,
-                title,
-                model,
-                resume,
-                prompt,
-                notify,
-                no_notify,
-                json,
-            )
-            .await?;
-        }
+        MuxCommand::New(args) => run_ws_new_session_subcommand(client, workspace_id, *args).await?,
         MuxCommand::Rename { tab, title } => {
             let tabs = client.ws_list_tabs(workspace_id).await?;
             let resolved = resolve_tab_target(&tabs, &tab)?;
@@ -759,18 +662,21 @@ async fn run_workspace_scoped_subcommand(
             client.ws_close_tab(workspace_id, &resolved.id).await?;
             out(&format!("closed #{} ({})\n", resolved.index, resolved.id));
         }
+        MuxCommand::Restart(args) => {
+            Box::pin(run_restart_subcommand(client, Some(workspace_id), *args)).await?;
+        }
         MuxCommand::Prune { json } => {
             let res = client.ws_prune_tabs(workspace_id).await?;
             print_pruned_tabs(&res.pruned_tab_ids, json)?;
         }
         MuxCommand::Ws { .. }
-        | MuxCommand::Director { .. }
-        | MuxCommand::Subdirector { .. }
+        | MuxCommand::Director(_)
+        | MuxCommand::Subdirector(_)
         | MuxCommand::Config(_)
         | MuxCommand::Stop => {
             return Err(HrnError::Auth(format!(
                 "Sub-director for `{workspace_id}` is restricted to sessions inside its workspace \
-                 (`ls`, `new`, `send`, `wait`, `screen`, `rename`, `close`, `prune`)"
+                 (`ls`, `new`, `send`, `wait`, `screen`, `rename`, `restart`, `close`, `prune`)"
             )));
         }
     }
@@ -1130,6 +1036,128 @@ async fn run_workspace_subcommand(client: &IpcClient, cmd: MuxWorkspaceCommand) 
     Ok(())
 }
 
+async fn run_restart_subcommand(
+    client: &IpcClient,
+    scope_workspace: Option<&str>,
+    args: MuxRestartArgs,
+) -> Result<()> {
+    let parsed_driver = match args.driver.as_deref() {
+        Some(raw) => Some(raw.parse::<AgentDriverKind>().map_err(HrnError::Config)?),
+        None => None,
+    };
+    if let Some(selector) = args.tab.as_deref() {
+        let resolved = match scope_workspace {
+            Some(ws) => {
+                let tabs = client.ws_list_tabs(ws).await?;
+                resolve_tab_target(&tabs, selector)?.clone()
+            }
+            None => resolve_admin_tab(client, selector).await?,
+        };
+        let req = RestartTabRequest {
+            fresh: args.fresh,
+            resume_session_id: args.resume,
+            driver: parsed_driver,
+            model: args.model,
+            cols: None,
+            rows: None,
+        };
+        let restarted = match scope_workspace {
+            Some(ws) => client.ws_restart_tab(ws, &resolved.id, &req).await?,
+            None => client.restart_tab(&resolved.id, &req).await?,
+        };
+        return print_tab_restarted(&restarted, args.json);
+    }
+
+    if parsed_driver.is_none() && args.workspace.is_none() && !args.exited && !args.all {
+        return Err(HrnError::Config(
+            "specify a target tab or one of `--driver`, `--workspace`, `--exited`, `--all`"
+                .to_owned(),
+        ));
+    }
+    let workspace_id = match (scope_workspace, args.workspace.as_deref()) {
+        (Some(scope_ws), Some(req_ws)) => {
+            if req_ws.trim() != scope_ws {
+                return Err(HrnError::Auth(format!(
+                    "Sub-director for `{scope_ws}` cannot restart tabs in `{req_ws}`"
+                )));
+            }
+            Some(scope_ws.to_owned())
+        }
+        (Some(scope_ws), None) => Some(scope_ws.to_owned()),
+        (None, Some(selector)) => {
+            let workspaces = client.list_workspaces().await?;
+            Some(resolve_workspace_target(&workspaces, selector)?.id.clone())
+        }
+        (None, None) => None,
+    };
+    let req = RestartTabsRequest {
+        tab_ids: Vec::new(),
+        driver: parsed_driver,
+        workspace_id,
+        only_exited: args.exited,
+        fresh: args.fresh,
+    };
+    let resp = match scope_workspace {
+        Some(ws) => client.ws_restart_tabs(ws, &req).await?,
+        None => client.restart_tabs(&req).await?,
+    };
+    print_restart_tabs_response(&resp, args.json)
+}
+
+fn print_tab_restarted(tab: &TabDto, json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(tab)?));
+        return Ok(());
+    }
+    let mode = if tab.cli_session_id.is_some() {
+        "resumed"
+    } else {
+        "fresh"
+    };
+    out(&format!(
+        "restarted #{} ({}) [{}] ({mode}) in {}\n",
+        tab.index,
+        tab.id,
+        tab.driver.badge(),
+        tab.cwd
+    ));
+    Ok(())
+}
+
+fn print_restart_tabs_response(resp: &RestartTabsResponse, json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(resp)?));
+        return Ok(());
+    }
+    if resp.restarted.is_empty() && resp.failed.is_empty() {
+        out("(no matching tabs to restart)\n");
+        return Ok(());
+    }
+    out(&format!(
+        "restarted {} tab(s) (failed: {})\n",
+        resp.restarted.len(),
+        resp.failed.len()
+    ));
+    for tab in &resp.restarted {
+        let mode = if tab.cli_session_id.is_some() {
+            "resumed"
+        } else {
+            "fresh"
+        };
+        out(&format!(
+            "  #{}\t{}\t{}\t{}\t({mode})\n",
+            tab.index,
+            tab.id,
+            tab.driver.badge(),
+            tab.title
+        ));
+    }
+    for fail in &resp.failed {
+        out(&format!("  FAILED\t{}\t{}\n", fail.tab_id, fail.error));
+    }
+    Ok(())
+}
+
 struct SpawnTabArgs<'a> {
     driver_raw: &'a str,
     cwd: Option<PathBuf>,
@@ -1137,49 +1165,230 @@ struct SpawnTabArgs<'a> {
     title: Option<String>,
     model: Option<String>,
     resume_session_id: Option<String>,
+    fresh: bool,
     initial_prompt: Option<String>,
     notify_tab_id: Option<String>,
     role: TabRole,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI command forwarding for Director and Subdirector launch"
-)]
-async fn spawn_orchestrator_tab(
-    client: &IpcClient,
+struct OrchestratorLaunchArgs {
     role: TabRole,
     workspace: Option<String>,
     cwd: Option<PathBuf>,
     driver: Option<String>,
     model: Option<String>,
+    resume: Option<String>,
+    fresh: bool,
+    restart: bool,
     prompt: Option<String>,
     json: bool,
-) -> Result<()> {
-    let cfg = client.get_mux_config().await.unwrap_or_default();
-    let (default_cfg, title) = match role {
-        TabRole::Director => (&cfg.director, "Director"),
-        TabRole::Subdirector => (&cfg.subdirector, "Sub-director"),
-        TabRole::Session => (&cfg.subdirector, "Session"),
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+async fn wait_for_restarted_tab_idle(client: &IpcClient, tab_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match client.get_tab(tab_id).await {
+            Ok(tab)
+                if matches!(
+                    tab.status,
+                    TabStatus::Idle | TabStatus::Exited | TabStatus::Error
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return;
+            }
+            Err(_) => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+        }
+    }
+}
+
+impl From<MuxDirectorArgs> for OrchestratorLaunchArgs {
+    fn from(args: MuxDirectorArgs) -> Self {
+        Self {
+            role: TabRole::Director,
+            workspace: None,
+            cwd: args.cwd,
+            driver: args.driver,
+            model: args.model,
+            resume: args.resume,
+            fresh: args.fresh,
+            restart: args.restart,
+            prompt: args.prompt,
+            json: args.json,
+        }
+    }
+}
+
+impl From<MuxSubdirectorArgs> for OrchestratorLaunchArgs {
+    fn from(args: MuxSubdirectorArgs) -> Self {
+        Self {
+            role: TabRole::Subdirector,
+            workspace: args.workspace,
+            cwd: args.cwd,
+            driver: args.driver,
+            model: args.model,
+            resume: args.resume,
+            fresh: args.fresh,
+            restart: args.restart,
+            prompt: args.prompt,
+            json: args.json,
+        }
+    }
+}
+
+async fn resolve_subdirector_workspace(
+    client: &IpcClient,
+    workspace_selector: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Option<WorkspaceDto>> {
+    let workspaces = client.list_workspaces().await.unwrap_or_default();
+    if let Some(sel) = workspace_selector {
+        return Ok(Some(resolve_workspace_target(&workspaces, sel)?.clone()));
+    }
+    let probe_dir = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let probe_key = normalize_path_key(&probe_dir);
+    Ok(workspaces
+        .iter()
+        .find(|w| normalize_path_key(Path::new(&w.cwd)) == probe_key)
+        .cloned())
+}
+
+async fn try_restart_existing_orchestrator(
+    client: &IpcClient,
+    args: &OrchestratorLaunchArgs,
+    matched_ws: Option<&WorkspaceDto>,
+    explicit_driver: Option<AgentDriverKind>,
+) -> Result<Option<TabDto>> {
+    if !(args.restart || args.resume.is_some() || args.fresh) {
+        return Ok(None);
+    }
+    let tabs = client.list_tabs().await.unwrap_or_default();
+    let existing = match args.role {
+        TabRole::Director => tabs
+            .iter()
+            .find(|t| t.effective_role() == TabRole::Director),
+        TabRole::Subdirector => matched_ws.and_then(|ws| {
+            tabs.iter().find(|t| {
+                t.effective_role() == TabRole::Subdirector
+                    && t.workspace_id.as_deref() == Some(ws.id.as_str())
+            })
+        }),
+        TabRole::Session => None,
     };
-    let resolved_driver = driver.unwrap_or_else(|| default_cfg.driver.as_str().to_owned());
-    let resolved_model = model.or_else(|| default_cfg.model.clone());
+    let Some(tab) = existing else {
+        return Ok(None);
+    };
+    let restarted = client
+        .restart_tab(
+            &tab.id,
+            &RestartTabRequest {
+                fresh: args.fresh,
+                resume_session_id: args.resume.clone(),
+                driver: explicit_driver,
+                model: args.model.clone(),
+                cols: None,
+                rows: None,
+            },
+        )
+        .await?;
+    if let Some(prompt) = args
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        wait_for_restarted_tab_idle(client, &restarted.id).await;
+        let _ = client
+            .send_tab_prompt(&restarted.id, prompt.to_owned())
+            .await;
+    }
+    Ok(Some(restarted))
+}
+
+async fn spawn_orchestrator_tab(client: &IpcClient, args: OrchestratorLaunchArgs) -> Result<()> {
+    let cfg = client.get_mux_config().await.unwrap_or_default();
+    let matched_ws = if args.role == TabRole::Subdirector {
+        resolve_subdirector_workspace(client, args.workspace.as_deref(), args.cwd.as_deref())
+            .await?
+    } else {
+        None
+    };
+    let explicit_driver = match args.driver.as_deref() {
+        Some(raw) => Some(raw.parse::<AgentDriverKind>().map_err(HrnError::Config)?),
+        None => None,
+    };
+    if let Some(restarted) =
+        try_restart_existing_orchestrator(client, &args, matched_ws.as_ref(), explicit_driver)
+            .await?
+    {
+        return print_tab_restarted(&restarted, args.json);
+    }
+
+    let explicit_model = args.model;
+    let (resolved_driver, resolved_model, title) = match args.role {
+        TabRole::Director => (
+            explicit_driver.unwrap_or(cfg.director.driver),
+            explicit_model.or_else(|| cfg.director.model.clone()),
+            "Director",
+        ),
+        TabRole::Subdirector => {
+            let ws_cfg = matched_ws.as_ref().and_then(|ws| {
+                let ws_key = normalize_path_key(Path::new(&ws.cwd));
+                cfg.workspaces
+                    .iter()
+                    .find(|s| normalize_path_key(Path::new(&s.cwd)) == ws_key)
+            });
+            let drv = explicit_driver
+                .or_else(|| ws_cfg.and_then(|s| s.subdirector_driver))
+                .unwrap_or(cfg.subdirector.driver);
+            let mdl = explicit_model
+                .or_else(|| ws_cfg.and_then(|s| s.subdirector_model.clone()))
+                .or_else(|| cfg.subdirector.model.clone());
+            (drv, mdl, "Sub-director")
+        }
+        TabRole::Session => (
+            explicit_driver.unwrap_or(cfg.default_session_driver),
+            explicit_model,
+            "Session",
+        ),
+    };
     let tab = spawn_tab(
         client,
         SpawnTabArgs {
-            driver_raw: &resolved_driver,
-            cwd,
-            workspace,
+            driver_raw: resolved_driver.as_str(),
+            cwd: args.cwd,
+            workspace: matched_ws.map(|w| w.id).or(args.workspace),
             title: Some(title.to_owned()),
             model: resolved_model,
-            resume_session_id: None,
-            initial_prompt: prompt,
+            resume_session_id: args.resume,
+            fresh: args.fresh,
+            initial_prompt: args.prompt,
             notify_tab_id: None,
-            role,
+            role: args.role,
         },
     )
     .await?;
-    print_tab_created(&tab, json)
+    print_tab_created(&tab, args.json)
 }
 
 async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto> {
@@ -1209,6 +1418,7 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             rows: None,
             notify_tab_id: args.notify_tab_id,
             resume_session_id: args.resume_session_id,
+            fresh: args.fresh,
         })
         .await
 }

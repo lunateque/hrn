@@ -455,6 +455,68 @@ pub struct PruneTabsResponse {
     pub pruned_tab_ids: Vec<String>,
 }
 
+/// Request body for `POST /v1/mux/tabs/{id}/restart` and `POST /v1/ws/{ws_id}/tabs/{id}/restart`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RestartTabRequest {
+    /// Start a clean session instead of resuming the previous `cli_session_id`.
+    #[serde(default)]
+    pub fresh: bool,
+    /// Optional explicit native driver session/conversation ID to resume instead of the tab's saved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session_id: Option<String>,
+    /// Optional driver override when restarting the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<AgentDriverKind>,
+    /// Optional model override when restarting the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional new terminal width in columns (defaults to the tab's previous width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Optional new terminal height in rows (defaults to the tab's previous height).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// Request body for `POST /v1/mux/tabs/restart` and `POST /v1/ws/{ws_id}/tabs/restart`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RestartTabsRequest {
+    /// Explicit tab IDs to restart (empty = match all eligible tabs matching the filters below).
+    #[serde(default)]
+    pub tab_ids: Vec<String>,
+    /// Optional driver filter (e.g. restart all `agy` tabs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<AgentDriverKind>,
+    /// Optional workspace filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Restart only tabs currently in `Exited` or `Error` state.
+    #[serde(default)]
+    pub only_exited: bool,
+    /// Start fresh sessions instead of resuming each tab's saved `cli_session_id`.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// Single failure entry returned by bulk `restart_tabs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartTabFailure {
+    /// Identifier of the tab that failed to restart.
+    pub tab_id: String,
+    /// Human-readable error message.
+    pub error: String,
+}
+
+/// Response body for `POST /v1/mux/tabs/restart` and `POST /v1/ws/{ws_id}/tabs/restart`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartTabsResponse {
+    /// Tabs restarted successfully (ordered by tab `index`).
+    pub restarted: Vec<TabDto>,
+    /// Tabs that failed to restart.
+    #[serde(default)]
+    pub failed: Vec<RestartTabFailure>,
+}
+
 /// Condition evaluated by `POST /v1/mux/tabs/wait` and `POST /v1/ws/{ws_id}/tabs/wait`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -747,6 +809,9 @@ pub struct CreateTabRequest {
     /// Optional native driver session/conversation ID to resume (`--resume` / `codex resume`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_session_id: Option<String>,
+    /// Start a clean session instead of auto-resuming saved Director/Sub-director history.
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 impl CreateTabRequest {
@@ -1069,6 +1134,23 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>>;
     /// Gracefully close `tab_id`, terminate its `ProcessJob`, and clean up ephemeral resources.
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>>;
+    /// Restart `tab_id` in place (preserving its ID, index, title, role, and workspace), resuming
+    /// its saved CLI session by default unless `req.fresh` is set.
+    fn restart_tab(&self, _tab_id: String, _req: RestartTabRequest) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "tab restart is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Restart multiple tabs matching `req` in place.
+    fn restart_tabs(&self, _req: RestartTabsRequest) -> BoxFuture<Result<RestartTabsResponse>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "bulk tab restart is not supported by this backend".to_owned(),
+            ))
+        })
+    }
     /// Prune exited/errored non-orchestrator tabs across the daemon.
     fn prune_tabs(&self) -> BoxFuture<Result<PruneTabsResponse>> {
         Box::pin(async { Ok(PruneTabsResponse::default()) })
@@ -1208,6 +1290,31 @@ pub trait MuxBackend: Send + Sync + 'static {
     }
     /// Close a tab strictly belonging to `workspace_id`.
     fn close_workspace_tab(&self, _workspace_id: String, _tab_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Restart a tab strictly belonging to `workspace_id`.
+    fn restart_workspace_tab(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _req: RestartTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped routes are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Restart matching L1 tabs strictly belonging to `workspace_id`.
+    fn restart_workspace_tabs(
+        &self,
+        _workspace_id: String,
+        _req: RestartTabsRequest,
+    ) -> BoxFuture<Result<RestartTabsResponse>> {
         Box::pin(async {
             Err(hrn_kernel::HrnError::Auth(
                 "workspace-scoped routes are not supported by this backend".to_owned(),

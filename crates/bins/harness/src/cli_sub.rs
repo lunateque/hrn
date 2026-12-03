@@ -268,42 +268,7 @@ pub(crate) enum MuxCommand {
         json: bool,
     },
     /// Spawn a new top-level tab (`claude`, `codex`, `agy`, `hrn`, or `shell`).
-    New {
-        /// Optional positional driver alias (`claude`, `codex`, `agy`, `hrn`, `shell`).
-        #[arg(value_name = "DRIVER")]
-        driver_pos: Option<String>,
-        /// Driver (`claude`, `codex`, `agy`, `hrn`, `shell`).
-        #[arg(long)]
-        driver: Option<String>,
-        /// Working directory for the tab (default: workspace dir or current directory).
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Target workspace id, index, or name (default: match/create by `cwd`).
-        #[arg(long, value_name = "WS")]
-        workspace: Option<String>,
-        /// Optional tab title.
-        #[arg(long)]
-        title: Option<String>,
-        /// Optional model alias or override passed to the agent CLI.
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional native CLI session/conversation ID to resume (`--resume` / `codex resume`).
-        #[arg(long, value_name = "SESSION_ID")]
-        resume: Option<String>,
-        /// Optional initial prompt submitted once the tab is ready.
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Wake the calling Director/Sub-director automatically when this session finishes or exits
-        /// (enabled by default when invoked from a Director or Sub-director).
-        #[arg(long, conflicts_with = "no_notify")]
-        notify: bool,
-        /// Do not register an automatic wakeup notification on the calling orchestrator.
-        #[arg(long, conflicts_with = "notify")]
-        no_notify: bool,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    New(Box<MuxNewArgs>),
     /// Rename an existing tab (`1`, `tab_1`, or title).
     Rename {
         /// Tab index, id, `conductor`, or unique prefix.
@@ -356,57 +321,165 @@ pub(crate) enum MuxCommand {
         /// Tab index, id, `conductor`, or unique prefix.
         tab: String,
     },
+    /// Restart one tab or a filtered group of tabs in place (resumes saved CLI sessions by default).
+    Restart(Box<MuxRestartArgs>),
     /// Close all exited or errored non-orchestrator sessions in scope.
     Prune {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Spawn or attach the L3 Global Director (Tab `#0`, `HRN_HUB_ADMIN=1`, all workspaces).
+    /// Spawn, resume, or restart the L3 Global Director (Tab `#0`, `HRN_HUB_ADMIN=1`, all workspaces).
     #[command(visible_alias = "conductor")]
-    Director {
-        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.director].driver`.
-        #[arg(long)]
-        driver: Option<String>,
-        /// Working directory for the Global Director (default: current directory).
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Optional model alias or override (defaults to `[mux.director].model`).
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional initial prompt for the Director.
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Spawn or return a workspace-scoped L2 Sub-director (`HRN_WS_TOKEN`, isolated to one workspace).
+    Director(Box<MuxDirectorArgs>),
+    /// Spawn, resume, or restart a workspace-scoped L2 Sub-director (`HRN_WS_TOKEN`, isolated to one workspace).
     #[command(visible_aliases = ["sub-director", "sd"])]
-    Subdirector {
-        /// Target workspace id, index, or name (default: match/create by `--cwd` or current dir).
-        #[arg(long, value_name = "WS")]
-        workspace: Option<String>,
-        /// Working directory if creating/matching a workspace (default: workspace dir or cwd).
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.subdirector].driver`.
-        #[arg(long)]
-        driver: Option<String>,
-        /// Optional model alias or override (defaults to `[mux.subdirector].model`).
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional initial prompt for the Sub-director.
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Subdirector(Box<MuxSubdirectorArgs>),
     /// Inspect or update the persistent `[mux]` daemon configuration.
     Config(Box<MuxConfigArgs>),
     /// Gracefully shut down the local `hrn` daemon and all active tabs.
     Stop,
+}
+
+/// Arguments of `hrn mux new`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxNewArgs {
+    /// Optional positional driver alias (`claude`, `codex`, `agy`, `hrn`, `shell`).
+    #[arg(value_name = "DRIVER")]
+    pub(crate) driver_pos: Option<String>,
+    /// Driver (`claude`, `codex`, `agy`, `hrn`, `shell`).
+    #[arg(long)]
+    pub(crate) driver: Option<String>,
+    /// Working directory for the tab (default: workspace dir or current directory).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<PathBuf>,
+    /// Target workspace id, index, or name (default: match/create by `cwd`).
+    #[arg(long, value_name = "WS")]
+    pub(crate) workspace: Option<String>,
+    /// Optional tab title.
+    #[arg(long)]
+    pub(crate) title: Option<String>,
+    /// Optional model alias or override passed to the agent CLI.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Optional native CLI session/conversation ID to resume (`--resume` / `codex resume`).
+    #[arg(long, value_name = "SESSION_ID")]
+    pub(crate) resume: Option<String>,
+    /// Optional initial prompt submitted once the tab is ready.
+    #[arg(long)]
+    pub(crate) prompt: Option<String>,
+    /// Wake the calling Director/Sub-director automatically when this session finishes or exits
+    /// (enabled by default when invoked from a Director or Sub-director).
+    #[arg(long, conflicts_with = "no_notify")]
+    pub(crate) notify: bool,
+    /// Do not register an automatic wakeup notification on the calling orchestrator.
+    #[arg(long, conflicts_with = "notify")]
+    pub(crate) no_notify: bool,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// Arguments of `hrn mux restart`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MuxRestartArgs mirrors independent CLI filter/output flags"
+)]
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxRestartArgs {
+    /// Target tab selector (`0`, `#0`, `director`, `subdirector`, `1`, `tab_1`, or title).
+    #[arg(value_name = "TAB")]
+    pub(crate) tab: Option<String>,
+    /// Filter by driver in bulk mode, or override the driver when restarting a single `TAB`.
+    #[arg(long)]
+    pub(crate) driver: Option<String>,
+    /// Filter by workspace id, index, or name (bulk mode).
+    #[arg(long, value_name = "WS", conflicts_with = "tab")]
+    pub(crate) workspace: Option<String>,
+    /// Restart only tabs currently in `Exited` or `Error` state (bulk mode).
+    #[arg(long, conflicts_with = "tab")]
+    pub(crate) exited: bool,
+    /// Restart all eligible tabs in scope (bulk mode).
+    #[arg(long, conflicts_with = "tab")]
+    pub(crate) all: bool,
+    /// Start a clean session instead of resuming the saved `cli_session_id`.
+    #[arg(long, conflicts_with = "resume")]
+    pub(crate) fresh: bool,
+    /// Explicit native CLI session/conversation ID to resume (single-tab mode).
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        requires = "tab",
+        conflicts_with = "fresh"
+    )]
+    pub(crate) resume: Option<String>,
+    /// Optional model alias or override (single-tab mode).
+    #[arg(long, requires = "tab")]
+    pub(crate) model: Option<String>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// Arguments of `hrn mux director`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxDirectorArgs {
+    /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.director].driver`.
+    #[arg(long)]
+    pub(crate) driver: Option<String>,
+    /// Working directory for the Global Director (default: last Director cwd or current directory).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<PathBuf>,
+    /// Optional model alias or override (defaults to `[mux.director].model`).
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Explicit native CLI session/conversation ID to resume.
+    #[arg(long, value_name = "SESSION_ID", conflicts_with = "fresh")]
+    pub(crate) resume: Option<String>,
+    /// Start a fresh Director session instead of auto-resuming the last saved one.
+    #[arg(long, conflicts_with = "resume")]
+    pub(crate) fresh: bool,
+    /// Force an in-place restart even if the Director is already running.
+    #[arg(long)]
+    pub(crate) restart: bool,
+    /// Optional initial prompt for the Director.
+    #[arg(long)]
+    pub(crate) prompt: Option<String>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// Arguments of `hrn mux subdirector`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxSubdirectorArgs {
+    /// Target workspace id, index, or name (default: match/create by `--cwd` or current dir).
+    #[arg(long, value_name = "WS")]
+    pub(crate) workspace: Option<String>,
+    /// Working directory if creating/matching a workspace (default: workspace dir or cwd).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<PathBuf>,
+    /// Agent driver override (`hrn`, `claude`, `codex`, `agy`); defaults to `[mux.subdirector].driver`.
+    #[arg(long)]
+    pub(crate) driver: Option<String>,
+    /// Optional model alias or override (defaults to `[mux.subdirector].model`).
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Explicit native CLI session/conversation ID to resume.
+    #[arg(long, value_name = "SESSION_ID", conflicts_with = "fresh")]
+    pub(crate) resume: Option<String>,
+    /// Start a fresh Sub-director session instead of auto-resuming the last saved one.
+    #[arg(long, conflicts_with = "resume")]
+    pub(crate) fresh: bool,
+    /// Force an in-place restart even if the Sub-director is already running.
+    #[arg(long)]
+    pub(crate) restart: bool,
+    /// Optional initial prompt for the Sub-director.
+    #[arg(long)]
+    pub(crate) prompt: Option<String>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Arguments of `hrn mux config`.

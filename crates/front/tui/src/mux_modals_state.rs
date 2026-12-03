@@ -3,7 +3,7 @@
 
 use hrn_edge_ipc::{
     AgentDriverKind, DriverAvailabilityDto, MuxConfigDto, MuxStartupView, RoleAgentConfigDto,
-    SavedWorkspaceDto,
+    SavedWorkspaceDto, TabRole,
 };
 
 /// Target object being renamed in the inline Rename modal.
@@ -19,6 +19,20 @@ pub(crate) enum RenameTarget {
     },
 }
 
+/// Target filter choice inside the Bulk Restart modal (`R` on Monitor or Workspace).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BulkRestartTarget {
+    /// Restart all tabs running `driver` within scope.
+    Driver {
+        driver: AgentDriverKind,
+        count: usize,
+    },
+    /// Restart only exited or errored tabs within scope.
+    Exited { count: usize },
+    /// Restart every tab within scope.
+    All { count: usize },
+}
+
 /// Interactive overlay modal displayed on top of the main viewport.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MuxModal {
@@ -32,6 +46,28 @@ pub(crate) enum MuxModal {
     Rename { target: RenameTarget, text: String },
     /// Send a prompt via the driver's verified submit path (`p`).
     Prompt { tab_id: String, text: String },
+    /// Confirm closing a live agent tab (`x` / `Ctrl+b x`).
+    ConfirmCloseTab {
+        tab_id: String,
+        title: String,
+        role: TabRole,
+        driver: AgentDriverKind,
+    },
+    /// Choose how to restart a live tab or its driver group (`R` / `Ctrl+b R`).
+    RestartTab {
+        tab_id: String,
+        title: String,
+        role: TabRole,
+        driver: AgentDriverKind,
+        same_driver_count: usize,
+    },
+    /// Choose a driver group or exited tabs to bulk-restart (`R` on Monitor or Workspace).
+    BulkRestart {
+        workspace_id: Option<String>,
+        workspace_name: Option<String>,
+        targets: Vec<BulkRestartTarget>,
+        selected: usize,
+    },
     /// Confirm closing a workspace and all of its sessions (`x` on a workspace).
     ConfirmCloseWorkspace {
         workspace_id: String,

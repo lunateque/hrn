@@ -116,7 +116,8 @@ impl Live {
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .env_remove("HRN_MUX_NATIVE_HOOKS");
             for (k, v) in shell_env() {
                 cmd.env(k, v);
             }
