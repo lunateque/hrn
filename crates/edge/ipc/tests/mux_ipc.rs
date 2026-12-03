@@ -909,6 +909,7 @@ async fn workspace_token_enforces_subdirector_isolation() {
                 initial_prompt: None,
                 notify_tab_id: None,
                 resume_session_id: None,
+                fresh: false,
             },
         )
         .await
@@ -1005,6 +1006,7 @@ async fn assert_ws1_isolation_denials(ws1: &IpcClient) {
                 initial_prompt: None,
                 notify_tab_id: None,
                 resume_session_id: None,
+                fresh: false,
             },
         )
         .await,

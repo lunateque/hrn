@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const PERSISTED_MUX_SCHEMA_VERSION: u32 = 1;
 /// Filename inside the daemon `data_dir` storing persisted mux tabs.
 pub(crate) const MUX_SESSIONS_FILENAME: &str = "mux-sessions.json";
+/// Maximum number of recently closed L1 sessions retained for history/recovery.
+pub(crate) const MAX_RECENT_CLOSED_SESSIONS: usize = 20;
 
 const fn default_cols() -> u16 {
     120
@@ -24,7 +26,8 @@ const fn default_rows() -> u16 {
     36
 }
 
-/// Persisted snapshot of open `hrn-mux` tabs stored in `<data_dir>/mux-sessions.json`.
+/// Persisted snapshot of `hrn-mux` tabs and orchestrator/session history stored in
+/// `<data_dir>/mux-sessions.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedMuxState {
     /// Schema version (`PERSISTED_MUX_SCHEMA_VERSION`).
@@ -36,6 +39,18 @@ pub(crate) struct PersistedMuxState {
     /// Ordered list of live tabs to restore on daemon boot (sorted by tab index).
     #[serde(default)]
     pub(crate) tabs: Vec<PersistedTabRecord>,
+    /// Last known Global Director (`#0`) snapshot — preserved across exit and close so
+    /// re-launching the Director can resume its conversation and original `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_director: Option<PersistedTabRecord>,
+    /// Last known Sub-director snapshot per workspace (`workspace_cwd`) — preserved across exit
+    /// and close so re-launching a workspace Sub-director resumes its conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) last_subdirectors: Vec<PersistedTabRecord>,
+    /// Bounded ring of recently closed L1 sessions with recoverable native session IDs
+    /// (newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recent_closed: Vec<PersistedTabRecord>,
 }
 
 const fn default_schema_version() -> u32 {
@@ -48,6 +63,9 @@ impl Default for PersistedMuxState {
             version: PERSISTED_MUX_SCHEMA_VERSION,
             saved_at_ms: 0,
             tabs: Vec::new(),
+            last_director: None,
+            last_subdirectors: Vec::new(),
+            recent_closed: Vec::new(),
         }
     }
 }
@@ -102,25 +120,148 @@ pub(crate) fn load_persisted_sessions(data_dir: &Path) -> PersistedMuxState {
     serde_json::from_str::<PersistedMuxState>(&raw).unwrap_or_default()
 }
 
+/// Atomically persist a full [`PersistedMuxState`] snapshot into `<data_dir>/mux-sessions.json`.
+pub(crate) fn save_persisted_state(data_dir: &Path, mut state: PersistedMuxState) -> Result<()> {
+    let path = session_store_path(data_dir);
+    state.version = PERSISTED_MUX_SCHEMA_VERSION;
+    state.saved_at_ms = now_unix_ms();
+    let json = serde_json::to_string_pretty(&state)?;
+    toml_write::atomic_write(&path, &format!("{json}\n"))
+}
+
 /// Atomically persist `tabs` into `<data_dir>/mux-sessions.json`.
+#[cfg(test)]
 pub(crate) fn save_persisted_sessions(
     data_dir: &Path,
     tabs: Vec<PersistedTabRecord>,
 ) -> Result<()> {
-    let path = session_store_path(data_dir);
-    let state = PersistedMuxState {
-        version: PERSISTED_MUX_SCHEMA_VERSION,
-        saved_at_ms: now_unix_ms(),
-        tabs,
-    };
-    let json = serde_json::to_string_pretty(&state)?;
-    toml_write::atomic_write(&path, &format!("{json}\n"))
+    save_persisted_state(
+        data_dir,
+        PersistedMuxState {
+            tabs,
+            ..PersistedMuxState::default()
+        },
+    )
+}
+
+/// Return `true` when `raw` matches the canonical 36-char hyphenated UUID format
+/// (`8-4-4-4-12` ASCII hex digits).
+#[must_use]
+pub(crate) fn is_canonical_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, b) in bytes.iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check whether `cli_session_id` has a format compatible with `driver`.
+///
+/// - `Shell` never has a resumable session ID.
+/// - `Claude`, `Codex`, and `Agy` reject `hrn`-native `sess_...` IDs so a nested `hrn` command
+///   cannot poison a foreign agent tab's resume state.
+/// - `Hrn` rejects bare canonical UUIDs from foreign CLIs.
+#[must_use]
+pub(crate) fn is_valid_session_id_for_driver(driver: AgentDriverKind, raw: &str) -> bool {
+    let sid = raw.trim();
+    if sid.is_empty() {
+        return false;
+    }
+    match driver {
+        AgentDriverKind::Shell => false,
+        AgentDriverKind::Claude | AgentDriverKind::Codex | AgentDriverKind::Agy => {
+            !sid.starts_with("sess_")
+        }
+        AgentDriverKind::Hrn => !is_canonical_uuid(sid),
+    }
+}
+
+/// Derive a native CLI session/conversation UUID from a recorded `transcript_path` when possible:
+/// - `Agy`: `.../brain/<uuid>/...`
+/// - `Claude`: `.../<uuid>.jsonl`
+/// - `Codex`: `.../rollout-...-<uuid>.jsonl`
+#[must_use]
+pub(crate) fn extract_session_id_from_transcript(
+    driver: AgentDriverKind,
+    transcript_path: &str,
+) -> Option<String> {
+    let trimmed = transcript_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    match driver {
+        AgentDriverKind::Agy => {
+            for win in parts.windows(2) {
+                if let [parent, child] = win
+                    && parent.eq_ignore_ascii_case("brain")
+                    && is_canonical_uuid(child)
+                {
+                    return Some((*child).to_owned());
+                }
+            }
+            None
+        }
+        AgentDriverKind::Claude => {
+            let file = parts.last()?;
+            let stem = file.strip_suffix(".jsonl").unwrap_or(file);
+            is_canonical_uuid(stem).then(|| stem.to_owned())
+        }
+        AgentDriverKind::Codex => {
+            let file = parts.last()?;
+            let stem = file.strip_suffix(".jsonl").unwrap_or(file);
+            if let Some(tail) = stem
+                .len()
+                .checked_sub(36)
+                .and_then(|start| stem.get(start..))
+                && is_canonical_uuid(tail)
+            {
+                return Some(tail.to_owned());
+            }
+            None
+        }
+        AgentDriverKind::Hrn | AgentDriverKind::Shell => None,
+    }
+}
+
+/// Resolve the best driver-compatible native CLI session ID from `(cli_session_id, transcript_path)`.
+///
+/// Falls back to extracting the UUID from `transcript_path` whenever `cli_session_id` is absent
+/// or poisoned with a foreign driver's ID (such as `sess_...` on an `agy` tab).
+#[must_use]
+pub(crate) fn resolve_session_id(
+    driver: AgentDriverKind,
+    cli_session_id: Option<&str>,
+    transcript_path: Option<&str>,
+) -> Option<String> {
+    if driver == AgentDriverKind::Shell {
+        return None;
+    }
+    if let Some(sid) = cli_session_id
+        .map(str::trim)
+        .filter(|s| is_valid_session_id_for_driver(driver, s))
+    {
+        return Some(sid.to_owned());
+    }
+    transcript_path.and_then(|tp| extract_session_id_from_transcript(driver, tp))
 }
 
 /// Validate whether a persisted native CLI session ID is safe to pass via `--resume` / `resume`.
 ///
 /// - `AgentDriverKind::Shell` never resumes.
-/// - Empty or whitespace-only session IDs return `None`.
+/// - Empty, whitespace-only, or cross-driver-poisoned IDs fall back to `transcript_path` UUID
+///   extraction (or return `None`).
 /// - When `transcript_path` is recorded, verifies that the transcript file still exists on disk;
 ///   missing/deleted transcripts gracefully fall back to a fresh session instead of failing launch.
 #[must_use]
@@ -132,22 +273,27 @@ pub(crate) fn validate_resume_id(
     if driver == AgentDriverKind::Shell {
         return None;
     }
-    let sid = cli_session_id.map(str::trim).filter(|s| !s.is_empty())?;
     if let Some(tp) = transcript_path.map(str::trim).filter(|s| !s.is_empty())
         && !Path::new(tp).is_file()
     {
         return None;
     }
-    Some(sid.to_owned())
+    resolve_session_id(driver, cli_session_id, transcript_path)
 }
 
-/// Find the saved Global Director record, if any.
+/// Find the saved live Global Director record from `saved.tabs`, if any.
 #[must_use]
 pub(crate) fn find_saved_director(saved: &PersistedMuxState) -> Option<&PersistedTabRecord> {
     saved.tabs.iter().find(|r| r.role == TabRole::Director)
 }
 
-/// Find the saved Sub-director record matching `workspace_cwd_key`.
+/// Find the most recent Global Director record (live `saved.tabs` first, then `last_director`).
+#[must_use]
+pub(crate) fn find_last_director(saved: &PersistedMuxState) -> Option<&PersistedTabRecord> {
+    find_saved_director(saved).or(saved.last_director.as_ref())
+}
+
+/// Find the saved live Sub-director record in `saved.tabs` matching `workspace_cwd_key`.
 #[must_use]
 pub(crate) fn find_saved_subdirector<'a>(
     saved: &'a PersistedMuxState,
@@ -161,6 +307,65 @@ pub(crate) fn find_saved_subdirector<'a>(
         let candidate = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
         normalize_fn(Path::new(candidate)) == workspace_cwd_key
     })
+}
+
+/// Find the most recent Sub-director record matching `workspace_cwd_key` (live `saved.tabs`
+/// first, then `last_subdirectors`).
+#[must_use]
+pub(crate) fn find_last_subdirector<'a>(
+    saved: &'a PersistedMuxState,
+    workspace_cwd_key: &str,
+    normalize_fn: impl Fn(&Path) -> String,
+) -> Option<&'a PersistedTabRecord> {
+    find_saved_subdirector(saved, workspace_cwd_key, &normalize_fn).or_else(|| {
+        saved.last_subdirectors.iter().find(|r| {
+            let candidate = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+            normalize_fn(Path::new(candidate)) == workspace_cwd_key
+        })
+    })
+}
+
+/// Insert or update a Sub-director history entry keyed by normalized `workspace_cwd`.
+pub(crate) fn upsert_subdirector_history(
+    list: &mut Vec<PersistedTabRecord>,
+    record: PersistedTabRecord,
+    normalize_fn: impl Fn(&Path) -> String,
+) {
+    let key = normalize_fn(Path::new(
+        record
+            .workspace_cwd
+            .as_deref()
+            .unwrap_or(record.cwd.as_str()),
+    ));
+    if let Some(slot) = list.iter_mut().find(|r| {
+        let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+        normalize_fn(Path::new(cand)) == key
+    }) {
+        *slot = record;
+    } else {
+        list.push(record);
+    }
+}
+
+/// Push a closed L1 session to the front of `recent_closed`, deduplicating by `(driver, sid)` and
+/// bounding length to [`MAX_RECENT_CLOSED_SESSIONS`].
+pub(crate) fn push_recent_closed(
+    list: &mut Vec<PersistedTabRecord>,
+    mut record: PersistedTabRecord,
+) {
+    let Some(valid_sid) = resolve_session_id(
+        record.driver,
+        record.cli_session_id.as_deref(),
+        record.transcript_path.as_deref(),
+    ) else {
+        return;
+    };
+    record.cli_session_id = Some(valid_sid.clone());
+    list.retain(|r| {
+        !(r.driver == record.driver && r.cli_session_id.as_deref() == Some(valid_sid.as_str()))
+    });
+    list.insert(0, record);
+    list.truncate(MAX_RECENT_CLOSED_SESSIONS);
 }
 
 #[cfg(test)]
@@ -269,6 +474,161 @@ mod tests {
             validate_resume_id(AgentDriverKind::Claude, Some("sess-3"), missing.to_str(),),
             None
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_foreign_hrn_session_id_and_recovers_uuid_from_transcript_path() {
+        let dir = temp_dir("repair");
+        let agy_uuid = "11111111-2222-3333-4444-555555555555";
+        let agy_dir = dir.join("brain").join(agy_uuid).join(".system_generated");
+        std::fs::create_dir_all(&agy_dir).expect("mkdir agy");
+        let agy_tp = agy_dir.join("transcript.jsonl");
+        std::fs::write(&agy_tp, "{}\n").expect("write agy transcript");
+
+        assert!(!is_valid_session_id_for_driver(
+            AgentDriverKind::Agy,
+            "sess_abc123"
+        ));
+        assert!(!is_valid_session_id_for_driver(
+            AgentDriverKind::Claude,
+            "sess_abc123"
+        ));
+        assert!(is_valid_session_id_for_driver(
+            AgentDriverKind::Hrn,
+            "sess_abc123"
+        ));
+        assert!(!is_valid_session_id_for_driver(
+            AgentDriverKind::Hrn,
+            agy_uuid
+        ));
+
+        // Poisoned `sess_...` on an AGY tab self-heals to the real AGY UUID from transcript_path.
+        assert_eq!(
+            resolve_session_id(AgentDriverKind::Agy, Some("sess_deadbeef"), agy_tp.to_str())
+                .as_deref(),
+            Some(agy_uuid)
+        );
+        assert_eq!(
+            validate_resume_id(AgentDriverKind::Agy, Some("sess_deadbeef"), agy_tp.to_str())
+                .as_deref(),
+            Some(agy_uuid)
+        );
+
+        // Claude and Codex transcript UUID extraction.
+        let claude_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert_eq!(
+            extract_session_id_from_transcript(
+                AgentDriverKind::Claude,
+                &format!("C:\\Users\\Anek\\.claude\\projects\\proj\\{claude_uuid}.jsonl")
+            )
+            .as_deref(),
+            Some(claude_uuid)
+        );
+        let codex_uuid = "019a2b3c-4d5e-7f89-abcd-1234567890ef";
+        assert_eq!(
+            extract_session_id_from_transcript(
+                AgentDriverKind::Codex,
+                &format!("/home/user/.codex/sessions/rollout-2026-12-03-{codex_uuid}.jsonl")
+            )
+            .as_deref(),
+            Some(codex_uuid)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_roundtrip_preserves_last_orchestrators_and_recent_closed_ring() {
+        let dir = temp_dir("history");
+        let dir_rec = PersistedTabRecord {
+            role: TabRole::Director,
+            workspace_cwd: None,
+            title: "Director".to_owned(),
+            driver: AgentDriverKind::Agy,
+            cwd: "C:/Users/Anek/assistant".to_owned(),
+            model: None,
+            cli_session_id: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            transcript_path: None,
+            cols: 120,
+            rows: 36,
+        };
+        let mut sds = Vec::new();
+        upsert_subdirector_history(
+            &mut sds,
+            PersistedTabRecord {
+                role: TabRole::Subdirector,
+                workspace_cwd: Some("C:/work/afm".to_owned()),
+                title: "Sub-director".to_owned(),
+                driver: AgentDriverKind::Claude,
+                cwd: "C:/work/afm".to_owned(),
+                model: Some("opus".to_owned()),
+                cli_session_id: Some("old-sd".to_owned()),
+                transcript_path: None,
+                cols: 120,
+                rows: 36,
+            },
+            |p| p.to_string_lossy().to_ascii_lowercase(),
+        );
+        upsert_subdirector_history(
+            &mut sds,
+            PersistedTabRecord {
+                role: TabRole::Subdirector,
+                workspace_cwd: Some("C:/work/afm".to_owned()),
+                title: "Sub-director".to_owned(),
+                driver: AgentDriverKind::Claude,
+                cwd: "C:/work/afm".to_owned(),
+                model: Some("opus".to_owned()),
+                cli_session_id: Some("new-sd".to_owned()),
+                transcript_path: None,
+                cols: 120,
+                rows: 36,
+            },
+            |p| p.to_string_lossy().to_ascii_lowercase(),
+        );
+        assert_eq!(sds.len(), 1);
+        assert_eq!(sds[0].cli_session_id.as_deref(), Some("new-sd"));
+
+        let mut recent = Vec::new();
+        for i in 0..25 {
+            push_recent_closed(
+                &mut recent,
+                PersistedTabRecord {
+                    role: TabRole::Session,
+                    workspace_cwd: Some("C:/work/afm".to_owned()),
+                    title: format!("tab-{i}"),
+                    driver: AgentDriverKind::Claude,
+                    cwd: "C:/work/afm".to_owned(),
+                    model: None,
+                    cli_session_id: Some(format!("claude-id-{i}")),
+                    transcript_path: None,
+                    cols: 120,
+                    rows: 36,
+                },
+            );
+        }
+        assert_eq!(recent.len(), MAX_RECENT_CLOSED_SESSIONS);
+        assert_eq!(recent[0].cli_session_id.as_deref(), Some("claude-id-24"));
+
+        let state = PersistedMuxState {
+            tabs: Vec::new(),
+            last_director: Some(dir_rec.clone()),
+            last_subdirectors: sds,
+            recent_closed: recent,
+            ..PersistedMuxState::default()
+        };
+        save_persisted_state(&dir, state).expect("save full state");
+        let loaded = load_persisted_sessions(&dir);
+        assert_eq!(find_last_director(&loaded), Some(&dir_rec));
+        assert_eq!(
+            find_last_subdirector(&loaded, "c:/work/afm", |p| p
+                .to_string_lossy()
+                .to_ascii_lowercase())
+            .and_then(|r| r.cli_session_id.as_deref()),
+            Some("new-sd")
+        );
+        assert_eq!(loaded.recent_closed.len(), MAX_RECENT_CLOSED_SESSIONS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

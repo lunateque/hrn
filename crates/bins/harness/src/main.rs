@@ -339,7 +339,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let command = apply_continue_flag(command, cli.continue_session, was_bare)?;
     match command {
         Command::Mux { command } => {
-            mux::bootstrap::run_mux_command(command, &run_file_location()?).await?;
+            Box::pin(mux::bootstrap::run_mux_command(
+                command,
+                &run_file_location()?,
+            ))
+            .await?;
         }
         Command::Sub { command } => {
             sub_cmd::run(command).await?;
@@ -393,7 +397,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             promptstats::command(&input, cwd, fixture)?;
         }
         Command::External(args) => return external::run(args).await,
-        Command::Daemon { listen } => daemon_command(&cli.config, &listen).await?,
+        Command::Daemon { listen } => Box::pin(daemon_command(&cli.config, &listen)).await?,
         Command::Attach { target } => {
             daemon::attach(&target, &run_file_location()?, &remote_hosts_location()?).await?;
         }

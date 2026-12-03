@@ -3,8 +3,8 @@
 
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, IpcClient, MuxConfigDto, MuxStartupView, PruneTabsResponse,
-    PtyInputRequest, SendPromptRequest, TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto, read_run_file,
+    PtyInputRequest, RestartTabsResponse, SendPromptRequest, TabDto, TabRole, TabStatus,
+    WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, read_run_file,
 };
 use hrn_edge_proc::{PtyPane, PtyPaneConfig};
 use std::collections::BTreeMap;
@@ -1883,6 +1883,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                     rows: None,
                     notify_tab_id: Some("tab_0".to_owned()),
                     resume_session_id: None,
+                    fresh: false,
                 }
             )
             .await
@@ -2472,4 +2473,137 @@ async fn live_agy_named_hooks_launch_and_restore() -> Result<(), String> {
         "empty `.agents/` dir created by hrn-mux must be cleaned up on `hrn mux stop`"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn restart_single_bulk_and_exited_orchestrator_recovery() -> Result<(), String> {
+    let env = E2eEnv::hermetic("restart-lifecycle")?;
+    let cwd_str = env.work_dir.to_string_lossy().into_owned();
+
+    // 1. Create workspace, Director, Sub-director, and an L1 Shell session.
+    let ws_raw = env.run_hrn_ok(&["mux", "ws", "new", &cwd_str, "--name", "demo", "--json"])?;
+    let ws: WorkspaceDto =
+        serde_json::from_str(&ws_raw).map_err(|e| format!("parse ws JSON: {e}"))?;
+
+    let dir_raw = env.run_hrn_ok(&[
+        "mux", "director", "--driver", "shell", "--cwd", &cwd_str, "--json",
+    ])?;
+    let dir: TabDto = serde_json::from_str(&dir_raw).map_err(|e| format!("parse dir: {e}"))?;
+    assert_eq!(dir.id, "tab_0");
+    assert_eq!(dir.pane_id, "pane_tab_0");
+
+    let sd_raw = env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        &ws.id,
+        "--driver",
+        "shell",
+        "--json",
+    ])?;
+    let sd: TabDto = serde_json::from_str(&sd_raw).map_err(|e| format!("parse sd: {e}"))?;
+    assert_eq!(sd.effective_role(), TabRole::Subdirector);
+    let sd_id = sd.id.clone();
+    let sd_pane_initial = sd.pane_id.clone();
+
+    let sess_raw = env.run_hrn_ok(&[
+        "mux",
+        "new",
+        "--driver",
+        "shell",
+        "--workspace",
+        &ws.id,
+        "--title",
+        "worker",
+        "--json",
+    ])?;
+    let sess: TabDto = serde_json::from_str(&sess_raw).map_err(|e| format!("parse sess: {e}"))?;
+    let sess_pane_initial = sess.pane_id.clone();
+
+    // 2. Single-tab `hrn mux restart <tab>` keeps id/index/title and allocates a fresh pane_id.
+    let restarted_sess_raw = env.run_hrn_ok(&["mux", "restart", &sess.id, "--json"])?;
+    let restarted_sess: TabDto = serde_json::from_str(&restarted_sess_raw)
+        .map_err(|e| format!("parse restarted sess JSON: {e}"))?;
+    assert_eq!(restarted_sess.id, sess.id);
+    assert_eq!(restarted_sess.index, sess.index);
+    assert_eq!(restarted_sess.title, "worker");
+    assert_ne!(restarted_sess.pane_id, sess_pane_initial);
+
+    // 3. `hrn mux director --restart --json` restarts live Director in place with a fresh pane_id.
+    let restarted_dir_raw = env.run_hrn_ok(&["mux", "director", "--restart", "--json"])?;
+    let restarted_dir: TabDto = serde_json::from_str(&restarted_dir_raw)
+        .map_err(|e| format!("parse restarted dir JSON: {e}"))?;
+    assert_eq!(restarted_dir.id, "tab_0");
+    assert_ne!(restarted_dir.pane_id, dir.pane_id);
+
+    // 4. Exit the Sub-director process, then verify `hrn mux subdirector` recovers it IN PLACE.
+    let client = env.ipc_client()?;
+    wait_for_shell_tab_exit(&client, &sd_id).await?;
+
+    let recovered_sd_raw = env.run_hrn_ok(&[
+        "mux",
+        "subdirector",
+        "--workspace",
+        &ws.id,
+        "--driver",
+        "shell",
+        "--json",
+    ])?;
+    let recovered_sd: TabDto = serde_json::from_str(&recovered_sd_raw)
+        .map_err(|e| format!("parse recovered sd JSON: {e}"))?;
+    assert_eq!(
+        recovered_sd.id, sd_id,
+        "dead Sub-director must recover in place preserving its tab_id"
+    );
+    assert_ne!(recovered_sd.pane_id, sd_pane_initial);
+    assert!(!matches!(
+        recovered_sd.status,
+        TabStatus::Exited | TabStatus::Error
+    ));
+
+    // 5. Bulk restart by driver restarts all 3 shell tabs concurrently and updates every pane_id.
+    let bulk_raw = env.run_hrn_ok(&["mux", "restart", "--driver", "shell", "--json"])?;
+    let bulk: RestartTabsResponse =
+        serde_json::from_str(&bulk_raw).map_err(|e| format!("parse bulk restart JSON: {e}"))?;
+    assert!(bulk.failed.is_empty(), "bulk failures: {:?}", bulk.failed);
+    assert_eq!(bulk.restarted.len(), 3);
+    assert!(
+        bulk.restarted
+            .iter()
+            .any(|t| t.id == "tab_0" && t.pane_id != restarted_dir.pane_id)
+    );
+    assert!(
+        bulk.restarted
+            .iter()
+            .any(|t| t.id == sd_id && t.pane_id != recovered_sd.pane_id)
+    );
+    assert!(
+        bulk.restarted
+            .iter()
+            .any(|t| t.id == sess.id && t.pane_id != restarted_sess.pane_id)
+    );
+
+    env.run_hrn_ok(&["mux", "stop"])?;
+    Ok(())
+}
+
+async fn wait_for_shell_tab_exit(client: &IpcClient, tab_id: &str) -> Result<(), String> {
+    client
+        .send_tab_prompt(tab_id, "exit".to_owned())
+        .await
+        .map_err(|e| format!("send exit to {tab_id}: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur = client
+            .get_tab(tab_id)
+            .await
+            .map_err(|e| format!("get_tab {tab_id}: {e}"))?;
+        if matches!(cur.status, TabStatus::Exited | TabStatus::Error) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {tab_id} exit: {cur:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
 }

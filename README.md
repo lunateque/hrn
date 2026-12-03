@@ -89,8 +89,9 @@ hrn mux new --driver claude --cwd /path/to/repo   # Spawn a native CLI tab
 hrn mux send tab_2 "Run the test suite"           # Deliver a prompt (bracketed-paste safe)
 hrn mux wait tab_2 tab_3 --mode turn-done         # Block at 0 tokens until tabs settle
 hrn mux screen tab_2                              # Snapshot a tab's virtual terminal screen
-hrn mux director                                  # Start or inspect L3 Global Director (#0)
-hrn mux subdirector --workspace ws_1              # Start or inspect L2 Sub-director
+hrn mux director                                  # Start, resume, or inspect L3 Global Director (#0)
+hrn mux subdirector --workspace ws_1              # Start, resume, or inspect L2 Sub-director
+hrn mux restart --driver agy                      # Restart/resume one tab or a driver/workspace group
 hrn mux config                                    # Inspect or update [mux] daemon settings
 hrn mux stop                                      # Gracefully save sessions & stop daemon
 

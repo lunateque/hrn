@@ -9,8 +9,8 @@ use crate::mux_draw::{draw, render_vt100_screen};
 use crate::mux_state::MuxAppState;
 use hrn_edge_ipc::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto,
-    SubResultDto, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
-    WorkspaceDto,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SubResultDto, SubagentPaneDto,
+    SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WorkspaceDto,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -53,6 +53,12 @@ impl MuxUiBackend for NoopBackend {
     }
     fn close_tab(&self, _: &str) -> Result<(), String> {
         Ok(())
+    }
+    fn restart_tab(&self, _: &str, _: RestartTabRequest) -> Result<TabDto, String> {
+        Err("noop".to_owned())
+    }
+    fn restart_tabs(&self, _: RestartTabsRequest) -> Result<RestartTabsResponse, String> {
+        Ok(RestartTabsResponse::default())
     }
     fn attach_pane(&self, _: &str, _: u16, _: u16) -> Result<(), String> {
         Ok(())

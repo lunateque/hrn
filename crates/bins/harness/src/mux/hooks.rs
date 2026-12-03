@@ -1,7 +1,8 @@
 //! Normalized hook-event parsing and read-only JSONL transcript fallback for `claude`, `codex`,
 //! `agy`, and `hrn` tabs and Tier C child panes.
 
-use hrn_edge_ipc::{HookIngestBody, TabStatus};
+use crate::mux::session_store::extract_session_id_from_transcript;
+use hrn_edge_ipc::{AgentDriverKind, HookIngestBody, TabStatus};
 use hrn_edge_store::{JsonlTailer, TailEventKind, TailSource, TranscriptTailParser};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -43,9 +44,15 @@ pub(crate) fn parse_hook_event(body: &HookIngestBody) -> ParsedHookAction {
 }
 
 fn parse_claude_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let transcript_path = str_field(payload, &["transcript_path", "transcriptPath"]);
+    let cli_session_id = str_field(payload, &["session_id", "sessionId"]).or_else(|| {
+        transcript_path
+            .as_deref()
+            .and_then(|tp| extract_session_id_from_transcript(AgentDriverKind::Claude, tp))
+    });
     let mut act = ParsedHookAction {
-        cli_session_id: str_field(payload, &["session_id", "sessionId"]),
-        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        cli_session_id,
+        transcript_path,
         ..ParsedHookAction::default()
     };
     match event {
@@ -126,9 +133,16 @@ fn parse_claude_hook(event: &str, payload: &Value) -> ParsedHookAction {
 }
 
 fn parse_codex_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let transcript_path = str_field(payload, &["transcript_path", "transcriptPath"]);
+    let cli_session_id =
+        str_field(payload, &["session_id", "thread_id", "sessionId"]).or_else(|| {
+            transcript_path
+                .as_deref()
+                .and_then(|tp| extract_session_id_from_transcript(AgentDriverKind::Codex, tp))
+        });
     let mut act = ParsedHookAction {
-        cli_session_id: str_field(payload, &["session_id", "thread_id", "sessionId"]),
-        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        cli_session_id,
+        transcript_path,
         ..ParsedHookAction::default()
     };
     match event {
@@ -151,17 +165,24 @@ fn parse_codex_hook(event: &str, payload: &Value) -> ParsedHookAction {
 }
 
 fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
+    let transcript_path = str_field(payload, &["transcript_path", "transcriptPath"]);
+    let cli_session_id = str_field(
+        payload,
+        &[
+            "session_id",
+            "conversation_id",
+            "conversationId",
+            "sessionId",
+        ],
+    )
+    .or_else(|| {
+        transcript_path
+            .as_deref()
+            .and_then(|tp| extract_session_id_from_transcript(AgentDriverKind::Agy, tp))
+    });
     let mut act = ParsedHookAction {
-        cli_session_id: str_field(
-            payload,
-            &[
-                "session_id",
-                "conversation_id",
-                "conversationId",
-                "sessionId",
-            ],
-        ),
-        transcript_path: str_field(payload, &["transcript_path", "transcriptPath"]),
+        cli_session_id,
+        transcript_path,
         ..ParsedHookAction::default()
     };
     match event {
@@ -455,5 +476,28 @@ mod tests {
             generic.system_note.as_deref(),
             Some("Manual confirmation required")
         );
+    }
+
+    #[test]
+    fn hooks_extract_session_uuid_from_transcript_path_when_id_missing() {
+        let agy_uuid = "11111111-2222-3333-4444-555555555555";
+        let agy = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "AfterAgent".to_owned(),
+            payload: json!({
+                "transcript_path": format!("C:\\Users\\Anek\\.gemini\\antigravity-cli\\brain\\{agy_uuid}\\.system_generated\\logs\\transcript.jsonl")
+            }),
+        });
+        assert_eq!(agy.cli_session_id.as_deref(), Some(agy_uuid));
+
+        let claude_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let claude = parse_hook_event(&HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Stop".to_owned(),
+            payload: json!({
+                "transcript_path": format!("/tmp/projects/demo/{claude_uuid}.jsonl")
+            }),
+        });
+        assert_eq!(claude.cli_session_id.as_deref(), Some(claude_uuid));
     }
 }

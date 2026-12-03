@@ -627,3 +627,85 @@ fn mux_and_sub_cli_parse_and_bare_hrn_routes_to_mux() {
     assert!(Cli::try_parse_from(["hrn", "sub", "wait", "sub_01", "--timeout-secs", "30"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "sub", "result", "sub_01", "--json"]).is_ok());
 }
+
+#[test]
+fn mux_restart_and_orchestrator_resume_flags_parse() {
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "mux",
+            "director",
+            "--resume",
+            "11111111-2222-3333-4444-555555555555",
+            "--restart",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "mux", "director", "--fresh"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hrn", "mux", "director", "--resume", "id", "--fresh"]).is_err(),
+        "--resume and --fresh must conflict on director"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "mux",
+            "subdirector",
+            "--workspace",
+            "ws_5",
+            "--resume",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "mux", "subdirector", "--fresh", "--restart"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hrn", "mux", "subdirector", "--resume", "id", "--fresh"]).is_err(),
+        "--resume and --fresh must conflict on subdirector"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "mux",
+            "restart",
+            "tab_5",
+            "--resume",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "--driver",
+            "claude",
+            "--model",
+            "sonnet",
+            "--json",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "mux", "restart", "--driver", "agy", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "hrn",
+            "mux",
+            "restart",
+            "--workspace",
+            "ws_1",
+            "--exited",
+            "--fresh",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "mux", "restart", "--all"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hrn", "mux", "restart", "--resume", "abc"]).is_err(),
+        "--resume requires a single TAB target"
+    );
+    assert!(
+        Cli::try_parse_from(["hrn", "mux", "restart", "tab_5", "--all"]).is_err(),
+        "--all conflicts with single TAB target"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hrn", "mux", "restart", "tab_5", "--resume", "abc", "--fresh"
+        ])
+        .is_err(),
+        "--resume conflicts with --fresh"
+    );
+}

@@ -10,9 +10,10 @@ use hrn_edge_ipc::{
     CreateSessionRequest, CreateTabRequest, CreateWorkspaceRequest, DaemonEvent, HookIngestBody,
     IpcClient, MobileApproveRequest, MobileAskAnswerRequest, MobileHostInfo, MobileWebBackend,
     MuxBackend, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
-    SendPromptRequest, SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
+    SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto,
 };
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{BoxFuture, HrnError, Result, SessionStore};
@@ -254,6 +255,16 @@ impl MuxBackend for IpcMuxProxy {
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
         let client = self.client();
         Box::pin(async move { client?.close_tab(&tab_id).await })
+    }
+
+    fn restart_tab(&self, tab_id: String, req: RestartTabRequest) -> BoxFuture<Result<TabDto>> {
+        let client = self.client();
+        Box::pin(async move { client?.restart_tab(&tab_id, &req).await })
+    }
+
+    fn restart_tabs(&self, req: RestartTabsRequest) -> BoxFuture<Result<RestartTabsResponse>> {
+        let client = self.client();
+        Box::pin(async move { client?.restart_tabs(&req).await })
     }
 
     fn wait_tabs(&self, req: WaitTabsRequest) -> BoxFuture<Result<WaitTabsResponse>> {

@@ -219,6 +219,12 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
     env.insert("HRN_HOOK_URL".to_owned(), ctx.hook_url.clone());
     env.insert("HRN_HOOK_TOKEN".to_owned(), ctx.hook_token.clone());
     env.insert("HRN_MUX_DRIVER".to_owned(), ctx.driver.as_str().to_owned());
+    let enable_native_mux_hooks = ctx.driver == AgentDriverKind::Hrn
+        && !matches!(ctx.role, TabLaunchRole::LeafSubagent { .. });
+    env.insert(
+        "HRN_MUX_NATIVE_HOOKS".to_owned(),
+        if enable_native_mux_hooks { "1" } else { "0" }.to_owned(),
+    );
     match &ctx.role {
         TabLaunchRole::Main {
             tab_id,
@@ -1555,6 +1561,26 @@ mod tests {
         }));
         assert_eq!(leaf.get("HRN_ROLE").map(String::as_str), Some("subagent"));
         assert_eq!(leaf.get("HRN_SUB_LEAF").map(String::as_str), Some("1"));
+        assert_eq!(
+            leaf.get("HRN_MUX_NATIVE_HOOKS").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            session.get("HRN_MUX_NATIVE_HOOKS").map(String::as_str),
+            Some("1")
+        );
+        let mut agy_ctx = make_ctx(TabLaunchRole::Main {
+            tab_id: "tab_3".to_owned(),
+            tab_token: "t3".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        });
+        agy_ctx.driver = AgentDriverKind::Agy;
+        let agy_env = build_common_env(&agy_ctx);
+        assert_eq!(
+            agy_env.get("HRN_MUX_NATIVE_HOOKS").map(String::as_str),
+            Some("0")
+        );
         assert!(!leaf.contains_key("HRN_TAB_TOKEN"));
         assert!(!leaf.contains_key("HRN_WS_TOKEN"));
         assert!(!leaf.contains_key("HRN_HUB_ADMIN"));

@@ -7,8 +7,8 @@
 use crate::term::out;
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
-    CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto, PtyWsControl, SubResultDto,
-    TabDto, WorkspaceDto,
+    CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto, PtyWsControl,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SubResultDto, TabDto, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use hrn_tui::{
@@ -220,6 +220,27 @@ impl MuxUiBackend for IpcMuxUiBackend {
         let client = self.client.current();
         self.rt
             .block_on(client.close_tab(tab_id))
+            .map_err(|e| e.to_string())
+    }
+
+    fn restart_tab(
+        &self,
+        tab_id: &str,
+        req: RestartTabRequest,
+    ) -> std::result::Result<TabDto, String> {
+        let client = self.client.current();
+        self.rt
+            .block_on(client.restart_tab(tab_id, &req))
+            .map_err(|e| e.to_string())
+    }
+
+    fn restart_tabs(
+        &self,
+        req: RestartTabsRequest,
+    ) -> std::result::Result<RestartTabsResponse, String> {
+        let client = self.client.current();
+        self.rt
+            .block_on(client.restart_tabs(&req))
             .map_err(|e| e.to_string())
     }
 

@@ -48,6 +48,8 @@ pub(crate) enum PrefixAction {
     SwitchWorkspaceTab(usize),
     /// Open inline Rename modal for the active tab (`r`).
     RenameActive,
+    /// Restart or resume the active tab (or driver group) (`R`).
+    RestartTab,
     /// Close the active tab (`x`).
     CloseActiveTab,
     /// Cycle sidebar mode Full -> Compact -> Hidden (`b`).
@@ -130,6 +132,7 @@ pub(crate) fn classify_prefix_key(key: KeyEvent) -> PrefixAction {
             PrefixAction::SwitchWorkspaceTab(idx)
         }
         KeyCode::Char('r' | 'к') => PrefixAction::RenameActive,
+        KeyCode::Char('R' | 'К') => PrefixAction::RestartTab,
         KeyCode::Char('x' | 'ч') => PrefixAction::CloseActiveTab,
         KeyCode::Char('b' | 'и') => PrefixAction::ToggleSidebar,
         KeyCode::Char('d' | 'q' | 'в' | 'й') => PrefixAction::DetachTui,
@@ -468,6 +471,14 @@ mod tests {
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('d'), KeyModifiers::NONE)),
             PrefixAction::DetachTui
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+            PrefixAction::RestartTab
+        );
+        assert_eq!(
+            classify_prefix_key(key(KeyCode::Char('К'), KeyModifiers::SHIFT)),
+            PrefixAction::RestartTab
         );
         assert_eq!(
             classify_prefix_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),

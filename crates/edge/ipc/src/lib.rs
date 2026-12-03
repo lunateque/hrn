@@ -39,6 +39,7 @@ pub use mux_protocol::{
     DriverAvailabilityDto, HookIngestBody, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope,
     MuxPtyAttachment, MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse,
     PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
     RoleAgentConfigDto, SavedWorkspaceDto, SendPromptRequest, SubBatchItem, SubBatchRequest,
     SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
     TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,

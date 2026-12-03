@@ -8,8 +8,9 @@ use std::path::PathBuf;
 mod cli_sub;
 pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
-    ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxWorkspaceCommand,
-    RemoteCommand, SubCommand, UpdateArgs, UsageCommand, WorktreeCommand,
+    ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxDirectorArgs,
+    MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs, MuxWorkspaceCommand, RemoteCommand, SubCommand,
+    UpdateArgs, UsageCommand, WorktreeCommand,
 };
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};

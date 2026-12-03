@@ -15,8 +15,10 @@ use crate::mux::notify::{
     should_disarm_watchers_on_human_input, tab_matches_wait_mode,
 };
 use crate::mux::session_store::{
-    PersistedMuxState, PersistedTabRecord, find_saved_director, find_saved_subdirector,
-    load_persisted_sessions, save_persisted_sessions, validate_resume_id,
+    PersistedMuxState, PersistedTabRecord, extract_session_id_from_transcript, find_last_director,
+    find_last_subdirector, find_saved_director, find_saved_subdirector,
+    is_valid_session_id_for_driver, load_persisted_sessions, push_recent_closed,
+    resolve_session_id, save_persisted_state, upsert_subdirector_history, validate_resume_id,
 };
 use crate::mux::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
@@ -29,16 +31,18 @@ use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
     AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
-    PruneTabsResponse, PtyInputRequest, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
-    TabDto, TabRole, TabStatus, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
+    PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
+    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
+    TabRole, TabStatus, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -80,6 +84,7 @@ struct TabEntry {
     dto: TabDto,
     cwd: PathBuf,
     pane: Arc<PtyPane>,
+    pane_gen: u64,
     job: Arc<ProcessJob>,
     hook_token: String,
     tab_token: String,
@@ -117,6 +122,10 @@ struct MuxState {
     workspaces: HashMap<String, WorkspaceEntry>,
     tabs: HashMap<String, TabEntry>,
     panes: HashMap<String, Arc<PtyPane>>,
+    restarting_tabs: HashSet<String>,
+    last_director: Option<PersistedTabRecord>,
+    last_subdirectors: Vec<PersistedTabRecord>,
+    recent_closed: Vec<PersistedTabRecord>,
 }
 
 impl MuxState {
@@ -127,7 +136,23 @@ impl MuxState {
             workspaces: HashMap::new(),
             tabs: HashMap::new(),
             panes: HashMap::new(),
+            restarting_tabs: HashSet::new(),
+            last_director: None,
+            last_subdirectors: Vec::new(),
+            recent_closed: Vec::new(),
         }
+    }
+}
+
+struct RestartingTabGuard {
+    mgr: Arc<MuxManager>,
+    tab_id: String,
+}
+
+impl Drop for RestartingTabGuard {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.mgr.state);
+        guard.restarting_tabs.remove(&self.tab_id);
     }
 }
 
@@ -170,6 +195,11 @@ impl MuxManager {
         config_path: Option<PathBuf>,
     ) -> Self {
         let mux_config = normalize_mux_config(mux_config);
+        let mut initial_state = MuxState::new();
+        if mux_config.persist_sessions {
+            let saved = load_persisted_sessions(&data_dir);
+            seed_history_from_persisted(&mut initial_state, &saved);
+        }
         let (events_tx, _) = broadcast::channel(MUX_EVENT_CAPACITY);
         Self {
             runtime,
@@ -178,7 +208,7 @@ impl MuxManager {
             config_path,
             mux_config: Mutex::new(mux_config),
             daemon_addr: Mutex::new(None),
-            state: Mutex::new(MuxState::new()),
+            state: Mutex::new(initial_state),
             events_tx,
             event_seq: AtomicU64::new(1),
             sub_notify: Arc::new(Notify::new()),
@@ -249,6 +279,10 @@ impl MuxManager {
         } else {
             PersistedMuxState::default()
         };
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            seed_history_from_persisted(&mut guard, &saved);
+        }
         // Keep `restoring_sessions = true` throughout boot restoration; if the daemon is aborted
         // mid-restore, we intentionally leave the flag set so `shutdown_all` does not overwrite
         // `mux-sessions.json` with a partial subset of tabs.
@@ -272,14 +306,15 @@ impl MuxManager {
         saved: &PersistedMuxState,
         default_cwd: &Path,
     ) {
-        let saved_dir = find_saved_director(saved);
-        if !cfg.director.auto_start && saved_dir.is_none() {
+        let saved_live = find_saved_director(saved);
+        let saved_hist = find_last_director(saved);
+        if !cfg.director.auto_start && saved_live.is_none() {
             return;
         }
         let (driver, model, cwd, title, cols, rows, resume_session_id, transcript_path) =
             if cfg.director.auto_start {
                 let driver = cfg.director.driver;
-                let matching = saved_dir.filter(|r| r.driver == driver);
+                let matching = saved_hist.filter(|r| r.driver == driver);
                 let model = cfg
                     .director
                     .model
@@ -308,7 +343,7 @@ impl MuxManager {
                     resume,
                     tp,
                 )
-            } else if let Some(r) = saved_dir {
+            } else if let Some(r) = saved_live {
                 let cwd = PathBuf::from(&r.cwd);
                 let cwd = if cwd.is_dir() {
                     cwd
@@ -349,6 +384,7 @@ impl MuxManager {
                 rows,
                 notify_tab_id: None,
                 resume_session_id,
+                fresh: false,
             })
             .await
             && resumed
@@ -362,8 +398,9 @@ impl MuxManager {
         let workspaces = self.list_workspaces_inner();
         for ws in workspaces {
             let ws_key = normalize_cwd_key(Path::new(&ws.cwd));
-            let saved_sd = find_saved_subdirector(saved, &ws_key, normalize_cwd_key);
-            if !cfg.subdirector.auto_start && saved_sd.is_none() {
+            let saved_live = find_saved_subdirector(saved, &ws_key, normalize_cwd_key);
+            let saved_hist = find_last_subdirector(saved, &ws_key, normalize_cwd_key);
+            if !cfg.subdirector.auto_start && saved_live.is_none() {
                 continue;
             }
             let ws_cfg = cfg
@@ -375,7 +412,7 @@ impl MuxManager {
                     let driver = ws_cfg
                         .and_then(|s| s.subdirector_driver)
                         .unwrap_or(cfg.subdirector.driver);
-                    let matching = saved_sd.filter(|r| r.driver == driver);
+                    let matching = saved_hist.filter(|r| r.driver == driver);
                     let model = ws_cfg
                         .and_then(|s| s.subdirector_model.clone())
                         .or_else(|| cfg.subdirector.model.clone())
@@ -399,7 +436,7 @@ impl MuxManager {
                         resume,
                         tp,
                     )
-                } else if let Some(r) = saved_sd {
+                } else if let Some(r) = saved_live {
                     let resume = validate_resume_id(
                         r.driver,
                         r.cli_session_id.as_deref(),
@@ -433,6 +470,7 @@ impl MuxManager {
                     rows,
                     notify_tab_id: None,
                     resume_session_id,
+                    fresh: false,
                 })
                 .await
                 && resumed
@@ -480,6 +518,7 @@ impl MuxManager {
                     rows: Some(record.rows),
                     notify_tab_id: None,
                     resume_session_id,
+                    fresh: false,
                 })
                 .await
                 && resumed
@@ -509,43 +548,34 @@ impl MuxManager {
         if !persist_enabled {
             return;
         }
-        let records = {
-            let guard = lock_unpoisoned(&self.state);
-            let mut entries: Vec<&TabEntry> = guard
-                .tabs
-                .values()
-                .filter(|t| {
-                    t.pane.is_alive()
-                        && !matches!(t.dto.status, TabStatus::Exited | TabStatus::Error)
-                })
-                .collect();
-            entries.sort_by_key(|t| t.dto.index);
-            entries
-                .into_iter()
-                .map(|t| {
-                    let (cols, rows) = t.pane.size();
-                    let workspace_cwd = t
-                        .dto
-                        .workspace_id
-                        .as_deref()
-                        .and_then(|ws_id| guard.workspaces.get(ws_id))
-                        .map(|w| w.dto.cwd.clone());
-                    PersistedTabRecord {
-                        role: t.dto.effective_role(),
-                        workspace_cwd,
-                        title: t.dto.title.clone(),
-                        driver: t.dto.driver,
-                        cwd: t.dto.cwd.clone(),
-                        model: t.dto.model.clone(),
-                        cli_session_id: t.dto.cli_session_id.clone(),
-                        transcript_path: t.dto.transcript_path.clone(),
-                        cols,
-                        rows,
-                    }
-                })
-                .collect()
+        let snapshot = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let live_ids: Vec<(usize, String)> = {
+                let mut pairs: Vec<(usize, String)> = guard
+                    .tabs
+                    .values()
+                    .filter(|t| is_entry_alive(t))
+                    .map(|t| (t.dto.index, t.dto.id.clone()))
+                    .collect();
+                pairs.sort_by_key(|(idx, _)| *idx);
+                pairs
+            };
+            let mut records = Vec::with_capacity(live_ids.len());
+            for (_, tid) in &live_ids {
+                record_tab_history_locked(&mut guard, tid, false);
+                if let Some(record) = build_persisted_record_locked(&guard, tid) {
+                    records.push(record);
+                }
+            }
+            PersistedMuxState {
+                tabs: records,
+                last_director: guard.last_director.clone(),
+                last_subdirectors: guard.last_subdirectors.clone(),
+                recent_closed: guard.recent_closed.clone(),
+                ..PersistedMuxState::default()
+            }
         };
-        let _ = save_persisted_sessions(&self.data_dir, records);
+        let _ = save_persisted_state(&self.data_dir, snapshot);
     }
 
     fn get_mux_config_inner(&self) -> MuxConfigDto {
@@ -893,32 +923,97 @@ impl MuxManager {
         Ok(binding)
     }
 
-    async fn prepare_tab_creation(
+    fn prepare_tab_creation(
         self: &Arc<Self>,
         req: &CreateTabRequest,
         cwd: &Path,
-    ) -> Result<std::result::Result<Option<WorkspaceBinding>, TabDto>> {
+    ) -> Result<PreparedTabCreation> {
         let tab_role = req.effective_role();
         let is_director = tab_role == TabRole::Director;
         let explicit_ws =
             self.validate_requested_workspace(req.workspace_id.as_deref(), is_director)?;
         if is_director {
             if let Some(dto) = self.existing_alive_director() {
-                return Ok(Err(dto));
+                return Ok(PreparedTabCreation::ExistingAlive(Box::new(dto)));
             }
-            let _ = self.close_tab_inner("tab_0".to_owned()).await;
-            return Ok(Ok(None));
+            if self.has_tab("tab_0") {
+                return Ok(PreparedTabCreation::RestartDead("tab_0".to_owned()));
+            }
+            return Ok(PreparedTabCreation::SpawnNew(None));
         }
         let ws_binding = self.resolve_or_create_workspace_binding(explicit_ws, cwd)?;
         if tab_role == TabRole::Subdirector {
             if let Some(dto) = self.existing_alive_subdirector(&ws_binding.id) {
-                return Ok(Err(dto));
+                return Ok(PreparedTabCreation::ExistingAlive(Box::new(dto)));
             }
             if let Some(dead_id) = self.existing_dead_subdirector_id(&ws_binding.id) {
-                let _ = self.close_tab_inner(dead_id).await;
+                return Ok(PreparedTabCreation::RestartDead(dead_id));
             }
         }
-        Ok(Ok(Some(ws_binding)))
+        Ok(PreparedTabCreation::SpawnNew(Some(ws_binding)))
+    }
+
+    fn lookup_orchestrator_history(
+        &self,
+        role: TabRole,
+        driver: AgentDriverKind,
+        ws_binding: Option<&WorkspaceBinding>,
+    ) -> Option<PersistedTabRecord> {
+        let guard = lock_unpoisoned(&self.state);
+        match role {
+            TabRole::Director => guard
+                .last_director
+                .as_ref()
+                .filter(|r| r.driver == driver)
+                .cloned(),
+            TabRole::Subdirector => {
+                let ws_id = ws_binding.map(|w| w.id.as_str())?;
+                let ws_cwd = guard.workspaces.get(ws_id)?.dto.cwd.as_str();
+                let ws_key = normalize_cwd_key(Path::new(ws_cwd));
+                guard
+                    .last_subdirectors
+                    .iter()
+                    .find(|r| {
+                        r.driver == driver && {
+                            let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+                            normalize_cwd_key(Path::new(cand)) == ws_key
+                        }
+                    })
+                    .cloned()
+            }
+            TabRole::Session => None,
+        }
+    }
+
+    fn resolve_initial_tab_cwd(&self, req: &CreateTabRequest) -> Result<PathBuf> {
+        let trimmed = req.cwd.trim();
+        let cwd = if trimmed.is_empty() && req.effective_role() == TabRole::Director {
+            let saved_dir = if req.fresh {
+                None
+            } else {
+                let guard = lock_unpoisoned(&self.state);
+                guard
+                    .last_director
+                    .as_ref()
+                    .map(|r| PathBuf::from(&r.cwd))
+                    .filter(|p| p.is_dir())
+            };
+            match saved_dir {
+                Some(dir) => dir,
+                None => std::env::current_dir().map_err(|e| {
+                    HrnError::Config(format!("failed to determine current directory: {e}"))
+                })?,
+            }
+        } else {
+            PathBuf::from(&req.cwd)
+        };
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        Ok(cwd)
     }
 
     fn validate_notify_observer(
@@ -949,27 +1044,91 @@ impl MuxManager {
         Ok(Some(observer.to_owned()))
     }
 
+    fn resolve_create_tab_resume(
+        &self,
+        req: &CreateTabRequest,
+        tab_role: TabRole,
+        ws_binding: Option<&WorkspaceBinding>,
+        cwd: &mut PathBuf,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let mut model = req.model.clone();
+        let mut auto_transcript_path = None;
+        let resume_session_id = if req.fresh {
+            None
+        } else if let Some(explicit) =
+            normalize_resume_session_id(req.driver, req.resume_session_id.as_deref())
+        {
+            Some(explicit)
+        } else if matches!(tab_role, TabRole::Director | TabRole::Subdirector) {
+            self.lookup_orchestrator_history(tab_role, req.driver, ws_binding)
+                .and_then(|saved| {
+                    let sid = validate_resume_id(
+                        req.driver,
+                        saved.cli_session_id.as_deref(),
+                        saved.transcript_path.as_deref(),
+                    )?;
+                    auto_transcript_path = saved.transcript_path;
+                    if model.is_none() {
+                        model = saved.model;
+                    }
+                    if tab_role == TabRole::Director {
+                        let saved_cwd = PathBuf::from(&saved.cwd);
+                        if saved_cwd.is_dir() {
+                            *cwd = saved_cwd;
+                        }
+                    }
+                    Some(sid)
+                })
+        } else {
+            None
+        };
+        (resume_session_id, model, auto_transcript_path)
+    }
+
+    async fn restart_dead_orchestrator_tab(
+        self: Arc<Self>,
+        dead_id: String,
+        req: CreateTabRequest,
+        notify_observer: Option<String>,
+    ) -> Result<TabDto> {
+        let dto = Arc::clone(&self)
+            .restart_tab_inner(
+                dead_id,
+                RestartTabRequest {
+                    fresh: req.fresh,
+                    resume_session_id: req.resume_session_id,
+                    driver: Some(req.driver),
+                    model: req.model,
+                    cols: req.cols,
+                    rows: req.rows,
+                },
+            )
+            .await?;
+        self.spawn_initial_prompt_if_any(dto.id.clone(), req.initial_prompt, notify_observer);
+        Ok(dto)
+    }
+
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
         self.ensure_notification_dispatcher();
-        let cwd = PathBuf::from(&req.cwd);
-        if !cwd.is_dir() {
-            return Err(HrnError::Config(format!(
-                "`cwd` is not a directory: {}",
-                cwd.display()
-            )));
-        }
+        let mut cwd = self.resolve_initial_tab_cwd(&req)?;
         let notify_observer = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
         let tab_role = req.effective_role();
         let is_director = tab_role == TabRole::Director;
-        let ws_binding = match self.prepare_tab_creation(&req, &cwd).await? {
-            Ok(binding) => binding,
-            Err(existing) => {
+        let ws_binding = match self.prepare_tab_creation(&req, &cwd)? {
+            PreparedTabCreation::SpawnNew(binding) => binding,
+            PreparedTabCreation::ExistingAlive(existing) => {
+                let existing = *existing;
                 self.spawn_initial_prompt_if_any(
                     existing.id.clone(),
                     req.initial_prompt,
                     notify_observer,
                 );
                 return Ok(existing);
+            }
+            PreparedTabCreation::RestartDead(dead_id) => {
+                return self
+                    .restart_dead_orchestrator_tab(dead_id, req, notify_observer)
+                    .await;
             }
         };
         self.enforce_tab_limits(tab_role, ws_binding.as_ref())
@@ -989,13 +1148,13 @@ impl MuxManager {
             &tab_token,
             &base_url,
         )?;
-        let resume_session_id =
-            normalize_resume_session_id(req.driver, req.resume_session_id.as_deref());
+        let (resume_session_id, model, auto_transcript_path) =
+            self.resolve_create_tab_resume(&req, tab_role, ws_binding.as_ref(), &mut cwd);
         let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: req.driver,
             cwd: &cwd,
-            model: req.model.clone(),
+            model: model.clone(),
             resume_session_id: resume_session_id.clone(),
             cols,
             rows,
@@ -1014,7 +1173,7 @@ impl MuxManager {
             .initial_prompt
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty());
-        let dto = build_initial_tab_dto(InitialTabDtoSpec {
+        let mut dto = build_initial_tab_dto(InitialTabDtoSpec {
             tab_id: &tab_id,
             index,
             workspace_id: ws_binding.map(|w| w.id),
@@ -1023,11 +1182,14 @@ impl MuxManager {
             cwd: &cwd,
             pane_id: &pane_id,
             role: tab_role,
-            model: req.model,
+            model,
             cli_session_id: resume_session_id,
             cols,
             rows,
         });
+        if dto.cli_session_id.is_some() && auto_transcript_path.is_some() {
+            dto.transcript_path = auto_transcript_path;
+        }
         let entry = self.build_tab_entry(
             dto.clone(),
             cwd,
@@ -1056,6 +1218,7 @@ impl MuxManager {
             let mut guard = lock_unpoisoned(&self.state);
             guard.panes.insert(pane_id, pane);
             guard.tabs.insert(tab_id.clone(), entry);
+            record_tab_history_locked(&mut guard, &tab_id, false);
         }
         self.emit(MuxEvent::TabCreated { tab: dto.clone() });
         self.persist_live_sessions();
@@ -1089,6 +1252,7 @@ impl MuxManager {
             dto,
             cwd,
             pane: Arc::clone(&pane),
+            pane_gen: 1,
             job,
             hook_token,
             tab_token,
@@ -1115,12 +1279,17 @@ impl MuxManager {
         }
     }
 
+    fn has_tab(&self, tab_id: &str) -> bool {
+        let guard = lock_unpoisoned(&self.state);
+        guard.tabs.contains_key(tab_id)
+    }
+
     fn existing_alive_director(&self) -> Option<TabDto> {
         let guard = lock_unpoisoned(&self.state);
         guard
             .tabs
             .get("tab_0")
-            .filter(|t| t.pane.is_alive())
+            .filter(|t| is_entry_alive(t))
             .map(TabEntry::snapshot_dto)
     }
 
@@ -1132,7 +1301,7 @@ impl MuxManager {
             .find(|t| {
                 t.dto.workspace_id.as_deref() == Some(workspace_id)
                     && t.dto.effective_role() == TabRole::Subdirector
-                    && t.pane.is_alive()
+                    && is_entry_alive(t)
             })
             .map(TabEntry::snapshot_dto)
     }
@@ -1145,7 +1314,7 @@ impl MuxManager {
             .find(|t| {
                 t.dto.workspace_id.as_deref() == Some(workspace_id)
                     && t.dto.effective_role() == TabRole::Subdirector
-                    && !t.pane.is_alive()
+                    && !is_entry_alive(t)
             })
             .map(|t| t.dto.id.clone())
     }
@@ -1305,6 +1474,10 @@ impl MuxManager {
     async fn close_tab_inner(&self, tab_id: String) -> Result<()> {
         let removed = {
             let mut guard = lock_unpoisoned(&self.state);
+            if !guard.tabs.contains_key(&tab_id) {
+                return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+            }
+            record_tab_history_locked(&mut guard, &tab_id, true);
             let Some(mut tab) = guard.tabs.remove(&tab_id) else {
                 return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
             };
@@ -1352,6 +1525,421 @@ impl MuxManager {
         self.sub_notify.notify_waiters();
         self.tab_notify.notify_waiters();
         Ok(())
+    }
+
+    async fn restart_tab_inner(
+        self: Arc<Self>,
+        tab_id: String,
+        req: RestartTabRequest,
+    ) -> Result<TabDto> {
+        let this = Arc::clone(&self);
+        tokio::spawn(async move { this.restart_tab_detached(tab_id, req).await })
+            .await
+            .map_err(|err| HrnError::Internal(format!("tab restart task failed: {err}")))?
+    }
+
+    async fn restart_tab_detached(
+        self: Arc<Self>,
+        tab_id: String,
+        req: RestartTabRequest,
+    ) -> Result<TabDto> {
+        self.ensure_notification_dispatcher();
+        let base_url = self.base_url()?;
+        let mut prepared = self.prepare_tab_restart(&tab_id)?;
+        let _restarting_guard = RestartingTabGuard {
+            mgr: Arc::clone(&self),
+            tab_id: tab_id.clone(),
+        };
+
+        if prepared.old_pane.is_alive() {
+            graceful_exit_pane(prepared.old_driver, &prepared.old_pane).await;
+            let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, prepared.old_pane.wait()).await;
+        }
+        let _ = prepared.old_job.terminate();
+        let _ = prepared.old_pane.kill();
+        prepared.old_cleanup_guards.clear();
+        for wt in &prepared.worktrees {
+            let _ = remove_worktree(&prepared.cwd, wt, true).await;
+        }
+
+        let effective_driver = req.driver.unwrap_or(prepared.old_driver);
+        let effective_model = req.model.or_else(|| {
+            (effective_driver == prepared.old_driver)
+                .then(|| prepared.old_model.clone())
+                .flatten()
+        });
+        let cols = req.cols.unwrap_or(prepared.old_cols).max(20);
+        let rows = req.rows.unwrap_or(prepared.old_rows).max(6);
+        let (resume_session_id, preserved_transcript_path) = resolve_restart_resume_spec(
+            &prepared,
+            effective_driver,
+            req.fresh,
+            req.resume_session_id.as_deref(),
+        );
+
+        let hook_token = generate_token()?;
+        let tab_token = generate_token()?;
+        let new_pane_id = format!("pane_{tab_id}_r{}", prepared.next_pane_gen);
+        let launch_role = self.build_tab_role(
+            prepared.role,
+            prepared.ws_binding.as_ref(),
+            &tab_id,
+            &tab_token,
+            &base_url,
+        )?;
+        let (new_job, new_pane, new_cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
+            tab_id: &tab_id,
+            driver: effective_driver,
+            cwd: &prepared.cwd,
+            model: effective_model.clone(),
+            resume_session_id: resume_session_id.clone(),
+            cols,
+            rows,
+            base_url: &base_url,
+            hook_token: &hook_token,
+            role: launch_role,
+        }) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                self.mark_tab_restart_failed(&tab_id);
+                return Err(err);
+            }
+        };
+
+        let dto = self.install_restarted_tab(RestartInstallSpec {
+            tab_id,
+            old_pane_id: prepared.old_pane_id,
+            new_pane_id,
+            next_pane_gen: prepared.next_pane_gen,
+            effective_driver,
+            effective_model,
+            resume_session_id,
+            preserved_transcript_path,
+            fresh: req.fresh,
+            cols,
+            rows,
+            hook_token,
+            tab_token,
+            new_job,
+            new_pane,
+            new_cleanup_guards,
+        })?;
+        self.emit(MuxEvent::TabUpdated { tab: dto.clone() });
+        self.persist_live_sessions();
+        self.sub_notify.notify_waiters();
+        self.tab_notify.notify_waiters();
+        Ok(dto)
+    }
+
+    fn install_restarted_tab(self: &Arc<Self>, spec: RestartInstallSpec) -> Result<TabDto> {
+        let installed = {
+            let mut guard = lock_unpoisoned(&self.state);
+            if let Some(tab) = guard.tabs.get_mut(&spec.tab_id) {
+                tab.pane_gen = spec.next_pane_gen;
+                tab.pane = Arc::clone(&spec.new_pane);
+                tab.job = spec.new_job;
+                tab.hook_token = spec.hook_token;
+                tab.tab_token = spec.tab_token;
+                tab.cleanup_guards = spec.new_cleanup_guards;
+                tab.prompt_count = 0;
+                tab.initial_prompt_pending = false;
+                tab.dto.driver = spec.effective_driver;
+                tab.dto.model = spec.effective_model;
+                tab.dto.pane_id.clone_from(&spec.new_pane_id);
+                tab.dto.status = TabStatus::Starting;
+                tab.dto.exit_code = None;
+                tab.dto.turn_done_at_ms = None;
+                tab.dto.cli_session_id = spec.resume_session_id;
+                tab.dto.transcript_path = spec.preserved_transcript_path;
+                tab.dto.cols = spec.cols;
+                tab.dto.rows = spec.rows;
+                tab.dto.updated_at_ms = now_unix_ms();
+                if spec.fresh {
+                    tab.dto.chat_history.clear();
+                    tab.dto.last_message = None;
+                }
+                tab.exit_watcher = Some(spawn_pane_exit_watcher(
+                    Arc::clone(self),
+                    spec.tab_id.clone(),
+                    Arc::clone(&spec.new_pane),
+                ));
+                tab.ready_watcher = Some(spawn_tab_status_watcher(
+                    Arc::clone(self),
+                    spec.tab_id.clone(),
+                    spec.effective_driver,
+                    Arc::clone(&spec.new_pane),
+                ));
+                let dto = tab.snapshot_dto();
+                guard.panes.remove(&spec.old_pane_id);
+                guard.panes.insert(spec.new_pane_id, spec.new_pane);
+                record_tab_history_locked(&mut guard, &spec.tab_id, false);
+                Ok(dto)
+            } else {
+                Err((spec.new_job, spec.new_pane, spec.new_cleanup_guards))
+            }
+        };
+        match installed {
+            Ok(dto) => Ok(dto),
+            Err((orphan_job, orphan_pane, orphan_guards)) => {
+                let _ = orphan_job.terminate();
+                let _ = orphan_pane.kill();
+                drop(orphan_guards);
+                Err(HrnError::Store(format!(
+                    "tab `{}` was closed while restarting",
+                    spec.tab_id
+                )))
+            }
+        }
+    }
+
+    fn prepare_tab_restart(&self, tab_id: &str) -> Result<PreparedTabRestart> {
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.restarting_tabs.contains(tab_id) {
+            return Err(HrnError::Config(format!(
+                "tab `{tab_id}` is already restarting"
+            )));
+        }
+        let (cwd, role, old_workspace_id) = {
+            let tab = guard
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            (
+                tab.cwd.clone(),
+                tab.dto.effective_role(),
+                tab.dto.workspace_id.clone(),
+            )
+        };
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        record_tab_history_locked(&mut guard, tab_id, false);
+        let ws_binding = old_workspace_id.as_deref().and_then(|ws_id| {
+            guard.workspaces.get(ws_id).map(|entry| WorkspaceBinding {
+                id: entry.dto.id.clone(),
+                name: entry.dto.name.clone(),
+                ws_token: entry.ws_token.clone(),
+            })
+        });
+        let fallback_history = match role {
+            TabRole::Director => guard.last_director.clone(),
+            TabRole::Subdirector => old_workspace_id
+                .as_deref()
+                .and_then(|ws_id| guard.workspaces.get(ws_id))
+                .map(|w| normalize_cwd_key(Path::new(&w.dto.cwd)))
+                .and_then(|ws_key| {
+                    guard
+                        .last_subdirectors
+                        .iter()
+                        .find(|r| {
+                            let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+                            normalize_cwd_key(Path::new(cand)) == ws_key
+                        })
+                        .cloned()
+                }),
+            TabRole::Session => None,
+        };
+        guard.restarting_tabs.insert(tab_id.to_owned());
+
+        let mut sub_pane_ids = Vec::new();
+        let mut worktrees = Vec::new();
+        let tab = guard
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+        if let Some(watcher) = tab.exit_watcher.take() {
+            watcher.abort();
+        }
+        if let Some(watcher) = tab.ready_watcher.take() {
+            watcher.abort();
+        }
+        for sub in tab.subagents.values() {
+            sub.cancel.cancel();
+            if let Some(pid) = &sub.dto.pane_id {
+                sub_pane_ids.push(pid.clone());
+            }
+            if let Some(wt) = &sub.dto.worktree_path {
+                worktrees.push(wt.clone());
+            }
+        }
+        tab.subagents.clear();
+        tab.sub_order.clear();
+
+        let (old_cols, old_rows) = tab.pane.size();
+        let prepared = PreparedTabRestart {
+            role,
+            ws_binding,
+            cwd,
+            old_driver: tab.dto.driver,
+            old_model: tab.dto.model.clone(),
+            old_cli_session_id: tab.dto.cli_session_id.clone(),
+            old_transcript_path: tab.dto.transcript_path.clone(),
+            old_pane_id: tab.dto.pane_id.clone(),
+            old_pane: Arc::clone(&tab.pane),
+            old_job: Arc::clone(&tab.job),
+            old_cleanup_guards: std::mem::take(&mut tab.cleanup_guards),
+            old_cols,
+            old_rows,
+            next_pane_gen: tab.pane_gen.saturating_add(1),
+            worktrees,
+            fallback_history,
+        };
+        for pid in sub_pane_ids {
+            guard.panes.remove(&pid);
+        }
+        Ok(prepared)
+    }
+
+    fn mark_tab_restart_failed(&self, tab_id: &str) {
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.tabs.get_mut(tab_id).map(|tab| {
+                tab.dto.status = TabStatus::Error;
+                tab.dto.updated_at_ms = now_unix_ms();
+                tab.snapshot_dto()
+            })
+        };
+        if let Some(dto) = updated {
+            self.emit(MuxEvent::TabUpdated { tab: dto });
+            self.tab_notify.notify_waiters();
+        }
+    }
+
+    async fn restart_tabs_inner(
+        self: Arc<Self>,
+        scope_workspace: Option<String>,
+        req: RestartTabsRequest,
+    ) -> Result<RestartTabsResponse> {
+        let this = Arc::clone(&self);
+        tokio::spawn(async move { this.restart_tabs_detached(scope_workspace, req).await })
+            .await
+            .map_err(|err| HrnError::Internal(format!("bulk restart task failed: {err}")))?
+    }
+
+    fn select_restart_targets(
+        &self,
+        scope_workspace: Option<&str>,
+        req: &RestartTabsRequest,
+    ) -> Result<Vec<(usize, String)>> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(ws_id) = scope_workspace
+            && !guard.workspaces.contains_key(ws_id)
+        {
+            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+        }
+        if let Some(req_ws) = req.workspace_id.as_deref() {
+            if !guard.workspaces.contains_key(req_ws) {
+                return Err(HrnError::Store(format!("unknown workspace `{req_ws}`")));
+            }
+            if let Some(scope_ws) = scope_workspace
+                && scope_ws != req_ws
+            {
+                return Err(HrnError::Auth(format!(
+                    "workspace Sub-director for `{scope_ws}` cannot target `{req_ws}`"
+                )));
+            }
+        }
+        let effective_ws = scope_workspace.or(req.workspace_id.as_deref());
+        let matches_filters = |t: &TabEntry| {
+            if let Some(ws) = effective_ws
+                && t.dto.workspace_id.as_deref() != Some(ws)
+            {
+                return false;
+            }
+            if let Some(drv) = req.driver
+                && t.dto.driver != drv
+            {
+                return false;
+            }
+            !(req.only_exited && is_entry_alive(t))
+        };
+        let mut list: Vec<(usize, String)> = if req.tab_ids.is_empty() {
+            guard
+                .tabs
+                .values()
+                .filter(|t| {
+                    (scope_workspace.is_none() || t.dto.effective_role() == TabRole::Session)
+                        && matches_filters(t)
+                })
+                .map(|t| (t.dto.index, t.dto.id.clone()))
+                .collect()
+        } else {
+            let mut seen = HashSet::new();
+            let mut picked = Vec::new();
+            for raw in &req.tab_ids {
+                let id = raw.trim();
+                if id.is_empty() || !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let tab = guard
+                    .tabs
+                    .get(id)
+                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{id}`")))?;
+                if let Some(scope_ws) = scope_workspace
+                    && (tab.dto.effective_role() == TabRole::Director
+                        || tab.dto.workspace_id.as_deref() != Some(scope_ws))
+                {
+                    return Err(HrnError::Auth(format!(
+                        "tab `{id}` is outside workspace `{scope_ws}`"
+                    )));
+                }
+                if matches_filters(tab) {
+                    picked.push((tab.dto.index, tab.dto.id.clone()));
+                }
+            }
+            picked
+        };
+        list.sort_by_key(|(idx, _)| *idx);
+        Ok(list)
+    }
+
+    async fn restart_tabs_detached(
+        self: Arc<Self>,
+        scope_workspace: Option<String>,
+        req: RestartTabsRequest,
+    ) -> Result<RestartTabsResponse> {
+        let targets = self.select_restart_targets(scope_workspace.as_deref(), &req)?;
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, tab_id) in targets {
+            let mgr = Arc::clone(&self);
+            let fresh = req.fresh;
+            set.spawn(async move {
+                let res = mgr
+                    .restart_tab_detached(
+                        tab_id.clone(),
+                        RestartTabRequest {
+                            fresh,
+                            ..RestartTabRequest::default()
+                        },
+                    )
+                    .await;
+                (idx, tab_id, res)
+            });
+        }
+
+        let mut restarted = Vec::new();
+        let mut failed_indexed: Vec<(usize, RestartTabFailure)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((idx, tab_id, res)) = joined {
+                match res {
+                    Ok(tab) => restarted.push(tab),
+                    Err(err) => failed_indexed.push((
+                        idx,
+                        RestartTabFailure {
+                            tab_id,
+                            error: err.to_string(),
+                        },
+                    )),
+                }
+            }
+        }
+        restarted.sort_by_key(|t| t.index);
+        failed_indexed.sort_by_key(|(idx, _)| *idx);
+        let failed = failed_indexed.into_iter().map(|(_, f)| f).collect();
+        Ok(RestartTabsResponse { restarted, failed })
     }
 
     async fn enforce_tab_limits(
@@ -1479,6 +2067,24 @@ impl MuxManager {
         sub_id: Option<&str>,
         body: &HookIngestBody,
     ) -> Result<()> {
+        if sub_id.is_none() {
+            let tab_driver = {
+                let guard = lock_unpoisoned(&self.state);
+                guard
+                    .tabs
+                    .get(tab_id)
+                    .map(|t| t.dto.driver)
+                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?
+            };
+            if tab_driver != AgentDriverKind::Shell {
+                let Ok(hook_driver) = AgentDriverKind::from_str(&body.driver) else {
+                    return Ok(());
+                };
+                if hook_driver != tab_driver {
+                    return Ok(());
+                }
+            }
+        }
         let mut action = parse_hook_event(body);
         let fallback_transcript = action.transcript_path.clone().or_else(|| {
             let guard = lock_unpoisoned(&self.state);
@@ -1574,17 +2180,33 @@ impl MuxManager {
             tab.dto.status = status;
         }
         let mut session_meta_changed = false;
+        let tab_driver = tab.dto.driver;
         if let Some(sid) = action.cli_session_id
+            && (tab_driver == AgentDriverKind::Shell
+                || is_valid_session_id_for_driver(tab_driver, &sid))
             && tab.dto.cli_session_id.as_deref() != Some(sid.as_str())
         {
             tab.dto.cli_session_id = Some(sid);
             session_meta_changed = true;
         }
-        if let Some(tp) = action.transcript_path
-            && tab.dto.transcript_path.as_deref() != Some(tp.as_str())
-        {
-            tab.dto.transcript_path = Some(tp);
-            session_meta_changed = true;
+        if let Some(tp) = action.transcript_path {
+            if tab.dto.transcript_path.as_deref() != Some(tp.as_str()) {
+                tab.dto.transcript_path = Some(tp.clone());
+                session_meta_changed = true;
+            }
+            if tab_driver != AgentDriverKind::Shell
+                && let Some(derived) = extract_session_id_from_transcript(tab_driver, &tp)
+            {
+                let needs_sync = tab
+                    .dto
+                    .cli_session_id
+                    .as_deref()
+                    .is_none_or(|cur| !is_valid_session_id_for_driver(tab_driver, cur));
+                if needs_sync && tab.dto.cli_session_id.as_deref() != Some(derived.as_str()) {
+                    tab.dto.cli_session_id = Some(derived);
+                    session_meta_changed = true;
+                }
+            }
         }
 
         let chats = record_hook_chat_entries(
@@ -1603,6 +2225,9 @@ impl MuxManager {
         );
         tab.dto.updated_at_ms = now;
         let dto = tab.snapshot_dto();
+        if session_meta_changed {
+            record_tab_history_locked(&mut guard, tab_id, false);
+        }
         let enqueued = on_tab_status_transition_locked(
             &mut guard,
             tab_id,
@@ -2308,6 +2933,16 @@ impl MuxBackend for MuxBackendHandle {
         Box::pin(async move { this.close_tab_inner(tab_id).await })
     }
 
+    fn restart_tab(&self, tab_id: String, req: RestartTabRequest) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.restart_tab_inner(tab_id, req).await })
+    }
+
+    fn restart_tabs(&self, req: RestartTabsRequest) -> BoxFuture<Result<RestartTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.restart_tabs_inner(None, req).await })
+    }
+
     fn prune_tabs(&self) -> BoxFuture<Result<PruneTabsResponse>> {
         let this = Arc::clone(&self.0);
         Box::pin(async move { this.prune_tabs_inner(None).await })
@@ -2687,6 +3322,28 @@ impl MuxBackend for MuxBackendHandle {
         })
     }
 
+    fn restart_workspace_tab(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        req: RestartTabRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.restart_tab_inner(tab_id, req).await
+        })
+    }
+
+    fn restart_workspace_tabs(
+        &self,
+        workspace_id: String,
+        req: RestartTabsRequest,
+    ) -> BoxFuture<Result<RestartTabsResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.restart_tabs_inner(Some(workspace_id), req).await })
+    }
+
     fn prune_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<PruneTabsResponse>> {
         let this = Arc::clone(&self.0);
         Box::pin(async move { this.prune_tabs_inner(Some(workspace_id)).await })
@@ -2918,6 +3575,7 @@ fn spawn_pane_exit_watcher(
             };
             tab.dto.updated_at_ms = now_unix_ms();
             let dto = tab.snapshot_dto();
+            record_tab_history_locked(&mut guard, &tab_id, false);
             let enqueued = on_tab_status_transition_locked(
                 &mut guard,
                 &tab_id,
@@ -3152,12 +3810,196 @@ struct TabHookOutcome {
     session_meta_changed: bool,
 }
 
-fn normalize_resume_session_id(driver: AgentDriverKind, raw: Option<&str>) -> Option<String> {
-    if driver == AgentDriverKind::Shell {
-        return None;
+enum PreparedTabCreation {
+    SpawnNew(Option<WorkspaceBinding>),
+    ExistingAlive(Box<TabDto>),
+    RestartDead(String),
+}
+
+struct RestartInstallSpec {
+    tab_id: String,
+    old_pane_id: String,
+    new_pane_id: String,
+    next_pane_gen: u64,
+    effective_driver: AgentDriverKind,
+    effective_model: Option<String>,
+    resume_session_id: Option<String>,
+    preserved_transcript_path: Option<String>,
+    fresh: bool,
+    cols: u16,
+    rows: u16,
+    hook_token: String,
+    tab_token: String,
+    new_job: Arc<ProcessJob>,
+    new_pane: Arc<PtyPane>,
+    new_cleanup_guards: Vec<CleanupGuard>,
+}
+
+fn resolve_restart_resume_spec(
+    prepared: &PreparedTabRestart,
+    effective_driver: AgentDriverKind,
+    fresh: bool,
+    explicit_resume: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if fresh {
+        return (None, None);
     }
+    if let Some(explicit) = normalize_resume_session_id(effective_driver, explicit_resume) {
+        return (Some(explicit), None);
+    }
+    if effective_driver != prepared.old_driver {
+        return (None, None);
+    }
+    if let Some(sid) = validate_resume_id(
+        effective_driver,
+        prepared.old_cli_session_id.as_deref(),
+        prepared.old_transcript_path.as_deref(),
+    ) {
+        return (Some(sid), prepared.old_transcript_path.clone());
+    }
+    if let Some(fb) = prepared
+        .fallback_history
+        .as_ref()
+        .filter(|r| r.driver == effective_driver)
+        && let Some(sid) = validate_resume_id(
+            effective_driver,
+            fb.cli_session_id.as_deref(),
+            fb.transcript_path.as_deref(),
+        )
+    {
+        return (Some(sid), fb.transcript_path.clone());
+    }
+    (None, None)
+}
+
+struct PreparedTabRestart {
+    role: TabRole,
+    ws_binding: Option<WorkspaceBinding>,
+    cwd: PathBuf,
+    old_driver: AgentDriverKind,
+    old_model: Option<String>,
+    old_cli_session_id: Option<String>,
+    old_transcript_path: Option<String>,
+    old_pane_id: String,
+    old_pane: Arc<PtyPane>,
+    old_job: Arc<ProcessJob>,
+    old_cleanup_guards: Vec<CleanupGuard>,
+    old_cols: u16,
+    old_rows: u16,
+    next_pane_gen: u64,
+    worktrees: Vec<String>,
+    fallback_history: Option<PersistedTabRecord>,
+}
+
+fn is_entry_alive(entry: &TabEntry) -> bool {
+    entry.pane.is_alive() && !matches!(entry.dto.status, TabStatus::Exited | TabStatus::Error)
+}
+
+fn should_replace_orchestrator_history(
+    existing: Option<&PersistedTabRecord>,
+    candidate: &PersistedTabRecord,
+) -> bool {
+    if candidate.cli_session_id.is_some() {
+        return true;
+    }
+    existing.is_none_or(|prev| prev.cli_session_id.is_none())
+}
+
+fn seed_history_from_persisted(state: &mut MuxState, saved: &PersistedMuxState) {
+    if let Some(dir) = find_last_director(saved).cloned()
+        && should_replace_orchestrator_history(state.last_director.as_ref(), &dir)
+    {
+        state.last_director = Some(dir);
+    }
+    for sd in saved
+        .last_subdirectors
+        .iter()
+        .chain(saved.tabs.iter().filter(|r| r.role == TabRole::Subdirector))
+    {
+        let key = normalize_cwd_key(Path::new(
+            sd.workspace_cwd.as_deref().unwrap_or(sd.cwd.as_str()),
+        ));
+        let existing = state.last_subdirectors.iter().find(|r| {
+            let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+            normalize_cwd_key(Path::new(cand)) == key
+        });
+        if should_replace_orchestrator_history(existing, sd) {
+            upsert_subdirector_history(&mut state.last_subdirectors, sd.clone(), normalize_cwd_key);
+        }
+    }
+    if state.recent_closed.is_empty() && !saved.recent_closed.is_empty() {
+        state.recent_closed.clone_from(&saved.recent_closed);
+    }
+}
+
+fn build_persisted_record_locked(state: &MuxState, tab_id: &str) -> Option<PersistedTabRecord> {
+    let tab = state.tabs.get(tab_id)?;
+    let (cols, rows) = tab.pane.size();
+    let workspace_cwd = tab
+        .dto
+        .workspace_id
+        .as_deref()
+        .and_then(|ws_id| state.workspaces.get(ws_id))
+        .map(|w| w.dto.cwd.clone());
+    let cli_session_id = if tab.dto.driver == AgentDriverKind::Shell {
+        tab.dto.cli_session_id.clone()
+    } else {
+        resolve_session_id(
+            tab.dto.driver,
+            tab.dto.cli_session_id.as_deref(),
+            tab.dto.transcript_path.as_deref(),
+        )
+    };
+    Some(PersistedTabRecord {
+        role: tab.dto.effective_role(),
+        workspace_cwd,
+        title: tab.dto.title.clone(),
+        driver: tab.dto.driver,
+        cwd: tab.dto.cwd.clone(),
+        model: tab.dto.model.clone(),
+        cli_session_id,
+        transcript_path: tab.dto.transcript_path.clone(),
+        cols,
+        rows,
+    })
+}
+
+fn record_tab_history_locked(state: &mut MuxState, tab_id: &str, record_session_closed: bool) {
+    let Some(record) = build_persisted_record_locked(state, tab_id) else {
+        return;
+    };
+    match record.role {
+        TabRole::Director => {
+            if should_replace_orchestrator_history(state.last_director.as_ref(), &record) {
+                state.last_director = Some(record);
+            }
+        }
+        TabRole::Subdirector => {
+            let key = normalize_cwd_key(Path::new(
+                record
+                    .workspace_cwd
+                    .as_deref()
+                    .unwrap_or(record.cwd.as_str()),
+            ));
+            let existing = state.last_subdirectors.iter().find(|r| {
+                let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
+                normalize_cwd_key(Path::new(cand)) == key
+            });
+            if should_replace_orchestrator_history(existing, &record) {
+                upsert_subdirector_history(&mut state.last_subdirectors, record, normalize_cwd_key);
+            }
+        }
+        TabRole::Session => {
+            if record_session_closed {
+                push_recent_closed(&mut state.recent_closed, record);
+            }
+        }
+    }
+}
+
+fn normalize_resume_session_id(driver: AgentDriverKind, raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_session_id_for_driver(driver, s))
         .map(str::to_owned)
 }
 
@@ -3339,7 +4181,7 @@ fn reopen_false_idle(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
 /// How long an idle tab's output must stay quiet before its turn counts as finished.
 const fn turn_done_quiet(driver: AgentDriverKind) -> Duration {
     match driver {
-        AgentDriverKind::Agy => Duration::from_millis(3000),
+        AgentDriverKind::Agy => Duration::from_secs(3),
         _ => Duration::from_millis(1200),
     }
 }
