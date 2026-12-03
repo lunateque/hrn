@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bridge;
 pub mod client;
 pub mod collab;
+pub mod cred_proxy;
 pub mod hook_sink;
 pub mod http_util;
 pub mod mobile_web;
@@ -25,6 +26,7 @@ pub use auth::{
 };
 pub use bridge::{BridgeServer, Reply, ToolBridge, call_bridge, tool_shim};
 pub use client::{DaemonEventStream, IpcClient};
+pub use cred_proxy::AcpCredProxy;
 pub use hook_sink::{parse_hook_payload, post_hook_sync, read_hook_stdin_json};
 pub use mobile_web::{
     MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, MobileApproveRequest, MobileAskAnswerRequest,
@@ -32,17 +34,21 @@ pub use mobile_web::{
     PairRequest, PairResponse, SessionTranscriptDto,
 };
 pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
-pub use mux_client::{MuxEventStream, MuxPtyWsReader, MuxPtyWsStream, MuxPtyWsWriter};
+pub use mux_client::{
+    MuxAcpBridgeReader, MuxAcpBridgeStream, MuxAcpBridgeWriter, MuxEventStream, MuxPtyWsReader,
+    MuxPtyWsStream, MuxPtyWsWriter,
+};
 pub use mux_protocol::{
-    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest,
-    DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR,
-    DriverAvailabilityDto, HookIngestBody, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope,
-    MuxPtyAttachment, MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse,
-    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
-    RoleAgentConfigDto, SavedWorkspaceDto, SendPromptRequest, SubBatchItem, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
-    TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
+    ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, DEFAULT_MAX_TABS_PER_WORKSPACE,
+    DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR, DriverAvailabilityDto, HookIngestBody,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
+    NotifySound, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, PtyResizeRequest,
+    PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure, RestartTabRequest,
+    RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto, SavedWorkspaceDto,
+    SendPromptRequest, SubBatchItem, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
+    TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,

@@ -123,6 +123,7 @@ pub struct Registered {
 pub struct Registry {
     host: Host,
     config: BTreeMap<String, Value>,
+    overrides: BTreeMap<String, Value>,
     llm: Option<Arc<dyn LlmProvider>>,
     shared: Arc<Shared>,
     registering: Option<&'static str>,
@@ -146,12 +147,22 @@ impl Registry {
         Self {
             host,
             config,
+            overrides: BTreeMap::new(),
             llm: None,
             shared,
             registering: None,
             owners: HashMap::new(),
             out: Registered::default(),
         }
+    }
+
+    /// Provide programmatic per-module config overrides merged on top of the user's `[<id>]`
+    /// table when that module registers. Entries targeting modules that are not compiled in are
+    /// silently ignored so optional modules remain removable.
+    #[must_use]
+    pub fn with_overrides(mut self, overrides: BTreeMap<String, Value>) -> Self {
+        self.overrides = overrides;
+        self
     }
 
     /// Hand modules the process's model router, for the ones that call a model themselves (the
@@ -217,12 +228,20 @@ impl Registry {
     /// `HrnError::Config` when the table does not parse, or when called outside a module step.
     pub fn config<T: DeserializeOwned + Default>(&mut self) -> Result<T> {
         let id = self.current()?;
-        match self.config.remove(id) {
-            None => Ok(T::default()),
-            Some(table) => {
-                serde_json::from_value(table).map_err(|e| HrnError::Config(format!("[{id}]: {e}")))
+        let base = self.config.remove(id);
+        let over = self.overrides.remove(id);
+        let merged = match (base, over) {
+            (None, None) => return Ok(T::default()),
+            (Some(b), None) => b,
+            (Some(Value::Object(mut b)), Some(Value::Object(o))) => {
+                for (k, v) in o {
+                    b.insert(k, v);
+                }
+                Value::Object(b)
             }
-        }
+            (_, Some(o)) => o,
+        };
+        serde_json::from_value(merged).map_err(|e| HrnError::Config(format!("[{id}]: {e}")))
     }
 
     /// Register a tool sent with every request.
@@ -432,5 +451,24 @@ mod tests {
             .get_or_init(|| Err::<u32, _>(HrnError::Internal("not called".into())))
             .expect("cached");
         assert!(Arc::ptr_eq(&one, &two));
+    }
+
+    #[test]
+    fn overrides_apply_to_installed_modules_and_skip_absent_ones() {
+        let overrides = json!({"a": {"depth": 11}, "absent": {"depth": 99}})
+            .as_object()
+            .expect("object")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let reg = registry(json!({"a": {"depth": 3}})).with_overrides(overrides);
+        let reg = reg
+            .module("a", |r| {
+                assert_eq!(r.config::<Cfg>()?, Cfg { depth: 11 });
+                Ok(())
+            })
+            .expect("a registers with override");
+        reg.finish()
+            .expect("absent override does not fail finish()");
     }
 }

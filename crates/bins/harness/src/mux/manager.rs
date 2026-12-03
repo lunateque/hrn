@@ -29,14 +29,15 @@ use crate::session_hub::lock_unpoisoned;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
-    AgentDriverKind, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody,
-    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
-    PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
-    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
-    TabRole, TabStatus, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
+    AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
+    ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend,
+    MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PruneTabsResponse,
+    PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
+    SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
+    TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
-use hrn_edge_proc::{ProcessJob, PtyPane, remove_worktree};
+use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
 use std::collections::{HashMap, HashSet};
@@ -46,7 +47,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 const MUX_EVENT_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 200;
@@ -80,12 +81,125 @@ struct SubagentEntry {
     done_tx: Option<oneshot::Sender<Option<String>>>,
 }
 
+#[derive(Clone)]
+enum PaneHandle {
+    Pty(Arc<PtyPane>),
+    Virtual(Arc<VirtualPane>),
+}
+
+impl PaneHandle {
+    const fn is_virtual(&self) -> bool {
+        matches!(self, Self::Virtual(_))
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Pty(p) => p.is_alive(),
+            Self::Virtual(p) => p.is_alive(),
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        match self {
+            Self::Pty(p) => p.size(),
+            Self::Virtual(p) => p.size(),
+        }
+    }
+
+    fn cursor_position(&self) -> (u16, u16) {
+        match self {
+            Self::Pty(p) => p.cursor_position(),
+            Self::Virtual(p) => p.cursor_position(),
+        }
+    }
+
+    fn screen_text(&self) -> String {
+        match self {
+            Self::Pty(p) => p.screen_text(),
+            Self::Virtual(p) => p.screen_text(),
+        }
+    }
+
+    fn screen_state_formatted(&self) -> Vec<u8> {
+        match self {
+            Self::Pty(p) => p.screen_state_formatted(),
+            Self::Virtual(p) => p.screen_state_formatted(),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
+        match self {
+            Self::Pty(p) => p.subscribe(),
+            Self::Virtual(p) => p.subscribe(),
+        }
+    }
+
+    fn as_pty(&self) -> Option<&Arc<PtyPane>> {
+        match self {
+            Self::Pty(p) => Some(p),
+            Self::Virtual(_) => None,
+        }
+    }
+}
+
+enum TabBacking {
+    Pty {
+        pane: Arc<PtyPane>,
+        job: Arc<ProcessJob>,
+    },
+    ExternalAcp {
+        pane: Arc<VirtualPane>,
+        sub_job: Arc<ProcessJob>,
+        control_tx: mpsc::UnboundedSender<AcpDaemonMessage>,
+    },
+}
+
+impl TabBacking {
+    const fn is_acp(&self) -> bool {
+        matches!(self, Self::ExternalAcp { .. })
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Pty { pane, .. } => pane.is_alive(),
+            Self::ExternalAcp { pane, .. } => pane.is_alive(),
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        match self {
+            Self::Pty { pane, .. } => pane.size(),
+            Self::ExternalAcp { pane, .. } => pane.size(),
+        }
+    }
+
+    fn job_for_subs(&self) -> Arc<ProcessJob> {
+        match self {
+            Self::Pty { job, .. } => Arc::clone(job),
+            Self::ExternalAcp { sub_job, .. } => Arc::clone(sub_job),
+        }
+    }
+
+    fn as_pty(&self) -> Option<(&Arc<PtyPane>, &Arc<ProcessJob>)> {
+        match self {
+            Self::Pty { pane, job } => Some((pane, job)),
+            Self::ExternalAcp { .. } => None,
+        }
+    }
+
+    fn as_virtual(&self) -> Option<&Arc<VirtualPane>> {
+        match self {
+            Self::ExternalAcp { pane, .. } => Some(pane),
+            Self::Pty { .. } => None,
+        }
+    }
+}
+
 struct TabEntry {
     dto: TabDto,
     cwd: PathBuf,
-    pane: Arc<PtyPane>,
+    backing: TabBacking,
     pane_gen: u64,
-    job: Arc<ProcessJob>,
     hook_token: String,
     tab_token: String,
     artifacts_dir: PathBuf,
@@ -104,7 +218,7 @@ struct TabEntry {
 impl TabEntry {
     fn snapshot_dto(&self) -> TabDto {
         let mut dto = self.dto.clone();
-        let (cols, rows) = self.pane.size();
+        let (cols, rows) = self.backing.size();
         dto.cols = cols;
         dto.rows = rows;
         dto.subagents = self
@@ -121,7 +235,7 @@ struct MuxState {
     next_workspace_index: usize,
     workspaces: HashMap<String, WorkspaceEntry>,
     tabs: HashMap<String, TabEntry>,
-    panes: HashMap<String, Arc<PtyPane>>,
+    panes: HashMap<String, PaneHandle>,
     restarting_tabs: HashSet<String>,
     last_director: Option<PersistedTabRecord>,
     last_subdirectors: Vec<PersistedTabRecord>,
@@ -161,6 +275,7 @@ pub(crate) struct MuxManager {
     runtime: AgentRuntime,
     data_dir: PathBuf,
     admin_token: String,
+    boot_epoch: String,
     config_path: Option<PathBuf>,
     mux_config: Mutex<MuxConfigDto>,
     daemon_addr: Mutex<Option<SocketAddr>>,
@@ -201,10 +316,15 @@ impl MuxManager {
             seed_history_from_persisted(&mut initial_state, &saved);
         }
         let (events_tx, _) = broadcast::channel(MUX_EVENT_CAPACITY);
+        let boot_epoch = generate_token()
+            .ok()
+            .and_then(|t| t.get(..4).map(str::to_owned))
+            .unwrap_or_else(|| "0000".to_owned());
         Self {
             runtime,
             data_dir,
             admin_token,
+            boot_epoch,
             config_path,
             mux_config: Mutex::new(mux_config),
             daemon_addr: Mutex::new(None),
@@ -554,7 +674,7 @@ impl MuxManager {
                 let mut pairs: Vec<(usize, String)> = guard
                     .tabs
                     .values()
-                    .filter(|t| is_entry_alive(t))
+                    .filter(|t| is_entry_alive(t) && !t.backing.is_acp())
                     .map(|t| (t.dto.index, t.dto.id.clone()))
                     .collect();
                 pairs.sort_by_key(|(idx, _)| *idx);
@@ -1108,6 +1228,10 @@ impl MuxManager {
         Ok(dto)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates workspace, enforces limits and session lease, spawns PTY, and registers tab"
+    )]
     async fn create_tab_inner(self: Arc<Self>, req: CreateTabRequest) -> Result<TabDto> {
         self.ensure_notification_dispatcher();
         let mut cwd = self.resolve_initial_tab_cwd(&req)?;
@@ -1150,6 +1274,16 @@ impl MuxManager {
         )?;
         let (resume_session_id, model, auto_transcript_path) =
             self.resolve_create_tab_resume(&req, tab_role, ws_binding.as_ref(), &mut cwd);
+        if let Some(ref sid) = resume_session_id {
+            let conflict = {
+                let guard = lock_unpoisoned(&self.state);
+                find_live_session_id_owner(&guard, req.driver, sid, None)
+            };
+            if let Some(owner) = conflict {
+                self.rollback_tab_slot(is_director, index);
+                return Err(session_lease_conflict_error(sid, &owner));
+            }
+        }
         let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: req.driver,
@@ -1179,9 +1313,11 @@ impl MuxManager {
             workspace_id: ws_binding.map(|w| w.id),
             title: req.title.as_deref(),
             driver: req.driver,
+            transport: TabTransport::Pty,
             cwd: &cwd,
             pane_id: &pane_id,
             role: tab_role,
+            initial_status: TabStatus::Starting,
             model,
             cli_session_id: resume_session_id,
             cols,
@@ -1216,7 +1352,7 @@ impl MuxManager {
     ) {
         {
             let mut guard = lock_unpoisoned(&self.state);
-            guard.panes.insert(pane_id, pane);
+            guard.panes.insert(pane_id, PaneHandle::Pty(pane));
             guard.tabs.insert(tab_id.clone(), entry);
             record_tab_history_locked(&mut guard, &tab_id, false);
         }
@@ -1251,9 +1387,11 @@ impl MuxManager {
         TabEntry {
             dto,
             cwd,
-            pane: Arc::clone(&pane),
+            backing: TabBacking::Pty {
+                pane: Arc::clone(&pane),
+                job,
+            },
             pane_gen: 1,
-            job,
             hook_token,
             tab_token,
             artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
@@ -1410,19 +1548,37 @@ impl MuxManager {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches prompt across both PTY and external ACP tab backings with state rollback"
+    )]
     async fn send_prompt_inner(&self, tab_id: String, req: SendPromptRequest) -> Result<()> {
+        enum PromptDispatch {
+            Pty {
+                driver: AgentDriverKind,
+                cwd: PathBuf,
+                pane: Arc<PtyPane>,
+                cli_session_id: Option<String>,
+                use_codex_queue: bool,
+            },
+            Acp {
+                pane: Arc<VirtualPane>,
+                control_tx: mpsc::UnboundedSender<AcpDaemonMessage>,
+            },
+        }
+
         let prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err(HrnError::Config("prompt cannot be empty".to_owned()));
         }
         let notify_observer = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
-        let (driver, cwd, pane, cli_session_id, use_codex_queue, updated_tab, chat_entry) = {
+        let (dispatch, updated_tab, chat_entry) = {
             let mut guard = lock_unpoisoned(&self.state);
             let tab = guard
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
-            if !tab.pane.is_alive() {
+            if !tab.backing.is_alive() {
                 tab.initial_prompt_pending = false;
                 return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
             }
@@ -1442,26 +1598,68 @@ impl MuxManager {
                 timestamp_ms: tab.dto.updated_at_ms,
             };
             push_chat_entry(&mut tab.dto.chat_history, entry.clone());
-            (
-                tab.dto.driver,
-                tab.cwd.clone(),
-                Arc::clone(&tab.pane),
-                tab.dto.cli_session_id.clone(),
-                use_queue,
-                tab.snapshot_dto(),
-                entry,
-            )
+            let dispatch = match &tab.backing {
+                TabBacking::Pty { pane, .. } => PromptDispatch::Pty {
+                    driver: tab.dto.driver,
+                    cwd: tab.cwd.clone(),
+                    pane: Arc::clone(pane),
+                    cli_session_id: tab.dto.cli_session_id.clone(),
+                    use_codex_queue: use_queue,
+                },
+                TabBacking::ExternalAcp {
+                    pane, control_tx, ..
+                } => PromptDispatch::Acp {
+                    pane: Arc::clone(pane),
+                    control_tx: control_tx.clone(),
+                },
+            };
+            (dispatch, tab.snapshot_dto(), entry)
         };
 
-        submit_prompt_to_pane(
-            driver,
-            &cwd,
-            &pane,
-            cli_session_id.as_deref(),
-            use_codex_queue,
-            &prompt,
-        )
-        .await?;
+        match dispatch {
+            PromptDispatch::Pty {
+                driver,
+                cwd,
+                pane,
+                cli_session_id,
+                use_codex_queue,
+            } => {
+                submit_prompt_to_pane(
+                    driver,
+                    &cwd,
+                    &pane,
+                    cli_session_id.as_deref(),
+                    use_codex_queue,
+                    &prompt,
+                )
+                .await?;
+            }
+            PromptDispatch::Acp { pane, control_tx } => {
+                if control_tx
+                    .send(AcpDaemonMessage::SendPrompt {
+                        prompt: prompt.clone(),
+                    })
+                    .is_err()
+                {
+                    let reverted = {
+                        let mut guard = lock_unpoisoned(&self.state);
+                        guard.tabs.get_mut(&tab_id).map(|tab| {
+                            tab.dto.status = TabStatus::Error;
+                            tab.dto.updated_at_ms = now_unix_ms();
+                            tab.snapshot_dto()
+                        })
+                    };
+                    if let Some(tab) = reverted {
+                        self.emit(MuxEvent::TabUpdated { tab });
+                        self.tab_notify.notify_waiters();
+                    }
+                    return Err(HrnError::Io(format!(
+                        "ACP bridge for tab `{tab_id}` is disconnected"
+                    )));
+                }
+                pane.append_text(&format!("\n\x1b[1;36m❯ [mux send]\x1b[0m {prompt}\n"));
+            }
+        }
         self.emit(MuxEvent::ChatMessage {
             tab_id: tab_id.clone(),
             entry: chat_entry,
@@ -1501,10 +1699,23 @@ impl MuxManager {
         };
 
         let driver = removed.dto.driver;
-        graceful_exit_pane(driver, &removed.pane).await;
-        let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, removed.pane.wait()).await;
-        let _ = removed.job.terminate();
-        let _ = removed.pane.kill();
+        match removed.backing {
+            TabBacking::Pty { pane, job } => {
+                graceful_exit_pane(driver, &pane).await;
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, pane.wait()).await;
+                let _ = job.terminate();
+                let _ = pane.kill();
+            }
+            TabBacking::ExternalAcp {
+                pane,
+                sub_job,
+                control_tx,
+            } => {
+                let _ = control_tx.send(AcpDaemonMessage::Close);
+                pane.mark_exited();
+                let _ = sub_job.terminate();
+            }
+        }
 
         let worktrees: Vec<String> = removed
             .subagents
@@ -1576,6 +1787,16 @@ impl MuxManager {
             req.fresh,
             req.resume_session_id.as_deref(),
         );
+        if let Some(ref sid) = resume_session_id {
+            let conflict = {
+                let guard = lock_unpoisoned(&self.state);
+                find_live_session_id_owner(&guard, effective_driver, sid, Some(&tab_id))
+            };
+            if let Some(owner) = conflict {
+                self.mark_tab_restart_failed(&tab_id);
+                return Err(session_lease_conflict_error(sid, &owner));
+            }
+        }
 
         let hook_token = generate_token()?;
         let tab_token = generate_token()?;
@@ -1636,8 +1857,10 @@ impl MuxManager {
             let mut guard = lock_unpoisoned(&self.state);
             if let Some(tab) = guard.tabs.get_mut(&spec.tab_id) {
                 tab.pane_gen = spec.next_pane_gen;
-                tab.pane = Arc::clone(&spec.new_pane);
-                tab.job = spec.new_job;
+                tab.backing = TabBacking::Pty {
+                    pane: Arc::clone(&spec.new_pane),
+                    job: spec.new_job,
+                };
                 tab.hook_token = spec.hook_token;
                 tab.tab_token = spec.tab_token;
                 tab.cleanup_guards = spec.new_cleanup_guards;
@@ -1671,7 +1894,9 @@ impl MuxManager {
                 ));
                 let dto = tab.snapshot_dto();
                 guard.panes.remove(&spec.old_pane_id);
-                guard.panes.insert(spec.new_pane_id, spec.new_pane);
+                guard
+                    .panes
+                    .insert(spec.new_pane_id, PaneHandle::Pty(spec.new_pane));
                 record_tab_history_locked(&mut guard, &spec.tab_id, false);
                 Ok(dto)
             } else {
@@ -1692,6 +1917,10 @@ impl MuxManager {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates restartability, guards ACP tabs, cancels subagents, and snapshots PTY state"
+    )]
     fn prepare_tab_restart(&self, tab_id: &str) -> Result<PreparedTabRestart> {
         let mut guard = lock_unpoisoned(&self.state);
         if guard.restarting_tabs.contains(tab_id) {
@@ -1704,6 +1933,21 @@ impl MuxManager {
                 .tabs
                 .get(tab_id)
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            if tab.backing.is_acp() {
+                let hint = tab.dto.cli_session_id.as_deref().map_or_else(
+                    || format!("hrn mux new --driver {}", tab.dto.driver.as_str()),
+                    |sid| {
+                        format!(
+                            "hrn mux new --driver {} --resume {sid}",
+                            tab.dto.driver.as_str()
+                        )
+                    },
+                );
+                return Err(HrnError::Config(format!(
+                    "tab `{tab_id}` is managed by an external ACP host and cannot be restarted in place; \
+                     close it in the IDE or resume in TUI via `{hint}`"
+                )));
+            }
             (
                 tab.cwd.clone(),
                 tab.dto.effective_role(),
@@ -1768,7 +2012,12 @@ impl MuxManager {
         tab.subagents.clear();
         tab.sub_order.clear();
 
-        let (old_cols, old_rows) = tab.pane.size();
+        let Some((old_pane_ref, old_job_ref)) = tab.backing.as_pty() else {
+            return Err(HrnError::Config(format!(
+                "tab `{tab_id}` is not backed by a local PTY and cannot be restarted in place"
+            )));
+        };
+        let (old_cols, old_rows) = old_pane_ref.size();
         let prepared = PreparedTabRestart {
             role,
             ws_binding,
@@ -1778,8 +2027,8 @@ impl MuxManager {
             old_cli_session_id: tab.dto.cli_session_id.clone(),
             old_transcript_path: tab.dto.transcript_path.clone(),
             old_pane_id: tab.dto.pane_id.clone(),
-            old_pane: Arc::clone(&tab.pane),
-            old_job: Arc::clone(&tab.job),
+            old_pane: Arc::clone(old_pane_ref),
+            old_job: Arc::clone(old_job_ref),
             old_cleanup_guards: std::mem::take(&mut tab.cleanup_guards),
             old_cols,
             old_rows,
@@ -1861,7 +2110,8 @@ impl MuxManager {
                 .tabs
                 .values()
                 .filter(|t| {
-                    (scope_workspace.is_none() || t.dto.effective_role() == TabRole::Session)
+                    !t.backing.is_acp()
+                        && (scope_workspace.is_none() || t.dto.effective_role() == TabRole::Session)
                         && matches_filters(t)
                 })
                 .map(|t| (t.dto.index, t.dto.id.clone()))
@@ -1975,7 +2225,8 @@ impl MuxManager {
                     .tabs
                     .values()
                     .filter(|t| {
-                        t.dto.workspace_id.as_deref() == Some(ws.id.as_str())
+                        !t.backing.is_acp()
+                            && t.dto.workspace_id.as_deref() == Some(ws.id.as_str())
                             && t.dto.effective_role() == TabRole::Session
                     })
                     .map(PrunableCandidate::from_entry)
@@ -2005,6 +2256,7 @@ impl MuxManager {
                 let all: Vec<PrunableCandidate> = guard
                     .tabs
                     .values()
+                    .filter(|t| !t.backing.is_acp())
                     .map(PrunableCandidate::from_entry)
                     .collect();
                 (all.len(), select_oldest_prunable_id(&all))
@@ -2044,7 +2296,7 @@ impl MuxManager {
                         .is_none_or(|ws| t.dto.workspace_id.as_deref() == Some(ws))
                 })
                 .filter(|t| {
-                    prunable_priority(t.dto.effective_role(), t.dto.status, t.pane.is_alive())
+                    prunable_priority(t.dto.effective_role(), t.dto.status, t.backing.is_alive())
                         .is_some()
                 })
                 .map(|t| (t.dto.index, t.dto.id.clone()))
@@ -2170,6 +2422,30 @@ impl MuxManager {
     ) -> Result<TabHookOutcome> {
         let (notify_enabled, _) = self.orchestrator_notify_config();
         let mut guard = lock_unpoisoned(&self.state);
+        let tab_driver = guard
+            .tabs
+            .get(tab_id)
+            .map(|t| t.dto.driver)
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+
+        let candidate_sid = action
+            .cli_session_id
+            .filter(|sid| {
+                tab_driver == AgentDriverKind::Shell
+                    || is_valid_session_id_for_driver(tab_driver, sid)
+            })
+            .filter(|sid| {
+                find_live_session_id_owner(&guard, tab_driver, sid, Some(tab_id)).is_none()
+            });
+        let derived_sid = action
+            .transcript_path
+            .as_deref()
+            .filter(|_| tab_driver != AgentDriverKind::Shell)
+            .and_then(|tp| extract_session_id_from_transcript(tab_driver, tp))
+            .filter(|sid| {
+                find_live_session_id_owner(&guard, tab_driver, sid, Some(tab_id)).is_none()
+            });
+
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
         };
@@ -2180,10 +2456,7 @@ impl MuxManager {
             tab.dto.status = status;
         }
         let mut session_meta_changed = false;
-        let tab_driver = tab.dto.driver;
-        if let Some(sid) = action.cli_session_id
-            && (tab_driver == AgentDriverKind::Shell
-                || is_valid_session_id_for_driver(tab_driver, &sid))
+        if let Some(sid) = candidate_sid
             && tab.dto.cli_session_id.as_deref() != Some(sid.as_str())
         {
             tab.dto.cli_session_id = Some(sid);
@@ -2191,12 +2464,10 @@ impl MuxManager {
         }
         if let Some(tp) = action.transcript_path {
             if tab.dto.transcript_path.as_deref() != Some(tp.as_str()) {
-                tab.dto.transcript_path = Some(tp.clone());
+                tab.dto.transcript_path = Some(tp);
                 session_meta_changed = true;
             }
-            if tab_driver != AgentDriverKind::Shell
-                && let Some(derived) = extract_session_id_from_transcript(tab_driver, &tp)
-            {
+            if let Some(derived) = derived_sid {
                 let needs_sync = tab
                     .dto
                     .cli_session_id
@@ -2207,6 +2478,9 @@ impl MuxManager {
                     session_meta_changed = true;
                 }
             }
+        }
+        if tab.backing.is_acp() && turn_finished && tab.dto.status == TabStatus::Idle {
+            tab.dto.turn_done_at_ms = Some(now);
         }
 
         let chats = record_hook_chat_entries(
@@ -2277,12 +2551,17 @@ impl MuxManager {
             .get_mut(tab_id)
             .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
         tab.sub_seq = tab.sub_seq.saturating_add(1);
+        let sub_id = if tab.backing.is_acp() {
+            format!("sub_{}_{:02}", self.boot_epoch, tab.sub_seq)
+        } else {
+            format!("sub_{:02}", tab.sub_seq)
+        };
         Ok(SubagentSlot {
-            sub_id: format!("sub_{:02}", tab.sub_seq),
+            sub_id,
             tab_cwd: tab.cwd.clone(),
             artifacts_dir: tab.artifacts_dir.clone(),
             hook_token: tab.hook_token.clone(),
-            tab_job: Arc::clone(&tab.job),
+            tab_job: tab.backing.job_for_subs(),
         })
     }
 
@@ -2383,7 +2662,7 @@ impl MuxManager {
             let mut guard = lock_unpoisoned(&self.state);
             guard
                 .panes
-                .insert(pane_id.clone(), Arc::clone(&spawned.pane));
+                .insert(pane_id.clone(), PaneHandle::Pty(Arc::clone(&spawned.pane)));
         }
         if let Err(err) = self.insert_subagent(
             &tab_id,
@@ -2631,7 +2910,7 @@ impl MuxManager {
                         if tab_matches_wait_mode(
                             req.mode,
                             &dto,
-                            tab.pane.is_alive(),
+                            tab.backing.is_alive(),
                             tab.initial_prompt_pending,
                             initial_status.get(tid).copied(),
                         ) {
@@ -2693,9 +2972,13 @@ impl MuxManager {
             if tab.dto.effective_role() == TabRole::Session || tab.inbox.is_empty() {
                 continue;
             }
-            if !tab.pane.is_alive() || tab.dto.status != TabStatus::Idle {
+            let Some((pane, _)) = tab.backing.as_pty() else {
+                continue;
+            };
+            if !pane.is_alive() || tab.dto.status != TabStatus::Idle {
                 continue;
             }
+            let pane = Arc::clone(pane);
             match tab.inbox.readiness(now, max_per_hour) {
                 InboxReadiness::Empty => {}
                 InboxReadiness::Wait(delay) => {
@@ -2745,7 +3028,7 @@ impl MuxManager {
                         tab_id: tab.dto.id.clone(),
                         driver: tab.dto.driver,
                         cwd: tab.cwd.clone(),
-                        pane: Arc::clone(&tab.pane),
+                        pane,
                         cli_session_id: tab.dto.cli_session_id.clone(),
                         use_codex_queue: use_queue,
                         prompt,
@@ -2863,6 +3146,331 @@ impl MuxManager {
         })
         .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
     }
+
+    fn mark_tab_human_input(&self, tab_id: &str) {
+        let now = Instant::now();
+        let mut guard = lock_unpoisoned(&self.state);
+        if let Some(tab) = guard.tabs.get_mut(tab_id) {
+            tab.inbox.mark_human_input(now);
+            let has_running_subagents = tab
+                .subagents
+                .values()
+                .any(|entry| !entry.dto.status.is_terminal());
+            if should_disarm_watchers_on_human_input(
+                tab.dto.effective_role(),
+                tab.dto.status,
+                tab.initial_prompt_pending,
+                has_running_subagents,
+                true,
+            ) {
+                disarm_watchers_on_human_takeover(&mut tab.watchers);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates ACP driver/cwd/lease, allocates VirtualPane+ProcessJob, and registers tab"
+    )]
+    async fn acp_register_bridge_inner(
+        self: Arc<Self>,
+        req: AcpBridgeRegister,
+    ) -> Result<AcpBridgeAttachment> {
+        self.ensure_notification_dispatcher();
+        if !matches!(req.driver, AgentDriverKind::Agy | AgentDriverKind::Hrn) {
+            return Err(HrnError::Config(format!(
+                "ACP bridge only supports `agy` and `hrn` drivers (got `{}`)",
+                req.driver.as_str()
+            )));
+        }
+        let cwd = PathBuf::from(&req.cwd);
+        if !cwd.is_dir() {
+            return Err(HrnError::Config(format!(
+                "`cwd` is not a directory: {}",
+                cwd.display()
+            )));
+        }
+        let explicit_ws = self.validate_requested_workspace(req.workspace_id.as_deref(), false)?;
+        let ws_binding = self.resolve_or_create_workspace_binding(explicit_ws, &cwd)?;
+
+        let cli_session_id = req
+            .cli_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_session_id_for_driver(req.driver, s))
+            .map(str::to_owned);
+
+        if let Some(ref sid) = cli_session_id {
+            let conflict = {
+                let guard = lock_unpoisoned(&self.state);
+                find_live_session_id_owner(&guard, req.driver, sid, None)
+            };
+            if let Some(owner) = conflict {
+                if req.takeover && owner.role == TabRole::Session {
+                    let _ = self.close_tab_inner(owner.tab_id).await;
+                } else {
+                    return Err(session_lease_conflict_error(sid, &owner));
+                }
+            }
+        }
+
+        let base_url = self.base_url()?;
+        let hook_token = generate_token()?;
+        let tab_token = generate_token()?;
+        let sub_job = Arc::new(ProcessJob::new()?);
+        let (tab_id, index) = self.allocate_tab_slot(false);
+        let pane_id = format!("pane_{tab_id}");
+        let cols: u16 = 120;
+        let rows: u16 = 36;
+        let pane = Arc::new(VirtualPane::new(cols, rows));
+        let transport = TabTransport::Acp {
+            client: req.client.clone(),
+        };
+        let client_tag = transport.client_badge().unwrap_or_else(|| "ACP".to_owned());
+        pane.append_text(&format!(
+            "\x1b[2m── {} · {} ({}) ──\x1b[0m\n",
+            req.driver.as_str().to_ascii_uppercase(),
+            client_tag,
+            cwd.display()
+        ));
+
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut dto = build_initial_tab_dto(InitialTabDtoSpec {
+            tab_id: &tab_id,
+            index,
+            workspace_id: Some(ws_binding.id),
+            title: req.title.as_deref(),
+            driver: req.driver,
+            transport,
+            cwd: &cwd,
+            pane_id: &pane_id,
+            role: TabRole::Session,
+            initial_status: TabStatus::Idle,
+            model: req.model,
+            cli_session_id: cli_session_id.clone(),
+            cols,
+            rows,
+        });
+        dto.transcript_path = req
+            .transcript_path
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let entry = TabEntry {
+            dto: dto.clone(),
+            cwd,
+            backing: TabBacking::ExternalAcp {
+                pane: Arc::clone(&pane),
+                sub_job,
+                control_tx,
+            },
+            pane_gen: 1,
+            hook_token,
+            tab_token: tab_token.clone(),
+            artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
+            cleanup_guards: Vec::new(),
+            exit_watcher: None,
+            ready_watcher: None,
+            prompt_count: 0,
+            initial_prompt_pending: false,
+            watchers: HashMap::new(),
+            inbox: OrchestratorInbox::default(),
+            sub_seq: 0,
+            subagents: HashMap::new(),
+            sub_order: Vec::new(),
+        };
+
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            if let Some(ref sid) = cli_session_id
+                && let Some(owner) = find_live_session_id_owner(&guard, req.driver, sid, None)
+            {
+                if guard.next_tab_index == index.saturating_add(1) {
+                    guard.next_tab_index = index;
+                }
+                return Err(session_lease_conflict_error(sid, &owner));
+            }
+            guard.panes.insert(pane_id, PaneHandle::Virtual(pane));
+            guard.tabs.insert(tab_id.clone(), entry);
+        }
+
+        self.emit(MuxEvent::TabCreated { tab: dto.clone() });
+        self.tab_notify.notify_waiters();
+
+        Ok(AcpBridgeAttachment {
+            tab_id,
+            registered: AcpDaemonMessage::Registered {
+                tab: Box::new(dto),
+                tab_token,
+                mux_url: base_url,
+                system_prompt: acp_session_system_prompt(),
+            },
+            outbound_rx: control_rx,
+        })
+    }
+
+    fn apply_acp_metadata_update(
+        &self,
+        tab_id: &str,
+        title: Option<&str>,
+        model: Option<&str>,
+        cli_session_id: Option<&str>,
+        transcript_path: Option<&str>,
+    ) -> Result<()> {
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let driver = guard
+                .tabs
+                .get(tab_id)
+                .map(|t| t.dto.driver)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+
+            let clean_sid = cli_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| is_valid_session_id_for_driver(driver, s))
+                .map(str::to_owned);
+            if let Some(ref sid) = clean_sid
+                && let Some(owner) = find_live_session_id_owner(&guard, driver, sid, Some(tab_id))
+            {
+                return Err(session_lease_conflict_error(sid, &owner));
+            }
+
+            let tab = guard
+                .tabs
+                .get_mut(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            let mut changed = false;
+            if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty())
+                && tab.dto.title != t
+            {
+                t.clone_into(&mut tab.dto.title);
+                changed = true;
+            }
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty())
+                && tab.dto.model.as_deref() != Some(m)
+            {
+                tab.dto.model = Some(m.to_owned());
+                changed = true;
+            }
+            if let Some(sid) = clean_sid
+                && tab.dto.cli_session_id.as_deref() != Some(sid.as_str())
+            {
+                tab.dto.cli_session_id = Some(sid);
+                changed = true;
+            }
+            if let Some(tp) = transcript_path.map(str::trim).filter(|s| !s.is_empty())
+                && tab.dto.transcript_path.as_deref() != Some(tp)
+            {
+                tab.dto.transcript_path = Some(tp.to_owned());
+                changed = true;
+            }
+            if changed {
+                tab.dto.updated_at_ms = now_unix_ms();
+                Some(tab.snapshot_dto())
+            } else {
+                None
+            }
+        };
+        if let Some(dto) = updated {
+            self.emit(MuxEvent::TabUpdated { tab: dto });
+            self.tab_notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    fn acp_bridge_event_inner(&self, tab_id: &str, event: AcpBridgeEvent) -> Result<()> {
+        match event {
+            AcpBridgeEvent::Hook { body } => self.ingest_hook_inner(tab_id, None, &body),
+            AcpBridgeEvent::HumanInput => {
+                self.mark_tab_human_input(tab_id);
+                Ok(())
+            }
+            AcpBridgeEvent::Metadata {
+                title,
+                model,
+                cli_session_id,
+                transcript_path,
+            } => self.apply_acp_metadata_update(
+                tab_id,
+                title.as_deref(),
+                model.as_deref(),
+                cli_session_id.as_deref(),
+                transcript_path.as_deref(),
+            ),
+            AcpBridgeEvent::ScreenChunk { text } => {
+                let pane = {
+                    let guard = lock_unpoisoned(&self.state);
+                    guard
+                        .tabs
+                        .get(tab_id)
+                        .and_then(|t| t.backing.as_virtual().cloned())
+                };
+                if let Some(vp) = pane {
+                    vp.append_text(&text);
+                }
+                Ok(())
+            }
+            AcpBridgeEvent::Close { exit_code } => {
+                self.acp_bridge_disconnected_inner(tab_id, exit_code);
+                Ok(())
+            }
+        }
+    }
+
+    fn acp_bridge_disconnected_inner(&self, tab_id: &str, exit_code: Option<i32>) {
+        let (notify_enabled, _) = self.orchestrator_notify_config();
+        let outcome = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let Some(tab) = guard.tabs.get_mut(tab_id) else {
+                return;
+            };
+            if !tab.backing.is_alive()
+                && matches!(tab.dto.status, TabStatus::Exited | TabStatus::Error)
+            {
+                return;
+            }
+            let prev_status = tab.dto.status;
+            if let Some(vp) = tab.backing.as_virtual() {
+                vp.mark_exited();
+            }
+            let sub_job = tab.backing.job_for_subs();
+            for sub in tab.subagents.values() {
+                sub.cancel.cancel();
+            }
+            tab.initial_prompt_pending = false;
+            let code = exit_code.unwrap_or(0);
+            tab.dto.exit_code = Some(code);
+            tab.dto.status = if code == 0 {
+                TabStatus::Exited
+            } else {
+                TabStatus::Error
+            };
+            tab.dto.updated_at_ms = now_unix_ms();
+            let dto = tab.snapshot_dto();
+            record_tab_history_locked(&mut guard, tab_id, true);
+            let enqueued = on_tab_status_transition_locked(
+                &mut guard,
+                tab_id,
+                prev_status,
+                false,
+                notify_enabled,
+            );
+            Some((dto, sub_job, enqueued))
+        };
+
+        if let Some((dto, sub_job, enqueued)) = outcome {
+            let _ = sub_job.terminate();
+            self.emit(MuxEvent::TabUpdated { tab: dto });
+            self.persist_live_sessions();
+            self.sub_notify.notify_waiters();
+            self.tab_notify.notify_waiters();
+            if enqueued {
+                self.inbox_notify.notify_waiters();
+            }
+        }
+    }
 }
 
 /// Thin newtype implementing [`MuxBackend`] for a shared [`Arc<MuxManager>`].
@@ -2978,19 +3586,35 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn pane_write_raw(&self, pane_id: String, data: Vec<u8>) -> BoxFuture<Result<()>> {
-        let submits_line = data.contains(&b'\r') || data.contains(&b'\n');
-        self.0.mark_pane_human_input(&pane_id, submits_line);
         let pane = {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
         };
-        let res = pane
-            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
-            .and_then(|pane| pane.write_input(&data));
+        let res = match pane {
+            None => Err(HrnError::Store(format!("unknown pane `{pane_id}`"))),
+            Some(PaneHandle::Virtual(_)) => Err(virtual_pane_readonly_error(&pane_id)),
+            Some(PaneHandle::Pty(pty)) => {
+                let submits_line = data.contains(&b'\r') || data.contains(&b'\n');
+                self.0.mark_pane_human_input(&pane_id, submits_line);
+                pty.write_input(&data)
+            }
+        };
         Box::pin(async move { res })
     }
 
     fn pane_input(&self, pane_id: String, req: PtyInputRequest) -> BoxFuture<Result<()>> {
+        let pane = {
+            let guard = lock_unpoisoned(&self.0.state);
+            guard.panes.get(&pane_id).cloned()
+        };
+        let Some(pane) = pane else {
+            return Box::pin(
+                async move { Err(HrnError::Store(format!("unknown pane `{pane_id}`"))) },
+            );
+        };
+        let Some(pty) = pane.as_pty().cloned() else {
+            return Box::pin(async move { Err(virtual_pane_readonly_error(&pane_id)) });
+        };
         let submits_line = req.submit_enter
             || req
                 .text
@@ -3001,28 +3625,23 @@ impl MuxBackend for MuxBackendHandle {
                     .is_ok_and(|bytes| bytes.contains(&b'\r') || bytes.contains(&b'\n'))
             });
         self.0.mark_pane_human_input(&pane_id, submits_line);
-        let pane = {
-            let guard = lock_unpoisoned(&self.0.state);
-            guard.panes.get(&pane_id).cloned()
-        };
         Box::pin(async move {
-            let pane = pane.ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))?;
             if let Some(b64) = req.data_base64 {
                 let bytes = B64
                     .decode(b64.as_bytes())
                     .map_err(|e| HrnError::Config(format!("invalid base64 input: {e}")))?;
-                pane.write_input(&bytes)?;
+                pty.write_input(&bytes)?;
             }
             if let Some(text) = req.text {
                 if req.bracketed_paste {
-                    pane.write_bracketed_paste(&text)?;
+                    pty.write_bracketed_paste(&text)?;
                 } else {
-                    pane.write_input(text.as_bytes())?;
+                    pty.write_input(text.as_bytes())?;
                 }
             }
             if req.submit_enter {
                 tokio::time::sleep(PASTE_ENTER_DELAY).await;
-                pane.write_input(b"\r")?;
+                pty.write_input(b"\r")?;
             }
             Ok(())
         })
@@ -3033,9 +3652,11 @@ impl MuxBackend for MuxBackendHandle {
             let guard = lock_unpoisoned(&self.0.state);
             guard.panes.get(&pane_id).cloned()
         };
-        let res = pane
-            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
-            .and_then(|p| p.resize(cols, rows));
+        let res = match pane {
+            None => Err(HrnError::Store(format!("unknown pane `{pane_id}`"))),
+            Some(PaneHandle::Virtual(_)) => Err(virtual_pane_readonly_error(&pane_id)),
+            Some(PaneHandle::Pty(pty)) => pty.resize(cols, rows),
+        };
         Box::pin(async move { res })
     }
 
@@ -3368,6 +3989,33 @@ impl MuxBackend for MuxBackendHandle {
             .workspace_pane_snapshot_inner(&workspace_id, &pane_id);
         Box::pin(async move { res })
     }
+
+    fn is_virtual_pane(&self, pane_id: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        guard.panes.get(pane_id).is_some_and(PaneHandle::is_virtual)
+    }
+
+    fn acp_register_bridge(
+        &self,
+        req: AcpBridgeRegister,
+    ) -> BoxFuture<Result<AcpBridgeAttachment>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.acp_register_bridge_inner(req).await })
+    }
+
+    fn acp_bridge_event(&self, tab_id: String, event: AcpBridgeEvent) -> BoxFuture<Result<()>> {
+        let res = self.0.acp_bridge_event_inner(&tab_id, event);
+        Box::pin(async move { res })
+    }
+
+    fn acp_bridge_disconnected(
+        &self,
+        tab_id: String,
+        exit_code: Option<i32>,
+    ) -> BoxFuture<Result<()>> {
+        self.0.acp_bridge_disconnected_inner(&tab_id, exit_code);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct TabSpawnSpec<'a> {
@@ -3602,7 +4250,7 @@ async fn wait_for_tab_ready(mgr: &MuxManager, tab_id: &str) {
             guard
                 .tabs
                 .get(tab_id)
-                .is_none_or(|t| !t.pane.is_alive() || t.dto.status == TabStatus::Idle)
+                .is_none_or(|t| !t.backing.is_alive() || t.dto.status == TabStatus::Idle)
         };
         if ready {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3618,9 +4266,11 @@ struct InitialTabDtoSpec<'a> {
     workspace_id: Option<String>,
     title: Option<&'a str>,
     driver: AgentDriverKind,
+    transport: TabTransport,
     cwd: &'a Path,
     pane_id: &'a str,
     role: TabRole,
+    initial_status: TabStatus,
     model: Option<String>,
     cli_session_id: Option<String>,
     cols: u16,
@@ -3635,11 +4285,12 @@ fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
         workspace_id: spec.workspace_id,
         title: default_tab_title(spec.title, spec.driver, spec.role),
         driver: spec.driver,
+        transport: spec.transport,
         cwd: spec.cwd.to_string_lossy().into_owned(),
         pane_id: spec.pane_id.to_owned(),
         is_conductor: spec.role == TabRole::Director,
         role: spec.role,
-        status: TabStatus::Starting,
+        status: spec.initial_status,
         model: spec.model,
         cli_session_id: spec.cli_session_id,
         transcript_path: None,
@@ -3891,8 +4542,67 @@ struct PreparedTabRestart {
     fallback_history: Option<PersistedTabRecord>,
 }
 
+struct SessionLeaseOwner {
+    tab_id: String,
+    role: TabRole,
+    is_acp: bool,
+}
+
+fn find_live_session_id_owner(
+    state: &MuxState,
+    driver: AgentDriverKind,
+    session_id: &str,
+    exclude_tab_id: Option<&str>,
+) -> Option<SessionLeaseOwner> {
+    if driver == AgentDriverKind::Shell {
+        return None;
+    }
+    let needle = session_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    state.tabs.values().find_map(|tab| {
+        if exclude_tab_id == Some(tab.dto.id.as_str()) {
+            return None;
+        }
+        if tab.dto.driver != driver || !is_entry_alive(tab) {
+            return None;
+        }
+        (tab.dto.cli_session_id.as_deref() == Some(needle)).then(|| SessionLeaseOwner {
+            tab_id: tab.dto.id.clone(),
+            role: tab.dto.effective_role(),
+            is_acp: tab.backing.is_acp(),
+        })
+    })
+}
+
+fn session_lease_conflict_error(session_id: &str, owner: &SessionLeaseOwner) -> HrnError {
+    let transport = if owner.is_acp { "ACP" } else { "PTY" };
+    HrnError::Config(format!(
+        "session `{session_id}` is already active in tab `{}` ({transport}); \
+         close that tab before resuming here to avoid transcript corruption",
+        owner.tab_id
+    ))
+}
+
+fn virtual_pane_readonly_error(pane_id: &str) -> HrnError {
+    HrnError::Config(format!(
+        "pane `{pane_id}` is a read-only virtual ACP pane; use `hrn mux send <tab> <prompt>` instead"
+    ))
+}
+
+fn acp_session_system_prompt() -> String {
+    "You are a Main Agent (L1 Session) connected to an active `hrn-mux` daemon session. \
+     You can fan out flat (depth = 1) Task subagents via `hrn sub`: \
+     `hrn sub spawn --role <scout|implementer|reviewer|codex|claude|agy> --prompt \"...\" [--worktree]`, \
+     `hrn sub batch --json '[...]' --wait`, `hrn sub list`, `hrn sub wait <id>`, `hrn sub result <id>`. \
+     Always read full subagent outputs via `hrn sub result <id>` (do not assume raw artifact paths remain stable across daemon restarts). \
+     Your session is strictly isolated from sibling sessions and other workspaces."
+        .to_owned()
+}
+
 fn is_entry_alive(entry: &TabEntry) -> bool {
-    entry.pane.is_alive() && !matches!(entry.dto.status, TabStatus::Exited | TabStatus::Error)
+    entry.backing.is_alive() && !matches!(entry.dto.status, TabStatus::Exited | TabStatus::Error)
 }
 
 fn should_replace_orchestrator_history(
@@ -3934,7 +4644,7 @@ fn seed_history_from_persisted(state: &mut MuxState, saved: &PersistedMuxState) 
 
 fn build_persisted_record_locked(state: &MuxState, tab_id: &str) -> Option<PersistedTabRecord> {
     let tab = state.tabs.get(tab_id)?;
-    let (cols, rows) = tab.pane.size();
+    let (cols, rows) = tab.backing.size();
     let workspace_cwd = tab
         .dto
         .workspace_id
@@ -4432,7 +5142,7 @@ impl PrunableCandidate {
             id: entry.dto.id.clone(),
             role: entry.dto.effective_role(),
             status: entry.dto.status,
-            alive: entry.pane.is_alive(),
+            alive: entry.backing.is_alive(),
             updated_at_ms: entry.dto.updated_at_ms,
             index: entry.dto.index,
         }
@@ -4708,6 +5418,266 @@ Do you want to proceed?\n\
             detect_git_branch(&wt_dir).as_deref(),
             Some("feat/workspaces")
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct DummyLlm;
+
+    impl hrn_kernel::LlmProvider for DummyLlm {
+        fn stream_chat<'a>(
+            &'a self,
+            _request: &'a hrn_kernel::LlmRequest,
+            _cancel: &'a CancelFlag,
+            _sink: &'a dyn hrn_kernel::ChunkSink,
+        ) -> hrn_kernel::ScopedFuture<'a, Result<hrn_kernel::LlmResponse>> {
+            Box::pin(async { Err(HrnError::Internal("dummy llm".to_owned())) })
+        }
+
+        fn models(&self) -> Vec<hrn_kernel::ModelInfo> {
+            Vec::new()
+        }
+    }
+
+    fn make_test_manager(tag: &str, cfg: MuxConfigDto) -> (Arc<MuxManager>, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "hrn-mux-mgr-acp-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&work_dir).expect("mkdir work");
+        let store = Arc::new(hrn_edge_store::SqliteStore::open_in_memory().expect("mem store"));
+        let runtime = AgentRuntime::new(
+            Arc::new(DummyLlm),
+            store,
+            hrn_harness::ToolRegistry::new(),
+            Arc::new(hrn_edge_tools::StdWorkspaceFs),
+            hrn_harness::HarnessConfig::default(),
+        );
+        let mgr = Arc::new(MuxManager::new_with_config(
+            runtime,
+            data_dir,
+            "admin-test-token".to_owned(),
+            cfg,
+            None,
+        ));
+        mgr.set_daemon_addr(SocketAddr::from(([127, 0, 0, 1], 49123)));
+        (mgr, base)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies full ACP bridge lifecycle, leases, guards, limits, and persistence together"
+    )]
+    async fn acp_bridge_lifecycle_leases_guards_limits_and_persistence() {
+        let cfg = MuxConfigDto {
+            persist_sessions: true,
+            max_tabs_per_workspace: 1,
+            max_total_tabs: 1,
+            ..MuxConfigDto::default()
+        };
+        let (mgr, base) = make_test_manager("lifecycle", cfg);
+        let work_dir = base.join("work");
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+        let sid = "11111111-2222-3333-4444-555555555555".to_owned();
+
+        // 1. Register first ACP tab (driver = agy, client = zed).
+        let mut att1 = handle
+            .acp_register_bridge(AcpBridgeRegister {
+                driver: AgentDriverKind::Agy,
+                cwd: work_dir.to_string_lossy().into_owned(),
+                workspace_id: None,
+                title: Some("Zed Thread 1".to_owned()),
+                model: Some("claude-opus-4-6".to_owned()),
+                cli_session_id: Some(sid.clone()),
+                transcript_path: None,
+                client: Some("zed".to_owned()),
+                takeover: false,
+            })
+            .await
+            .expect("register acp 1");
+
+        let tab1 = match &att1.registered {
+            AcpDaemonMessage::Registered { tab, .. } => (**tab).clone(),
+            other => panic!("expected Registered, got {other:?}"),
+        };
+        assert_eq!(tab1.display_badge(), "AGY·ZED");
+        assert!(handle.is_virtual_pane(&tab1.pane_id));
+
+        // 2. Server-side guards block raw PTY write, resize, and in-place restart.
+        assert!(
+            handle
+                .pane_write_raw(tab1.pane_id.clone(), b"hi".to_vec())
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .pane_input(
+                    tab1.pane_id.clone(),
+                    PtyInputRequest {
+                        text: Some("hi".to_owned()),
+                        ..PtyInputRequest::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .pane_resize(tab1.pane_id.clone(), 80, 24)
+                .await
+                .is_err()
+        );
+        assert!(
+            handle
+                .restart_tab(tab1.id.clone(), RestartTabRequest::default())
+                .await
+                .is_err()
+        );
+
+        // 3. Exclusive `cli_session_id` lease blocks duplicate registration without takeover.
+        let dup = handle
+            .acp_register_bridge(AcpBridgeRegister {
+                driver: AgentDriverKind::Agy,
+                cwd: work_dir.to_string_lossy().into_owned(),
+                workspace_id: None,
+                title: Some("Duplicate".to_owned()),
+                model: None,
+                cli_session_id: Some(sid.clone()),
+                transcript_path: None,
+                client: Some("zed".to_owned()),
+                takeover: false,
+            })
+            .await;
+        assert!(dup.is_err(), "duplicate lease without takeover must fail");
+
+        // 4. Epoch-unique sub_id for ACP tabs (`sub_<4-hex>_01`).
+        let slot = mgr
+            .allocate_subagent_slot(&tab1.id)
+            .expect("alloc sub slot");
+        assert!(
+            slot.sub_id
+                .starts_with(&format!("sub_{}_01", mgr.boot_epoch)),
+            "unexpected ACP sub_id: {}",
+            slot.sub_id
+        );
+
+        // 5. Bidirectional `send_prompt` delivers `SendPrompt` and `Stop` stamps `turn_done_at_ms`.
+        handle
+            .send_prompt(
+                tab1.id.clone(),
+                SendPromptRequest {
+                    prompt: "check status".to_owned(),
+                    notify_tab_id: None,
+                },
+            )
+            .await
+            .expect("send prompt to ACP tab");
+        let delivered = att1.outbound_rx.recv().await.expect("recv SendPrompt");
+        assert!(
+            matches!(delivered, AcpDaemonMessage::SendPrompt { ref prompt } if prompt == "check status")
+        );
+        let working_snap = handle.get_tab(tab1.id.clone()).await.expect("get working");
+        assert_eq!(working_snap.status, TabStatus::Working);
+
+        handle
+            .acp_bridge_event(
+                tab1.id.clone(),
+                AcpBridgeEvent::ScreenChunk {
+                    text: "All green!\n".to_owned(),
+                },
+            )
+            .await
+            .expect("screen chunk");
+        handle
+            .acp_bridge_event(
+                tab1.id.clone(),
+                AcpBridgeEvent::Hook {
+                    body: HookIngestBody {
+                        driver: "agy".to_owned(),
+                        event: "Stop".to_owned(),
+                        payload: serde_json::json!({ "last_assistant_message": "All green!" }),
+                    },
+                },
+            )
+            .await
+            .expect("stop hook");
+        let idle_snap = handle.get_tab(tab1.id.clone()).await.expect("get idle");
+        assert_eq!(idle_snap.status, TabStatus::Idle);
+        assert!(idle_snap.turn_done_at_ms.is_some());
+        assert_eq!(idle_snap.last_message.as_deref(), Some("All green!"));
+        let pane_snap = handle
+            .pane_snapshot(tab1.pane_id.clone())
+            .await
+            .expect("virtual pane snapshot");
+        assert!(pane_snap.screen_text.contains("All green!"));
+
+        // 6. ACP tabs are excluded from tab limits (registering 2nd ACP tab succeeds with cap = 1)
+        //    and excluded from `mux-sessions.json` `saved.tabs`.
+        let att2 = handle
+            .acp_register_bridge(AcpBridgeRegister {
+                driver: AgentDriverKind::Hrn,
+                cwd: work_dir.to_string_lossy().into_owned(),
+                workspace_id: None,
+                title: Some("Zed HRN".to_owned()),
+                model: None,
+                cli_session_id: Some("sess_hrn_test_2".to_owned()),
+                transcript_path: None,
+                client: Some("zed".to_owned()),
+                takeover: false,
+            })
+            .await
+            .expect("register acp 2 bypassing limits");
+        mgr.persist_live_sessions();
+        let saved = load_persisted_sessions(&mgr.data_dir);
+        assert!(
+            saved.tabs.is_empty(),
+            "live ACP tabs must never enter saved.tabs"
+        );
+
+        // 7. Takeover closes prior owner and transfers lease cleanly.
+        let att3 = handle
+            .acp_register_bridge(AcpBridgeRegister {
+                driver: AgentDriverKind::Agy,
+                cwd: work_dir.to_string_lossy().into_owned(),
+                workspace_id: None,
+                title: Some("Zed Reconnected".to_owned()),
+                model: None,
+                cli_session_id: Some(sid.clone()),
+                transcript_path: None,
+                client: Some("zed".to_owned()),
+                takeover: true,
+            })
+            .await
+            .expect("takeover lease");
+        assert!(handle.get_tab(tab1.id.clone()).await.is_err());
+
+        // 8. Disconnect flips ACP tab to `Exited` and saves `cli_session_id` into `recent_closed`.
+        handle
+            .acp_bridge_disconnected(att3.tab_id.clone(), Some(0))
+            .await
+            .expect("disconnect acp 3");
+        let exited = handle
+            .get_tab(att3.tab_id.clone())
+            .await
+            .expect("get exited");
+        assert_eq!(exited.status, TabStatus::Exited);
+        let saved_after = load_persisted_sessions(&mgr.data_dir);
+        assert!(
+            saved_after
+                .recent_closed
+                .iter()
+                .any(|r| r.cli_session_id.as_deref() == Some(sid.as_str())),
+            "closed ACP session should be retained in recent_closed for --resume"
+        );
+
+        let _ = handle.close_tab(att2.tab_id).await;
+        let _ = handle.close_tab(att3.tab_id).await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

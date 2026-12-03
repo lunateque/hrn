@@ -308,6 +308,7 @@ fn assemble_runtime(
         cfg.module_tables.clone(),
         Arc::clone(&background.shared),
     )
+    .with_overrides(cfg.module_overrides.clone())
     .with_llm(Arc::clone(&router) as Arc<dyn LlmProvider>);
     let registered = modules::registry(registry)?.finish()?;
     let mut tools = assemble_tools(

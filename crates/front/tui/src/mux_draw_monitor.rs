@@ -630,7 +630,7 @@ fn push_session_row(
             Style::default().fg(pal.text).bg(pal.panel_bg),
         ),
         Span::styled(
-            format!("[{}] ", tab.driver.badge()),
+            format!("[{}] ", tab.display_badge()),
             Style::default()
                 .fg(pal.driver_color(tab.driver))
                 .bg(pal.panel_bg),

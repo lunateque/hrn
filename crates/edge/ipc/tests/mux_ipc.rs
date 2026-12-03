@@ -114,6 +114,7 @@ impl MockMuxBackend {
             workspace_id: None,
             title: format!("Project {index}"),
             driver: AgentDriverKind::Hrn,
+            transport: hrn_edge_ipc::TabTransport::Pty,
             cwd: ".".to_owned(),
             pane_id: format!("pane_{id}"),
             role: if index == 0 {

@@ -5,7 +5,7 @@ use hrn_kernel::{BoxFuture, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Supported native CLI drivers managed by `hrn-mux` (AI coding agents + plain interactive shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -698,6 +698,51 @@ pub struct SubagentPaneDto {
     pub error: Option<String>,
 }
 
+/// Backing transport mechanism of a top-level `hrn-mux` tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TabTransport {
+    /// Local daemon-owned `ConPTY` / PTY child process (the default).
+    #[default]
+    Pty,
+    /// External ACP (Agent Client Protocol) session bridged from an IDE such as Zed.
+    Acp {
+        /// Human-readable host client label (e.g. `"zed"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
+}
+
+impl TabTransport {
+    /// Returns `true` when this tab is backed by a local `ConPTY`/PTY pane.
+    #[must_use]
+    pub const fn is_pty(&self) -> bool {
+        matches!(self, Self::Pty)
+    }
+
+    /// Returns `true` when this tab is bridged from an external ACP host (such as Zed).
+    #[must_use]
+    pub const fn is_acp(&self) -> bool {
+        matches!(self, Self::Acp { .. })
+    }
+
+    /// Short uppercase host client tag for badges (e.g. `"ZED"` or `"ACP"`).
+    #[must_use]
+    pub fn client_badge(&self) -> Option<String> {
+        match self {
+            Self::Pty => None,
+            Self::Acp { client } => {
+                let raw = client
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ACP");
+                Some(raw.to_ascii_uppercase())
+            }
+        }
+    }
+}
+
 /// Wire snapshot of a top-level `hrn-mux` tab and its flat leaf subagents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabDto {
@@ -710,8 +755,11 @@ pub struct TabDto {
     pub workspace_id: Option<String>,
     /// Human-readable tab title.
     pub title: String,
-    /// CLI driver backing this tab's main `ConPTY`.
+    /// CLI driver backing this tab's main `ConPTY` or ACP session.
     pub driver: AgentDriverKind,
+    /// Backing transport (`Pty` omitted on wire for backward compatibility, or `Acp`).
+    #[serde(default, skip_serializing_if = "TabTransport::is_pty")]
+    pub transport: TabTransport,
     /// Working directory of the tab.
     pub cwd: String,
     /// Main PTY pane identifier (used with `/v1/mux/panes/{pane_id}/ws`).
@@ -767,6 +815,15 @@ impl TabDto {
             TabRole::Director
         } else {
             self.role
+        }
+    }
+
+    /// Driver/transport badge label (e.g. `"AGY"` for PTY or `"AGY·ZED"` for an ACP tab).
+    #[must_use]
+    pub fn display_badge(&self) -> String {
+        match self.transport.client_badge() {
+            Some(client) => format!("{}·{client}", self.driver.badge()),
+            None => self.driver.badge().to_owned(),
         }
     }
 }
@@ -1068,6 +1125,117 @@ pub struct MuxEventEnvelope {
     pub event: MuxEvent,
 }
 
+/// Initial registration frame sent by `hrn acp` over `GET /v1/mux/acp/bridge`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcpBridgeRegister {
+    /// Underlying agent driver (`agy` or `hrn`).
+    pub driver: AgentDriverKind,
+    /// Working directory of the ACP session.
+    pub cwd: String,
+    /// Optional explicit workspace ID (auto-matched/created from `cwd` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional initial tab title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional active model ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Native CLI/ACP session ID (e.g. `agy` `brain/<uuid>` or `hrn` `sess_...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_id: Option<String>,
+    /// Native JSONL transcript path, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    /// Host IDE/client name (e.g. `"zed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// When `true`, forcefully closes/detaches another live owner holding the same `cli_session_id`
+    /// lease before claiming it.
+    #[serde(default)]
+    pub takeover: bool,
+}
+
+/// Upstream event frame sent by `hrn acp` over `/v1/mux/acp/bridge` after registration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpBridgeEvent {
+    /// Lifecycle/chat update routed through the daemon's standard `apply_tab_hook` pipeline.
+    Hook {
+        /// Normalized hook envelope (`driver`, `event`, `payload`).
+        body: HookIngestBody,
+    },
+    /// Human manually submitted a prompt in the host IDE (disarms delegated orchestrator watches).
+    HumanInput,
+    /// Live metadata update (`title`, `model`, `cli_session_id`, `transcript_path`).
+    Metadata {
+        /// Updated session title (e.g. from ACP `session_info_update`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Updated model ID (e.g. from `session/set_model` or `config_option_update`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Newly learned or updated native session/conversation ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli_session_id: Option<String>,
+        /// Native transcript file path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript_path: Option<String>,
+    },
+    /// Formatted UTF-8/ANSI output chunk appended to the tab's read-only `VirtualPane`.
+    ScreenChunk {
+        /// Text/ANSI chunk (lone `\n` normalized to `\r\n` by the daemon).
+        text: String,
+    },
+    /// Explicit clean disconnect with optional process exit code.
+    Close {
+        /// Optional exit code (`0` for normal close).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+}
+
+/// Downstream message sent by `hrn daemon` over `/v1/mux/acp/bridge` to `hrn acp`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpDaemonMessage {
+    /// Registration succeeded; provides the allocated tab snapshot, scoped token, and L1 prompt.
+    Registered {
+        /// Initial tab snapshot registered in `hrn-mux`.
+        tab: Box<TabDto>,
+        /// Horizontally isolated `HRN_TAB_TOKEN` scoped strictly to `tab.id`.
+        tab_token: String,
+        /// Loopback HTTP base URL of the daemon (`http://127.0.0.1:<port>`).
+        mux_url: String,
+        /// Recommended L1 Main Agent system prompt instructions for `hrn sub`.
+        system_prompt: String,
+    },
+    /// Registration or bridge command failed.
+    Error {
+        /// Human-readable error message.
+        message: String,
+    },
+    /// Submit a prompt injected by a Director/Sub-director/user via `hrn mux send <tab>`.
+    SendPrompt {
+        /// Prompt text to execute in the ACP session.
+        prompt: String,
+    },
+    /// Cancel any active turn in the ACP session.
+    Cancel,
+    /// Tab was closed on the daemon side (`hrn mux close <tab>`).
+    Close,
+}
+
+/// Live registration handle returned by [`MuxBackend::acp_register_bridge`].
+pub struct AcpBridgeAttachment {
+    /// Allocated daemon tab identifier (`tab_N`).
+    pub tab_id: String,
+    /// Initial [`AcpDaemonMessage::Registered`] payload to transmit immediately on connect.
+    pub registered: AcpDaemonMessage,
+    /// Downstream command receiver feeding daemon-to-bridge WebSocket frames.
+    pub outbound_rx: mpsc::UnboundedReceiver<AcpDaemonMessage>,
+}
+
 /// Initial ANSI screen state + live raw output subscription returned when attaching a WebSocket
 /// client to a PTY pane.
 pub struct MuxPtyAttachment {
@@ -1352,5 +1520,96 @@ pub trait MuxBackend: Send + Sync + 'static {
                 "workspace-scoped routes are not supported by this backend".to_owned(),
             ))
         })
+    }
+    /// Returns `true` when `pane_id` belongs to a read-only virtual (ACP) pane.
+    fn is_virtual_pane(&self, _pane_id: &str) -> bool {
+        false
+    }
+    /// Register an external ACP session tab over `/v1/mux/acp/bridge`.
+    fn acp_register_bridge(
+        &self,
+        _req: AcpBridgeRegister,
+    ) -> BoxFuture<Result<AcpBridgeAttachment>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "ACP bridge is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Process an upstream event from a live `/v1/mux/acp/bridge` connection.
+    fn acp_bridge_event(&self, _tab_id: String, _event: AcpBridgeEvent) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "ACP bridge is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Mark an external ACP session tab disconnected/exited when its bridge WebSocket closes.
+    fn acp_bridge_disconnected(
+        &self,
+        _tab_id: String,
+        _exit_code: Option<i32>,
+    ) -> BoxFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tab(transport: TabTransport) -> TabDto {
+        TabDto {
+            id: "tab_1".to_owned(),
+            index: 1,
+            workspace_id: Some("ws_1".to_owned()),
+            title: "zed-session".to_owned(),
+            driver: AgentDriverKind::Agy,
+            transport,
+            cwd: "C:/repo".to_owned(),
+            pane_id: "pane_tab_1".to_owned(),
+            is_conductor: false,
+            role: TabRole::Session,
+            status: TabStatus::Idle,
+            model: None,
+            cli_session_id: None,
+            transcript_path: None,
+            last_message: None,
+            chat_history: Vec::new(),
+            cols: 120,
+            rows: 36,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            exit_code: None,
+            turn_done_at_ms: None,
+            subagents: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tab_transport_wire_format_is_backward_compatible_for_pty_and_tagged_for_acp() {
+        let pty_tab = sample_tab(TabTransport::Pty);
+        let pty_val = serde_json::to_value(&pty_tab).expect("serialize pty tab");
+        assert!(pty_val.get("transport").is_none());
+        assert_eq!(pty_tab.display_badge(), "AGY");
+
+        let decoded_pty: TabDto = serde_json::from_value(pty_val).expect("deserialize pty tab");
+        assert_eq!(decoded_pty.transport, TabTransport::Pty);
+
+        let acp_tab = sample_tab(TabTransport::Acp {
+            client: Some("zed".to_owned()),
+        });
+        let acp_val = serde_json::to_value(&acp_tab).expect("serialize acp tab");
+        assert_eq!(acp_val["transport"]["kind"], "acp");
+        assert_eq!(acp_val["transport"]["client"], "zed");
+        assert_eq!(acp_tab.display_badge(), "AGY·ZED");
+
+        let decoded_acp: TabDto = serde_json::from_value(acp_val).expect("deserialize acp tab");
+        assert_eq!(
+            decoded_acp.transport,
+            TabTransport::Acp {
+                client: Some("zed".to_owned())
+            }
+        );
     }
 }

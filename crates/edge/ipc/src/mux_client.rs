@@ -4,11 +4,12 @@
 use crate::auth::ct_eq;
 use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
-    CreateTabRequest, CreateWorkspaceRequest, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto,
-    PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
-    RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
-    SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
+    MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest,
+    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest,
+    RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -72,6 +73,62 @@ impl MuxEventStream {
                 }
             }
         }
+    }
+}
+
+/// Authenticated loopback RFC 6455 WebSocket stream connecting `hrn acp` to `hrn daemon`
+/// (`/v1/mux/acp/bridge`).
+pub struct MuxAcpBridgeStream {
+    codec: WsCodec<TcpStream>,
+}
+
+/// Read half of a split [`MuxAcpBridgeStream`].
+pub type MuxAcpBridgeReader = WsCodecReader<ReadHalf<TcpStream>>;
+/// Write half of a split [`MuxAcpBridgeStream`].
+pub type MuxAcpBridgeWriter = WsCodecWriter<WriteHalf<TcpStream>>;
+
+impl MuxAcpBridgeStream {
+    /// Split into independent concurrent read and write halves.
+    #[must_use]
+    pub fn into_split(self) -> (MuxAcpBridgeReader, MuxAcpBridgeWriter) {
+        self.codec.into_split()
+    }
+
+    /// Transmit the initial [`AcpBridgeRegister`] frame.
+    pub async fn send_register(&mut self, reg: &AcpBridgeRegister) -> Result<()> {
+        let json = serde_json::to_string(reg)?;
+        self.codec.send_text(&json).await
+    }
+
+    /// Transmit an upstream [`AcpBridgeEvent`] frame.
+    pub async fn send_event(&mut self, ev: &AcpBridgeEvent) -> Result<()> {
+        let json = serde_json::to_string(ev)?;
+        self.codec.send_text(&json).await
+    }
+
+    /// Receive and decode the next [`AcpDaemonMessage`] (handling `Ping` frames automatically),
+    /// returning `Ok(None)` when the daemon closes the bridge cleanly.
+    pub async fn recv_message(&mut self) -> Result<Option<AcpDaemonMessage>> {
+        loop {
+            match self.codec.next_event().await? {
+                WsEvent::Text(text) => {
+                    let msg: AcpDaemonMessage = serde_json::from_str(&text).map_err(|e| {
+                        HrnError::Io(format!("decode ACP daemon bridge message: {e}"))
+                    })?;
+                    return Ok(Some(msg));
+                }
+                WsEvent::Ping(payload) => {
+                    self.codec.send_pong(&payload).await?;
+                }
+                WsEvent::Binary(_) => {}
+                WsEvent::Closed => return Ok(None),
+            }
+        }
+    }
+
+    /// Send a clean Close frame.
+    pub async fn send_close(&mut self) -> Result<()> {
+        self.codec.send_close().await
     }
 }
 
@@ -494,6 +551,14 @@ impl IpcClient {
         self.connect_pane_ws_sized(pane_id, None).await
     }
 
+    /// Open an authenticated loopback RFC 6455 WebSocket to `/v1/mux/acp/bridge`.
+    pub async fn connect_acp_bridge(&self) -> Result<MuxAcpBridgeStream> {
+        let codec = self
+            .connect_loopback_ws("/v1/mux/acp/bridge", "ACP bridge")
+            .await?;
+        Ok(MuxAcpBridgeStream { codec })
+    }
+
     /// Open an authenticated loopback RFC 6455 binary PTY WebSocket to `pane_id`, optionally
     /// resizing the pane atomically on the daemon before the initial snapshot frame is captured.
     pub async fn connect_pane_ws_sized(
@@ -501,11 +566,24 @@ impl IpcClient {
         pane_id: &str,
         size: Option<(u16, u16)>,
     ) -> Result<MuxPtyWsStream> {
+        let path = match size {
+            Some((cols, rows)) if cols > 0 && rows > 0 => {
+                format!("/v1/mux/panes/{pane_id}/ws?cols={cols}&rows={rows}")
+            }
+            _ => format!("/v1/mux/panes/{pane_id}/ws"),
+        };
+        let codec = self
+            .connect_loopback_ws(&path, &format!("PTY WS `{pane_id}`"))
+            .await?;
+        Ok(MuxPtyWsStream { codec })
+    }
+
+    async fn connect_loopback_ws(&self, path: &str, label: &str) -> Result<WsCodec<TcpStream>> {
         let addr = self.addr();
         let mut stream = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|_| HrnError::Io(format!("PTY WS connect timed out for `{addr}`")))?
-            .map_err(|e| HrnError::Io(format!("PTY WS connect failed for `{addr}`: {e}")))?;
+            .map_err(|_| HrnError::Io(format!("{label} connect timed out for `{addr}`")))?
+            .map_err(|e| HrnError::Io(format!("{label} connect failed for `{addr}`: {e}")))?;
         let _ = stream.set_nodelay(true);
 
         let mut key_bytes = [0u8; 16];
@@ -513,12 +591,6 @@ impl IpcClient {
             .map_err(|e| HrnError::Internal(format!("ws key rng failed: {e}")))?;
         let key = B64.encode(key_bytes);
 
-        let path = match size {
-            Some((cols, rows)) if cols > 0 && rows > 0 => {
-                format!("/v1/mux/panes/{pane_id}/ws?cols={cols}&rows={rows}")
-            }
-            _ => format!("/v1/mux/panes/{pane_id}/ws"),
-        };
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {addr}\r\n\
@@ -532,11 +604,11 @@ impl IpcClient {
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|e| HrnError::Io(format!("PTY WS handshake write failed: {e}")))?;
+            .map_err(|e| HrnError::Io(format!("{label} handshake write failed: {e}")))?;
         stream
             .flush()
             .await
-            .map_err(|e| HrnError::Io(format!("PTY WS handshake flush failed: {e}")))?;
+            .map_err(|e| HrnError::Io(format!("{label} handshake flush failed: {e}")))?;
 
         let mut buf = Vec::with_capacity(512);
         let mut chunk = [0u8; 1024];
@@ -545,16 +617,16 @@ impl IpcClient {
                 break pos;
             }
             if buf.len() > MAX_WS_HEAD_BYTES {
-                return Err(HrnError::Io("PTY WS response headers too large".to_owned()));
+                return Err(HrnError::Io(format!("{label} response headers too large")));
             }
             let n = tokio::time::timeout(WS_CONNECT_TIMEOUT, stream.read(&mut chunk))
                 .await
-                .map_err(|_| HrnError::Io("PTY WS handshake timed out".to_owned()))?
-                .map_err(|e| HrnError::Io(format!("PTY WS handshake read failed: {e}")))?;
+                .map_err(|_| HrnError::Io(format!("{label} handshake timed out")))?
+                .map_err(|e| HrnError::Io(format!("{label} handshake read failed: {e}")))?;
             if n == 0 {
-                return Err(HrnError::Io(
-                    "daemon closed connection before PTY WS upgrade".to_owned(),
-                ));
+                return Err(HrnError::Io(format!(
+                    "daemon closed connection before {label} upgrade"
+                )));
             }
             if let Some(slice) = chunk.get(..n) {
                 buf.extend_from_slice(slice);
@@ -565,7 +637,7 @@ impl IpcClient {
         let status_line = head.lines().next().unwrap_or_default();
         if !status_line.contains(" 101 ") {
             return Err(HrnError::Auth(format!(
-                "PTY WS upgrade rejected for `{pane_id}`: `{status_line}`"
+                "{label} upgrade rejected: `{status_line}`"
             )));
         }
         let expected_accept = ws_accept_key(&key);
@@ -576,15 +648,13 @@ impl IpcClient {
                 .then(|| v.trim())
         });
         if !got_accept.is_some_and(|val| ct_eq(val.as_bytes(), expected_accept.as_bytes())) {
-            return Err(HrnError::Auth(
-                "PTY WS server returned invalid Sec-WebSocket-Accept".to_owned(),
-            ));
+            return Err(HrnError::Auth(format!(
+                "{label} server returned invalid Sec-WebSocket-Accept"
+            )));
         }
 
         let leftover = buf.get(head_end + 4..).unwrap_or_default().to_vec();
-        Ok(MuxPtyWsStream {
-            codec: WsCodec::client(stream, leftover),
-        })
+        Ok(WsCodec::client(stream, leftover))
     }
 
     /// List leaf subagents inside `tab_id` (`GET /v1/tabs/{tab_id}/sub`).

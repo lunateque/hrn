@@ -56,6 +56,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SubCommand,
     },
+    /// Run a multi-session ACP (Agent Client Protocol) stdio bridge for IDE Agent Panels (Zed),
+    /// exposing each IDE thread as a live `hrn-mux` daemon tab.
+    Acp(AcpArgs),
+    /// Isolated single-session native `hrn` ACP stdio worker spawned by `hrn acp --driver hrn`.
+    #[command(name = "acp-worker", hide = true)]
+    AcpWorker(AcpWorkerArgs),
     /// Open the standalone interactive single-agent chat.
     Chat(ChatArgs),
     /// Run one headless agent turn in a directory.
@@ -476,6 +482,37 @@ pub(crate) struct ExecArgs {
     pub(crate) no_session: bool,
     /// The task for the agent (pass `-` or omit with piped stdin; optional when `--goal` is set).
     pub(crate) prompt: Option<String>,
+}
+
+/// Arguments of `hrn acp`.
+#[derive(Debug, Args)]
+pub(crate) struct AcpArgs {
+    /// Underlying agent driver (`agy` or `hrn`).
+    #[arg(long, default_value = "agy")]
+    pub(crate) driver: String,
+    /// Host IDE/client label shown in `hrn-mux` badges (e.g. `zed`).
+    #[arg(long, default_value = "zed")]
+    pub(crate) client: Option<String>,
+    /// Optional default model override for newly created ACP sessions.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Optional explicit daemon `run.json` path (testing/multi-daemon override).
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub(crate) run_file: Option<PathBuf>,
+    /// Optional worker executable override (testing override for `agy`/`hrn`).
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub(crate) worker_bin: Option<PathBuf>,
+}
+
+/// Arguments of hidden `hrn acp-worker`.
+#[derive(Debug, Args)]
+pub(crate) struct AcpWorkerArgs {
+    /// Optional default model alias/override.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Optional text appended to the session system prompt (e.g. L1 `hrn sub` instructions).
+    #[arg(long)]
+    pub(crate) append_system_prompt: Option<String>,
 }
 
 /// Output of `hrn exec`.

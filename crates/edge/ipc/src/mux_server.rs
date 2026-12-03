@@ -7,10 +7,10 @@ use crate::http_util::{
     json_error, json_ok, read_json, sse_stream_response, upgrade_websocket,
 };
 use crate::mux_protocol::{
-    CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend, MuxConfigDto,
-    MuxPtyAttachment, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
-    RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, SendPromptRequest,
-    SubBatchRequest, SubSpawnRequest, SubWaitRequest, WaitTabsRequest,
+    AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
+    HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
+    PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest,
+    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest, WaitTabsRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -138,8 +138,15 @@ pub(crate) async fn handle_tab_sub_request(
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("event")
                         .to_owned();
+                    let driver = payload
+                        .get("driver")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("hrn")
+                        .to_owned();
                     let body = HookIngestBody {
-                        driver: "hrn".to_owned(),
+                        driver,
                         event,
                         payload,
                     };
@@ -565,6 +572,9 @@ pub(crate) async fn handle_mux_admin_request(
                 Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
             }
         }
+        (&Method::GET, ["v1", "mux", "acp", "bridge"]) => {
+            upgrade_and_bridge_acp_ws(Arc::clone(mux), req, LOOPBACK_PROFILE, shutdown_rx.clone())
+        }
         (&Method::GET, ["v1", "mux", "events"]) => match mux.subscribe_mux_events().await {
             Ok(rx) => sse_stream_response(
                 rx,
@@ -631,6 +641,7 @@ pub(crate) async fn upgrade_and_bridge_pty_ws(
     allow_write: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Response<RespBody> {
+    let allow_write = allow_write && !mux.is_virtual_pane(&pane_id);
     if allow_write
         && let Some(cols) =
             extract_query_param(req.uri().query(), "cols").and_then(|v| v.parse::<u16>().ok())
@@ -802,4 +813,159 @@ fn spawn_pty_ws_bridge(
             }
         }
     });
+}
+
+fn upgrade_and_bridge_acp_ws(
+    mux: Arc<dyn MuxBackend>,
+    req: Request<Incoming>,
+    profile: HeaderProfile,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response<RespBody> {
+    let (resp, on_upgrade) = match upgrade_websocket(req, profile) {
+        Ok(pair) => pair,
+        Err(err_resp) => return *err_resp,
+    };
+    tokio::spawn(async move {
+        run_acp_bridge_ws(mux, on_upgrade, shutdown_rx).await;
+    });
+    resp
+}
+
+async fn read_acp_register_frame(
+    reader: &mut hrn_edge_http::UpgradedWsReader,
+    writer: &mut hrn_edge_http::UpgradedWsWriter,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<AcpBridgeRegister> {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = writer.send_close().await;
+                    return None;
+                }
+            }
+            ev = reader.next_event() => match ev {
+                Ok(WsEvent::Text(text)) => match serde_json::from_str::<AcpBridgeRegister>(&text) {
+                    Ok(reg) => return Some(reg),
+                    Err(err) => {
+                        let _ = send_acp_daemon_msg(
+                            writer,
+                            &AcpDaemonMessage::Error {
+                                message: format!("invalid ACP bridge register frame: {err}"),
+                            },
+                        )
+                        .await;
+                        let _ = writer.send_close().await;
+                        return None;
+                    }
+                },
+                Ok(WsEvent::Ping(payload)) => {
+                    if writer.send_pong(&payload).await.is_err() {
+                        return None;
+                    }
+                }
+                Ok(WsEvent::Binary(_)) => {}
+                Ok(WsEvent::Closed) | Err(_) => return None,
+            }
+        }
+    }
+}
+
+async fn run_acp_bridge_ws(
+    mux: Arc<dyn MuxBackend>,
+    on_upgrade: OnUpgrade,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let Ok(upgraded) = on_upgrade.await else {
+        return;
+    };
+    let (mut reader, mut writer) = split_upgraded_ws(upgraded, MAX_PTY_WS_MESSAGE_BYTES);
+
+    let Some(register) = read_acp_register_frame(&mut reader, &mut writer, &mut shutdown_rx).await
+    else {
+        return;
+    };
+
+    let attachment = match mux.acp_register_bridge(register).await {
+        Ok(att) => att,
+        Err(err) => {
+            let _ = send_acp_daemon_msg(
+                &mut writer,
+                &AcpDaemonMessage::Error {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            let _ = writer.send_close().await;
+            return;
+        }
+    };
+
+    let tab_id = attachment.tab_id;
+    if send_acp_daemon_msg(&mut writer, &attachment.registered)
+        .await
+        .is_err()
+    {
+        let _ = mux.acp_bridge_disconnected(tab_id, None).await;
+        return;
+    }
+
+    let mut outbound_rx = attachment.outbound_rx;
+    let mut explicit_exit_code: Option<i32> = None;
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = writer.send_close().await;
+                    break;
+                }
+            }
+            cmd = outbound_rx.recv() => {
+                if let Some(msg) = cmd {
+                    let is_close = matches!(msg, AcpDaemonMessage::Close);
+                    if send_acp_daemon_msg(&mut writer, &msg).await.is_err() || is_close {
+                        let _ = writer.send_close().await;
+                        break;
+                    }
+                } else {
+                    let _ = writer.send_close().await;
+                    break;
+                }
+            }
+            ev = reader.next_event() => {
+                match ev {
+                    Ok(WsEvent::Text(text)) => {
+                        if let Ok(bridge_ev) = serde_json::from_str::<AcpBridgeEvent>(&text) {
+                            if let AcpBridgeEvent::Close { exit_code } = bridge_ev {
+                                explicit_exit_code = exit_code.or(Some(0));
+                                let _ = writer.send_close().await;
+                                break;
+                            }
+                            let _ = mux.acp_bridge_event(tab_id.clone(), bridge_ev).await;
+                        }
+                    }
+                    Ok(WsEvent::Ping(payload)) => {
+                        if writer.send_pong(&payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WsEvent::Binary(_)) => {}
+                    Ok(WsEvent::Closed) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let _ = mux
+        .acp_bridge_disconnected(tab_id, explicit_exit_code)
+        .await;
+}
+
+async fn send_acp_daemon_msg(
+    writer: &mut hrn_edge_http::UpgradedWsWriter,
+    msg: &AcpDaemonMessage,
+) -> hrn_kernel::Result<()> {
+    let json = serde_json::to_string(msg)?;
+    writer.send_text(&json).await
 }
