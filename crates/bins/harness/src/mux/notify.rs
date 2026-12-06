@@ -776,6 +776,8 @@ mod tests {
             summary: None,
             artifact_path: None,
             worktree_path: None,
+            patch_path: None,
+            branch: None,
             started_at_ms: 0,
             finished_at_ms: None,
             error: None,

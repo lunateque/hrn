@@ -1,7 +1,7 @@
 //! `hrn sub {batch, spawn, wait, result, list}` CLI — flat (`depth = 1`) leaf subagent interface
 //! scoped horizontally to the calling tab via `HRN_MUX_URL`, `HRN_TAB_ID`, and `HRN_TAB_TOKEN`.
 
-use crate::cli::SubCommand;
+use crate::cli::{SubCommand, SubSpawnArgs};
 use crate::term::out;
 use hrn_edge_ipc::{
     IpcClient, SubBatchItem, SubBatchRequest, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
@@ -25,17 +25,25 @@ pub(crate) async fn run(command: SubCommand) -> Result<()> {
             let list = client.sub_list(&tab_id).await?;
             print_subagent_list(&list, json)?;
         }
-        SubCommand::Spawn {
-            role,
-            prompt,
-            runtime,
-            model,
-            worktree,
-            read_only,
-            wait,
-            timeout_secs,
-            json,
-        } => {
+        SubCommand::Spawn(args) => {
+            let SubSpawnArgs {
+                role,
+                prompt,
+                runtime,
+                model,
+                worktree,
+                read_only,
+                checks,
+                apply,
+                allowed_paths,
+                denied_paths,
+                allow_tools,
+                deny_tools,
+                max_steps,
+                wait,
+                timeout_secs,
+                json,
+            } = *args;
             let req = SubSpawnRequest {
                 role,
                 prompt,
@@ -43,6 +51,13 @@ pub(crate) async fn run(command: SubCommand) -> Result<()> {
                 model,
                 worktree,
                 read_only: read_only.then_some(true),
+                checks,
+                apply: apply.then_some(true),
+                allowed_paths,
+                denied_paths,
+                allow_tools,
+                deny_tools,
+                max_steps,
             };
             run_spawn(&client, &tab_id, &req, wait, timeout_secs, json).await?;
         }
@@ -71,6 +86,12 @@ pub(crate) async fn run(command: SubCommand) -> Result<()> {
                 out(&format!("{}\n", serde_json::to_string_pretty(&res)?));
             } else {
                 out(&format_subagent_line(&res.subagent));
+                if let Some(branch) = &res.subagent.branch {
+                    out(&format!("branch: {branch}\n"));
+                }
+                if let Some(patch) = &res.subagent.patch_path {
+                    out(&format!("patch: {patch}\n"));
+                }
                 if let Some(content) = res.artifact_content {
                     out(&format!("\n{content}\n"));
                 } else if let Some(summary) = res.subagent.summary {

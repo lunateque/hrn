@@ -17,6 +17,7 @@ mod bash_bg;
 #[cfg(test)]
 mod bash_tests;
 mod bridge;
+mod check;
 mod fg;
 mod policy;
 mod pty;
@@ -193,9 +194,11 @@ pub fn register(registry: &mut Registry) -> Result {
             .unwrap_or(defaults.input_wait_ms)
             .max(1),
     ));
+    let settings = Arc::new(settings);
     registry.proc_source(Arc::clone(&jobs) as _);
     registry.help_page("bash/tool-commands", crate::bash::HELP_TOOL_COMMANDS);
-    registry.tool(Arc::new(bash::BashTool::new(jobs, Arc::new(settings))))?;
+    registry.tool(Arc::new(bash::BashTool::new(jobs, Arc::clone(&settings))))?;
+    registry.tool(Arc::new(check::CheckTool::new(settings)))?;
     Ok(())
 }
 

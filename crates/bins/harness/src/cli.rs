@@ -10,7 +10,7 @@ pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
     ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxDirectorArgs,
     MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs, MuxWorkspaceCommand, RemoteCommand, SubCommand,
-    UpdateArgs, UsageCommand, WorktreeCommand,
+    SubSpawnArgs, UpdateArgs, UsageCommand, WorktreeCommand,
 };
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};

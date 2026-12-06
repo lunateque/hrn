@@ -28,6 +28,7 @@ mod join;
 pub mod json_schema;
 pub mod nested_context;
 pub mod out_url;
+pub mod pinned;
 mod proc_urls;
 pub mod profiles;
 mod prompt_build;
@@ -74,7 +75,10 @@ pub use caller::NestedCaller;
 pub use agents::TreeRestoreSummary;
 pub use agents::{AGENT_URL_GRAMMAR, AgentScheme, AgentUrl, parse_agent_url};
 pub use agents::{AgentActivityEvent, AgentActivityKind};
-pub use agents::{AgentRecord, AgentRegistry, AgentSnapshot, AgentUsage, JobStatus, Spawn};
+pub use agents::{
+    AgentRecord, AgentRegistry, AgentSnapshot, AgentUsage, FinalizedIsolation, JobIsolation,
+    JobStatus, Spawn, finalize_delegation_isolation,
+};
 pub use approvals::{ApprovalResolution, GrantCache, UserApprovalPolicy};
 pub use artifacts::OrphanArtifact;
 pub use artifacts::{ArtifactRecord, ArtifactStore, StoredArtifact};
@@ -108,6 +112,7 @@ pub use join::join_all;
 pub use json_schema::validate_json;
 pub use nested_context::NestedContextHook;
 pub use out_url::{EventEmitter, MAX_OUT_BYTES, OutScheme};
+pub use pinned::PinnedTool;
 pub use proc_urls::ProcScheme;
 pub use profiles::{available_profile_names, lookup_profile};
 pub use prompt_data::INIT_PROMPT;
@@ -121,15 +126,15 @@ pub use runtime::{
     INTERRUPTED_ASSISTANT_TEXT, INTERRUPTED_TOOL_RESULT, InterruptDiagnosis, SessionLifecycle,
     diagnose_interrupt, pending_tool_calls, record_fatal_exit, session_lifecycle,
 };
-pub use scope::{ScopeGuardHook, ScopePolicy, path_matches_pattern};
+pub use scope::{ScopeGuardHook, ScopePolicy, filter_tools, path_matches_pattern};
 pub use skills::{
     SkillEntry, discover_skills, filter_skills, format_autoloaded_skills, format_skills_catalog,
     parse_skill_patterns,
 };
 pub use subagent::{
-    PreparedSubagentBatch, PreparedSubagentItem, SchemaMode, SubagentProfile, SubagentTool,
-    default_subagent_profiles, format_agents_catalog, load_subagent_profiles,
-    prepare_subagent_batch, prepare_subagent_batch_for_cwd,
+    DelegationSpec, PreparedSubagentBatch, PreparedSubagentItem, SchemaMode, SubagentProfile,
+    SubagentTool, default_subagent_profiles, format_agents_catalog, load_subagent_profiles,
+    prepare_isolation, prepare_subagent_batch, prepare_subagent_batch_for_cwd,
 };
 pub use summary::{
     COMPACTION_METHODS, HANDOFF_TEMPLATE, SummaryPlan, build_handoff_prompt,

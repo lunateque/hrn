@@ -11,7 +11,11 @@ use hrn_edge_mcp::{
     discover_mcp_configs, serve_stdio,
 };
 use hrn_edge_tools::StdWorkspaceFs;
-use hrn_harness::{AgentRuntime, ScopePolicy, SessionControl, TurnIo};
+use hrn_harness::{
+    AgentRuntime, ArtifactStore, DelegationSpec, ScopePolicy, SessionControl, SubagentProfile,
+    TurnIo, finalize_delegation_isolation, load_subagent_profiles, lookup_profile,
+    prepare_isolation,
+};
 use hrn_kernel::{
     AgentEvent, ApprovalDecision, ApprovalGate, ApprovalRequest, BoxFuture, CancelFlag, EventSink,
     HrnError, PermissionMode, Result, ThinkingLevel, WorkspaceFs,
@@ -177,11 +181,17 @@ impl EventSink for TextCollector {
     }
 }
 
+/// Maximum number of MCP jobs tracked concurrently (running + retained completed).
+const MCP_MAX_JOBS: usize = 64;
+/// Retention TTL for finished MCP jobs before automatic eviction.
+const MCP_JOB_TTL: Duration = Duration::from_mins(30);
+
 #[derive(Clone, Debug)]
 enum JobState {
     Running,
     Completed(Value),
     Failed(String),
+    Cancelled,
 }
 
 struct JobEntry {
@@ -189,6 +199,8 @@ struct JobEntry {
     cwd: String,
     model: String,
     started: Instant,
+    finished_at: Option<Instant>,
+    cancel: CancelFlag,
     state_rx: watch::Receiver<JobState>,
 }
 
@@ -206,6 +218,9 @@ struct RunParams {
     model: String,
     thinking: ThinkingLevel,
     approve: bool,
+    worktree: bool,
+    apply: Option<bool>,
+    checks: Vec<String>,
     scope: ScopePolicy,
 }
 
@@ -250,6 +265,24 @@ impl AgentMcpServer {
             .get("yes")
             .and_then(Value::as_bool)
             .unwrap_or(self.agy_profile);
+        let worktree = args
+            .get("worktree")
+            .or_else(|| args.get("isolated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let apply = args.get("apply").and_then(Value::as_bool);
+        let checks = args
+            .get("checks")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let scope = ScopePolicy::from_tool_args(args);
         Ok(RunParams {
             prompt,
@@ -257,35 +290,128 @@ impl AgentMcpServer {
             model,
             thinking,
             approve,
+            worktree,
+            apply,
+            checks,
             scope,
         })
     }
 
-    async fn execute_turn(runtime: AgentRuntime, params: RunParams) -> Result<Value> {
-        let scoped = params.scope.apply_to_runtime(&runtime, params.cwd.clone());
+    fn prune_jobs_locked(jobs: &mut BTreeMap<String, JobEntry>) {
+        let now = Instant::now();
+        for entry in jobs.values_mut() {
+            if entry.finished_at.is_none() && !matches!(*entry.state_rx.borrow(), JobState::Running)
+            {
+                entry.finished_at = Some(now);
+            }
+        }
+        jobs.retain(|_, entry| {
+            entry
+                .finished_at
+                .is_none_or(|done| now.saturating_duration_since(done) < MCP_JOB_TTL)
+        });
+        while jobs.len() >= MCP_MAX_JOBS {
+            let oldest_finished = jobs
+                .iter()
+                .filter_map(|(k, v)| v.finished_at.map(|t| (k.clone(), t)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k);
+            let Some(victim) = oldest_finished else {
+                break;
+            };
+            jobs.remove(&victim);
+        }
+    }
+
+    async fn execute_turn(
+        runtime: AgentRuntime,
+        params: RunParams,
+        job_id: String,
+        cancel: CancelFlag,
+    ) -> Result<Value> {
+        let profiles = load_subagent_profiles(&StdWorkspaceFs, &params.cwd).unwrap_or_default();
+        let profile = lookup_profile(&profiles, "task")
+            .cloned()
+            .unwrap_or_else(|| SubagentProfile {
+                name: "task".to_owned(),
+                aliases: Vec::new(),
+                description: String::new(),
+                read_only: false,
+                model: None,
+                thinking: None,
+                tools: Vec::new(),
+                deny_tools: Vec::new(),
+                spawns: Some(Vec::new()),
+                output: None,
+                blocking: false,
+                structured: false,
+                advisor: Some(false),
+                max_steps: None,
+                instructions: String::new(),
+                source: hrn_harness::DiscoverySource::BuiltIn,
+            });
+        let spec = DelegationSpec::for_delegation(
+            profile,
+            params.prompt.clone(),
+            Some(params.model.clone()),
+            params.scope.clone(),
+            params.worktree,
+            params.apply,
+            params.checks.clone(),
+        );
+        let (work_cwd, iso_opt) =
+            prepare_isolation(&runtime, &params.cwd, &format!("mcp-{job_id}"), &spec).await?;
+        let scoped =
+            spec.build_child_runtime(&runtime, &work_cwd, 0, params.scope.read_only, false);
         let perm = if params.scope.read_only {
             PermissionMode::Plan
         } else {
             PermissionMode::Default
         };
         let title: String = params.prompt.chars().take(72).collect();
-        let session = scoped.create_session(
-            title,
-            &params.cwd,
-            Some(params.model),
-            params.thinking,
-            perm,
-        )?;
+        let session =
+            scoped.create_session(title, &work_cwd, Some(params.model), params.thinking, perm)?;
         let collector = Arc::new(TextCollector::default());
         let io = TurnIo {
-            cancel: CancelFlag::new(),
+            cancel: cancel.clone(),
             events: Arc::clone(&collector) as Arc<dyn EventSink>,
             approval: Some(Arc::new(FixedApproval(params.approve))),
             ask: None,
         };
-        let done = scoped
+        let turn_res = scoped
             .run_turn(&session.id, &params.prompt, &SessionControl::default(), io)
-            .await?;
+            .await;
+
+        let mut isolation_json = Value::Null;
+        if let Some(iso) = iso_opt {
+            let artifacts = paths::data_dir(
+                std::env::var("LOCALAPPDATA").ok(),
+                std::env::var("XDG_DATA_HOME").ok(),
+                StdWorkspaceFs.home_dir().as_deref(),
+            )
+            .ok()
+            .map(|d| Arc::new(ArtifactStore::new(d)));
+            let finalized = finalize_delegation_isolation(
+                &runtime,
+                &session.id,
+                &job_id,
+                &iso,
+                turn_res.is_ok(),
+                artifacts,
+                &cancel,
+            )
+            .await;
+            let _ = iso.isolator.cleanup(&iso.worktree).await;
+            isolation_json = json!({
+                "checks_passed": finalized.checks_passed,
+                "patch_path": finalized.outcome.as_ref().and_then(|o| o.patch_path.as_ref()).map(|p| p.display().to_string()),
+                "branch": finalized.outcome.as_ref().and_then(|o| o.branch.as_deref()),
+                "applied": finalized.outcome.as_ref().is_some_and(|o| o.applied),
+                "notes": finalized.notes,
+            });
+        }
+
+        let done = turn_res?;
         Ok(json!({
             "ok": true,
             "session_id": session.id,
@@ -293,31 +419,47 @@ impl AgentMcpServer {
             "steps": done.steps,
             "output": collector.text(),
             "usage": done.usage,
+            "isolation": isolation_json,
         }))
     }
 
     fn spawn_job(&self, args: &Value) -> Result<CallToolResult> {
         let params = self.resolve_run_params(args)?;
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_jobs_locked(&mut jobs);
+        if jobs.len() >= MCP_MAX_JOBS {
+            return Err(HrnError::Tool(format!(
+                "max active MCP jobs ({MCP_MAX_JOBS}) reached; wait for or cancel existing jobs"
+            )));
+        }
         let seq = self.next_job.fetch_add(1, Ordering::Relaxed);
         let id = format!("job-{seq}");
+        let cancel = CancelFlag::new();
         let (tx, rx) = watch::channel(JobState::Running);
         let entry = JobEntry {
             id: id.clone(),
             cwd: params.cwd.display().to_string(),
             model: params.model.clone(),
             started: Instant::now(),
+            finished_at: None,
+            cancel: cancel.clone(),
             state_rx: rx,
         };
-        self.jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), entry);
+        jobs.insert(id.clone(), entry);
+        drop(jobs);
 
         let runtime = self.runtime.clone();
+        let job_id = id.clone();
         tokio::spawn(async move {
-            match Self::execute_turn(runtime, params).await {
+            match Self::execute_turn(runtime, params, job_id, cancel).await {
                 Ok(val) => {
                     let _ = tx.send(JobState::Completed(val));
+                }
+                Err(HrnError::Cancelled) => {
+                    let _ = tx.send(JobState::Cancelled);
                 }
                 Err(err) => {
                     let _ = tx.send(JobState::Failed(err.to_string()));
@@ -328,17 +470,41 @@ impl AgentMcpServer {
         Ok(CallToolResult::text(payload.to_string()))
     }
 
-    fn list_jobs(&self) -> CallToolResult {
-        let jobs: Vec<Value> = self
+    fn cancel_job(&self, job_id: &str) -> Result<CallToolResult> {
+        let mut jobs = self
             .jobs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_jobs_locked(&mut jobs);
+        let Some(entry) = jobs.get(job_id) else {
+            return Err(HrnError::Tool(format!("unknown job_id `{job_id}`")));
+        };
+        entry.cancel.cancel();
+        let status = match &*entry.state_rx.borrow() {
+            JobState::Running => "cancelling",
+            JobState::Completed(_) => "completed",
+            JobState::Failed(_) => "failed",
+            JobState::Cancelled => "cancelled",
+        };
+        Ok(CallToolResult::text(
+            json!({ "job_id": job_id, "status": status }).to_string(),
+        ))
+    }
+
+    fn list_jobs(&self) -> CallToolResult {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_jobs_locked(&mut guard);
+        let jobs: Vec<Value> = guard
             .values()
             .map(|j| {
                 let status = match &*j.state_rx.borrow() {
                     JobState::Running => "running",
                     JobState::Completed(_) => "completed",
                     JobState::Failed(_) => "failed",
+                    JobState::Cancelled => "cancelled",
                 };
                 json!({
                     "job_id": j.id,
@@ -351,15 +517,9 @@ impl AgentMcpServer {
             .collect();
         CallToolResult::text(json!({ "jobs": jobs }).to_string())
     }
-}
 
-impl McpServerHandler for AgentMcpServer {
-    fn server_name(&self) -> &'static str {
-        if self.agy_profile { "hrn-agy" } else { "hrn" }
-    }
-
-    fn list_tools(&self) -> Vec<McpToolSpec> {
-        let run_schema = json!({
+    fn run_agent_input_schema() -> Value {
+        json!({
             "type": "object",
             "properties": {
                 "prompt": { "type": "string", "description": "Task prompt for the hrn agent." },
@@ -397,11 +557,34 @@ impl McpServerHandler for AgentMcpServer {
                 },
                 "max_steps": {
                     "type": "integer",
-                    "description": "Hard cap on LLM/tool steps for this turn."
+                    "description": "Step budget for this turn."
+                },
+                "worktree": {
+                    "type": "boolean",
+                    "description": "Run in an isolated git worktree."
+                },
+                "apply": {
+                    "type": "boolean",
+                    "description": "Apply captured worktree patch to parent working tree when checks pass."
+                },
+                "checks": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Caller-pinned verification commands run before apply/commit."
                 }
             },
             "required": ["prompt"]
-        });
+        })
+    }
+}
+
+impl McpServerHandler for AgentMcpServer {
+    fn server_name(&self) -> &'static str {
+        if self.agy_profile { "hrn-agy" } else { "hrn" }
+    }
+
+    fn list_tools(&self) -> Vec<McpToolSpec> {
+        let run_schema = Self::run_agent_input_schema();
         vec![
             McpToolSpec {
                 name: "run_agent".to_owned(),
@@ -433,6 +616,17 @@ impl McpServerHandler for AgentMcpServer {
                 }),
             },
             McpToolSpec {
+                name: "cancel_job".to_owned(),
+                description: Some("Cancel a running background hrn agent job.".to_owned()),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job ID returned by spawn_agent." }
+                    },
+                    "required": ["job_id"]
+                }),
+            },
+            McpToolSpec {
                 name: "list_jobs".to_owned(),
                 description: Some(
                     "List all background hrn agent jobs and their status.".to_owned(),
@@ -447,8 +641,11 @@ impl McpServerHandler for AgentMcpServer {
             "run_agent" => match self.resolve_run_params(&arguments) {
                 Ok(params) => {
                     let runtime = self.runtime.clone();
+                    let seq = self.next_job.fetch_add(1, Ordering::Relaxed);
+                    let job_id = format!("sync-{seq}");
                     Box::pin(async move {
-                        let val = Self::execute_turn(runtime, params).await?;
+                        let val =
+                            Self::execute_turn(runtime, params, job_id, CancelFlag::new()).await?;
                         Ok(CallToolResult::text(val.to_string()))
                     })
                 }
@@ -456,6 +653,15 @@ impl McpServerHandler for AgentMcpServer {
             },
             "spawn_agent" => {
                 let res = self.spawn_job(&arguments);
+                Box::pin(async move { res })
+            }
+            "cancel_job" => {
+                let job_id = arguments
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let res = self.cancel_job(&job_id);
                 Box::pin(async move { res })
             }
             "wait_agent" => {
@@ -469,12 +675,14 @@ impl McpServerHandler for AgentMcpServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(300)
                     .max(1);
-                let rx_opt = self
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&job_id)
-                    .map(|j| j.state_rx.clone());
+                let rx_opt = {
+                    let mut jobs = self
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Self::prune_jobs_locked(&mut jobs);
+                    jobs.get(&job_id).map(|j| j.state_rx.clone())
+                };
                 Box::pin(async move {
                     let Some(mut rx) = rx_opt else {
                         return Err(HrnError::Tool(format!("unknown job_id `{job_id}`")));
@@ -488,6 +696,9 @@ impl McpServerHandler for AgentMcpServer {
                         Ok(Ok(state)) => match &*state {
                             JobState::Completed(val) => Ok(CallToolResult::text(val.to_string())),
                             JobState::Failed(msg) => Ok(CallToolResult::error(msg.clone())),
+                            JobState::Cancelled => Ok(CallToolResult::text(
+                                json!({ "job_id": job_id, "status": "cancelled" }).to_string(),
+                            )),
                             JobState::Running => Ok(CallToolResult::text(
                                 json!({ "job_id": job_id, "status": "running" }).to_string(),
                             )),

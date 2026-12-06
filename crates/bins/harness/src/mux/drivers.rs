@@ -160,6 +160,8 @@ pub(crate) enum TabLaunchRole {
         sub_id: String,
         role: String,
         instructions: String,
+        read_only: bool,
+        return_file: Option<PathBuf>,
     },
 }
 
@@ -268,11 +270,22 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
             env.insert("HRN_HUB_ADMIN".to_owned(), "1".to_owned());
             env.insert("HRN_MUX_ADMIN_TOKEN".to_owned(), admin_token.clone());
         }
-        TabLaunchRole::LeafSubagent { sub_id, role, .. } => {
+        TabLaunchRole::LeafSubagent {
+            sub_id,
+            role,
+            return_file,
+            ..
+        } => {
             env.insert("HRN_ROLE".to_owned(), "subagent".to_owned());
             env.insert("HRN_SUB_LEAF".to_owned(), "1".to_owned());
             env.insert("HRN_SUB_ID".to_owned(), sub_id.clone());
             env.insert("HRN_SUB_ROLE".to_owned(), role.clone());
+            if let Some(path) = return_file {
+                env.insert(
+                    "HRN_SUB_RETURN".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                );
+            }
         }
     }
     env
@@ -330,12 +343,22 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {
-            role, instructions, ..
-        } => format!(
-            "You are a flat (depth = 1) Task subagent (L0) with role `{role}`. \
-             NEVER spawn nested subagents or invoke `hrn sub` / `hrn mux`. \
-             Complete the assigned task directly, concisely, and accurately. {instructions}"
-        ),
+            role,
+            instructions,
+            return_file,
+            ..
+        } => {
+            let ret = if return_file.is_some() {
+                " Write your final summary to the file path in `$HRN_SUB_RETURN` when possible."
+            } else {
+                ""
+            };
+            format!(
+                "You are a flat (depth = 1) Task subagent (L0) with role `{role}`. \
+                 NEVER spawn nested subagents or invoke `hrn sub` / `hrn mux`. \
+                 Complete the assigned task directly, concisely, and accurately. {instructions}{ret}"
+            )
+        }
     }
 }
 
@@ -371,8 +394,19 @@ fn build_claude_spec(
         system_prompt.to_owned(),
     ];
     if is_leaf {
+        let leaf_read_only = matches!(
+            ctx.role,
+            TabLaunchRole::LeafSubagent {
+                read_only: true,
+                ..
+            }
+        );
         args.push("--disallowedTools".to_owned());
-        args.push("Agent,Task".to_owned());
+        args.push(if leaf_read_only {
+            "Agent,Task,Edit,Write,MultiEdit,NotebookEdit,Bash".to_owned()
+        } else {
+            "Agent,Task".to_owned()
+        });
     }
     if let Some(model) = ctx
         .model
@@ -432,6 +466,16 @@ fn build_codex_args_with_statusline(
     if is_leaf {
         args.push("-c".to_owned());
         args.push("features.multi_agent=false".to_owned());
+        if matches!(
+            ctx.role,
+            TabLaunchRole::LeafSubagent {
+                read_only: true,
+                ..
+            }
+        ) {
+            args.push("-s".to_owned());
+            args.push("read-only".to_owned());
+        }
     }
     if let Some(model) = ctx
         .model
@@ -549,6 +593,16 @@ fn build_hrn_spec(
     }
     if is_leaf {
         args.push("--no-session".to_owned());
+        if matches!(
+            ctx.role,
+            TabLaunchRole::LeafSubagent {
+                read_only: true,
+                ..
+            }
+        ) {
+            args.push("--permission-mode".to_owned());
+            args.push("plan".to_owned());
+        }
         args.push("--hook".to_owned());
         args.push(format!(
             "{} hook-sink --driver hrn --event turn_end",
@@ -1326,6 +1380,8 @@ mod tests {
                 sub_id: "sub_01".to_owned(),
                 role: "scout".to_owned(),
                 instructions: String::new(),
+                read_only: false,
+                return_file: None,
             },
         };
         let (_, hrn_args, _) = build_hrn_spec(verbatim, &ctx, "sys", true);
@@ -1558,9 +1614,15 @@ mod tests {
             sub_id: "sub_01".to_owned(),
             role: "scout".to_owned(),
             instructions: String::new(),
+            read_only: true,
+            return_file: Some(PathBuf::from("/tmp/sub_01.return.md")),
         }));
         assert_eq!(leaf.get("HRN_ROLE").map(String::as_str), Some("subagent"));
         assert_eq!(leaf.get("HRN_SUB_LEAF").map(String::as_str), Some("1"));
+        assert_eq!(
+            leaf.get("HRN_SUB_RETURN").map(String::as_str),
+            Some("/tmp/sub_01.return.md")
+        );
         assert_eq!(
             leaf.get("HRN_MUX_NATIVE_HOOKS").map(String::as_str),
             Some("0")
@@ -1703,6 +1765,8 @@ mod tests {
             sub_id: "sub_1".to_owned(),
             role: "scout".to_owned(),
             instructions: String::new(),
+            read_only: true,
+            return_file: None,
         };
         let hrn_exe = Path::new("/bin/hrn");
 
@@ -1719,6 +1783,12 @@ mod tests {
         )
         .expect("claude leaf spec");
         assert!(!claude_leaf.iter().any(|a| a == "--resume"));
+        assert!(
+            claude_leaf.windows(2).any(|w| w[0] == "--disallowedTools"
+                && w[1].contains("Edit,Write")
+                && w[1].contains("Bash")),
+            "read-only Claude leaf must disallow mutating tools: {claude_leaf:?}"
+        );
 
         let codex_leaf = build_codex_args(
             &sample_resume_ctx(
@@ -1732,6 +1802,12 @@ mod tests {
         );
         assert_ne!(codex_leaf.first().map(String::as_str), Some("resume"));
         assert!(!codex_leaf.iter().any(|a| a == "sess-codex-2"));
+        assert!(
+            codex_leaf
+                .windows(2)
+                .any(|w| w[0] == "-s" && w[1] == "read-only"),
+            "read-only Codex leaf must set `-s read-only`: {codex_leaf:?}"
+        );
 
         let agy_leaf = build_agy_args(
             hrn_exe,

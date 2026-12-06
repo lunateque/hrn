@@ -22,9 +22,9 @@ use crate::mux::session_store::{
     validate_resume_id,
 };
 use crate::mux::subagents::{
-    InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
-    await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target, run_tier_a_leaf,
-    spawn_tier_c_leaf,
+    InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, SharedIsolation, TierALeafInput,
+    TierCLeafInput, await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target,
+    run_tier_a_leaf, salvage_leaf_isolation, spawn_tier_c_leaf,
 };
 use crate::session_hub::lock_unpoisoned;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -39,7 +39,7 @@ use hrn_edge_ipc::{
     TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
-use hrn_harness::AgentRuntime;
+use hrn_harness::{AgentRuntime, ScopePolicy};
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -80,6 +80,7 @@ struct SubagentEntry {
     cancel: CancelFlag,
     ready_tx: Option<oneshot::Sender<()>>,
     done_tx: Option<oneshot::Sender<Option<String>>>,
+    active_isolation: SharedIsolation,
 }
 
 /// Pending turn-completion confirmation tracked on a PTY tab so intermediate `Stop` hooks while
@@ -1928,17 +1929,27 @@ impl MuxManager {
             }
         }
 
-        let worktrees: Vec<String> = removed
+        let isolations: Vec<(String, SharedIsolation, Option<String>)> = removed
             .subagents
             .values()
-            .filter_map(|s| s.dto.worktree_path.clone())
+            .map(|s| {
+                (
+                    s.dto.id.clone(),
+                    Arc::clone(&s.active_isolation),
+                    s.dto.worktree_path.clone(),
+                )
+            })
             .collect();
         let tab_cwd = removed.cwd.clone();
         let artifacts_dir = removed.artifacts_dir.clone();
         drop(removed.cleanup_guards);
 
-        for wt in worktrees {
-            let _ = remove_worktree(&tab_cwd, &wt, true).await;
+        for (sub_id, shared_iso, fallback_wt) in isolations {
+            if shared_iso.lock().await.is_some() {
+                salvage_leaf_isolation(&self.data_dir, &tab_id, &sub_id, &shared_iso).await;
+            } else if let Some(wt) = fallback_wt {
+                let _ = remove_worktree(&tab_cwd, &wt, true).await;
+            }
         }
         let _ = std::fs::remove_dir_all(&artifacts_dir);
 
@@ -1983,8 +1994,12 @@ impl MuxManager {
         let _ = prepared.old_job.terminate();
         let _ = prepared.old_pane.kill();
         prepared.old_cleanup_guards.clear();
-        for wt in &prepared.worktrees {
-            let _ = remove_worktree(&prepared.cwd, wt, true).await;
+        for (sub_id, shared_iso, fallback_wt) in &prepared.isolations {
+            if shared_iso.lock().await.is_some() {
+                salvage_leaf_isolation(&self.data_dir, &tab_id, sub_id, shared_iso).await;
+            } else if let Some(wt) = fallback_wt {
+                let _ = remove_worktree(&prepared.cwd, wt, true).await;
+            }
         }
 
         let effective_driver = req.driver.unwrap_or(prepared.old_driver);
@@ -2205,7 +2220,7 @@ impl MuxManager {
         guard.restarting_tabs.insert(tab_id.to_owned());
 
         let mut sub_pane_ids = Vec::new();
-        let mut worktrees = Vec::new();
+        let mut isolations = Vec::new();
         let tab = guard
             .tabs
             .get_mut(tab_id)
@@ -2221,9 +2236,11 @@ impl MuxManager {
             if let Some(pid) = &sub.dto.pane_id {
                 sub_pane_ids.push(pid.clone());
             }
-            if let Some(wt) = &sub.dto.worktree_path {
-                worktrees.push(wt.clone());
-            }
+            isolations.push((
+                sub.dto.id.clone(),
+                Arc::clone(&sub.active_isolation),
+                sub.dto.worktree_path.clone(),
+            ));
         }
         tab.subagents.clear();
         tab.sub_order.clear();
@@ -2249,7 +2266,7 @@ impl MuxManager {
             old_cols,
             old_rows,
             next_pane_gen: tab.pane_gen.saturating_add(1),
-            worktrees,
+            isolations,
             fallback_history,
         };
         for pid in sub_pane_ids {
@@ -2800,6 +2817,7 @@ impl MuxManager {
         profile_name: String,
     ) -> Result<SubagentPaneDto> {
         let cancel = CancelFlag::new();
+        let active_isolation: SharedIsolation = Arc::new(tokio::sync::Mutex::new(None));
         let dto = initial_subagent_dto(InitialSubagentSpec {
             id: alloc.sub_id.clone(),
             tab_id: tab_id.clone(),
@@ -2817,12 +2835,23 @@ impl MuxManager {
             cancel.clone(),
             None,
             None,
+            Arc::clone(&active_isolation),
         )?;
+        let scope = ScopePolicy {
+            allowed_paths: req.allowed_paths,
+            denied_paths: req.denied_paths,
+            read_only: req.read_only.unwrap_or(false),
+            allow_tools: req.allow_tools,
+            deny_tools: req.deny_tools,
+            allow_bash_with_paths: false,
+            max_steps: req.max_steps,
+        };
         let mgr = Arc::clone(&self);
         let tid = tab_id;
         let sid = alloc.sub_id;
         let input = TierALeafInput {
             runtime: self.runtime.clone(),
+            data_dir: self.data_dir.clone(),
             tab_id: tid.clone(),
             sub_id: sid.clone(),
             tab_cwd: alloc.tab_cwd,
@@ -2832,7 +2861,10 @@ impl MuxManager {
             prompt,
             model_override: req.model,
             worktree: req.worktree,
-            read_only_override: req.read_only,
+            apply: req.apply,
+            checks: req.checks,
+            scope,
+            active_isolation,
             cancel,
         };
         tokio::spawn(async move {
@@ -2852,10 +2884,22 @@ impl MuxManager {
         base_url: &str,
     ) -> Result<SubagentPaneDto> {
         let cancel = CancelFlag::new();
+        let active_isolation: SharedIsolation = Arc::new(tokio::sync::Mutex::new(None));
         let pane_id = format!("pane_{tab_id}_{}", alloc.sub_id);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
+        let scope = ScopePolicy {
+            allowed_paths: req.allowed_paths,
+            denied_paths: req.denied_paths,
+            read_only: req.read_only.unwrap_or(false),
+            allow_tools: req.allow_tools,
+            deny_tools: req.deny_tools,
+            allow_bash_with_paths: false,
+            max_steps: req.max_steps,
+        };
         let input = TierCLeafInput {
+            runtime: self.runtime.clone(),
+            data_dir: self.data_dir.clone(),
             tab_id: tab_id.clone(),
             sub_id: alloc.sub_id.clone(),
             tab_cwd: alloc.tab_cwd,
@@ -2865,6 +2909,10 @@ impl MuxManager {
             prompt: prompt.clone(),
             model_override: req.model.clone(),
             worktree: req.worktree,
+            apply: req.apply,
+            checks: req.checks,
+            scope,
+            active_isolation: Arc::clone(&active_isolation),
             hook_url: format!("{base_url}/api/hooks/{tab_id}/{}", alloc.sub_id),
             hook_token: alloc.hook_token,
             tab_job: alloc.tab_job,
@@ -2897,6 +2945,7 @@ impl MuxManager {
             cancel,
             Some(ready_tx),
             Some(done_tx),
+            active_isolation,
         ) {
             let _ = spawned.pane.kill();
             let mut guard = lock_unpoisoned(&self.state);
@@ -2913,6 +2962,10 @@ impl MuxManager {
         Ok(dto)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inserting a subagent registers its dto, cancel flag, hook channels, and isolation slot"
+    )]
     fn insert_subagent(
         &self,
         tab_id: &str,
@@ -2921,6 +2974,7 @@ impl MuxManager {
         cancel: CancelFlag,
         ready_tx: Option<oneshot::Sender<()>>,
         done_tx: Option<oneshot::Sender<Option<String>>>,
+        active_isolation: SharedIsolation,
     ) -> Result<()> {
         let updated_tab = {
             let mut guard = lock_unpoisoned(&self.state);
@@ -2936,6 +2990,7 @@ impl MuxManager {
                     cancel,
                     ready_tx,
                     done_tx,
+                    active_isolation,
                 },
             );
             tab.dto.updated_at_ms = now_unix_ms();
@@ -2972,6 +3027,12 @@ impl MuxManager {
             entry.dto.artifact_path = outcome.artifact_path;
             if outcome.worktree_path.is_some() {
                 entry.dto.worktree_path = outcome.worktree_path;
+            }
+            if outcome.patch_path.is_some() {
+                entry.dto.patch_path = outcome.patch_path;
+            }
+            if outcome.branch.is_some() {
+                entry.dto.branch = outcome.branch;
             }
             entry.dto.error = outcome.error;
             entry.dto.finished_at_ms = Some(now_unix_ms());
@@ -3990,6 +4051,13 @@ impl MuxBackend for MuxBackendHandle {
                             model: item.model,
                             worktree: item.worktree,
                             read_only: item.read_only,
+                            checks: item.checks,
+                            apply: item.apply,
+                            allowed_paths: item.allowed_paths,
+                            denied_paths: item.denied_paths,
+                            allow_tools: item.allow_tools,
+                            deny_tools: item.deny_tools,
+                            max_steps: item.max_steps,
                         },
                     )
                     .await?;
@@ -4929,7 +4997,7 @@ struct PreparedTabRestart {
     old_cols: u16,
     old_rows: u16,
     next_pane_gen: u64,
-    worktrees: Vec<String>,
+    isolations: Vec<(String, SharedIsolation, Option<String>)>,
     fallback_history: Option<PersistedTabRecord>,
 }
 
@@ -5313,6 +5381,7 @@ fn record_passive_subagents(
                 cancel: CancelFlag::new(),
                 ready_tx: None,
                 done_tx: None,
+                active_isolation: Arc::new(tokio::sync::Mutex::new(None)),
             },
         );
         passive.push(dto);
@@ -6684,6 +6753,130 @@ default = \"test\"
             assert_eq!(batch.first().map(|n| n.kind), Some(NoticeKind::Error));
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn init_salvage_repo(repo: &Path) {
+        std::fs::create_dir_all(repo).expect("mkdir repo");
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "tester"][..],
+            &["config", "user.email", "tester@local"][..],
+            &["config", "core.autocrlf", "false"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        std::fs::write(repo.join("a.txt"), "base\n").expect("write base");
+        for args in [&["add", "a.txt"][..], &["commit", "-m", "initial"][..]] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_tab_salvages_subagent_worktree_patch_and_branch_outside_artifacts_dir() {
+        let (mgr, base) = make_test_manager("close-salvage", MuxConfigDto::default());
+        let repo = base.join("repo");
+        init_salvage_repo(&repo);
+
+        let artifacts_store = Arc::new(hrn_harness::ArtifactStore::new(mgr.data_dir.clone()));
+        let isolator: Arc<dyn hrn_harness::WorktreeIsolator> = Arc::new(
+            crate::task_isolation::GitWorktreeIsolator::new(Some(Arc::clone(&artifacts_store))),
+        );
+        let wt = isolator
+            .prepare(&repo, "tab_1-sub_01")
+            .await
+            .expect("prepare wt");
+        std::fs::write(wt.path.join("a.txt"), "unsaved worker change\n").expect("dirty wt");
+
+        let shared_iso: SharedIsolation =
+            Arc::new(tokio::sync::Mutex::new(Some(hrn_harness::JobIsolation {
+                isolator: Arc::clone(&isolator),
+                worktree: wt.clone(),
+                allowed_paths: Vec::new(),
+                denied_paths: Vec::new(),
+                config: hrn_harness::TaskIsolationConfig {
+                    enabled: true,
+                    merge: "branch".into(),
+                    apply: false,
+                },
+                checks: Vec::new(),
+            })));
+        let ws = mgr
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: repo.to_string_lossy().into_owned(),
+                name: Some("Salvage".to_owned()),
+            })
+            .expect("ws");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            Some(ws.id.clone()),
+            TabRole::Session,
+            AgentDriverKind::Hrn,
+            &repo,
+        );
+        let mut sub_dto = initial_subagent_dto(InitialSubagentSpec {
+            id: "sub_01".to_owned(),
+            tab_id: "tab_1".to_owned(),
+            pane_id: None,
+            role: "implementer".to_owned(),
+            runtime: "hrn".to_owned(),
+            model: None,
+            tier: SubagentTier::TierA,
+            prompt: "edit a.txt",
+        });
+        sub_dto.worktree_path = Some(wt.path.to_string_lossy().into_owned());
+        mgr.insert_subagent(
+            "tab_1",
+            "sub_01",
+            sub_dto,
+            CancelFlag::new(),
+            None,
+            None,
+            shared_iso,
+        )
+        .expect("insert subagent");
+
+        // Closing the tab must finalize (saving patch in ArtifactStore + committing branch)
+        // BEFORE removing worktree checkout and `artifacts_dir`.
+        mgr.close_tab_inner("tab_1".to_owned(), TabCloseReason::ExternalClose)
+            .await
+            .expect("close tab_1");
+
+        assert!(!wt.path.exists(), "worktree checkout dir cleaned up");
+        let saved_patch = artifacts_store
+            .read_patch("mux-tab_1", "sub_01")
+            .expect("read patch")
+            .expect("patch must survive tab close outside artifacts_dir");
+        assert!(
+            saved_patch.contains("unsaved worker change"),
+            "{saved_patch}"
+        );
+        let log = std::process::Command::new("git")
+            .args(["show", &format!("{}:a.txt", wt.branch)])
+            .current_dir(&repo)
+            .output()
+            .expect("git show branch");
+        assert!(log.status.success(), "branch {} must exist", wt.branch);
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout),
+            "unsaved worker change\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).expect("read base"),
+            "base\n"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

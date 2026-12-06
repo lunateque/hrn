@@ -5,6 +5,7 @@
 //! `max_steps` deterministically in Rust rather than relying on prose instructions.
 
 use crate::approvals::canonicalize_with_ancestors;
+use crate::registry::ToolRegistry;
 use crate::runtime::AgentRuntime;
 use hrn_kernel::{
     BoxFuture, HarnessHook, HookVerdict, Msg, Result, Role, ToolContext, ToolOutput, WorkspaceFs,
@@ -97,32 +98,16 @@ impl ScopePolicy {
 
     /// Apply tool filtering, [`ScopeGuardHook`], and `max_steps` to produce a scoped runtime clone.
     pub fn apply_to_runtime(&self, runtime: &AgentRuntime, cwd: PathBuf) -> AgentRuntime {
-        let mut tools = if self.read_only {
-            runtime.tools().read_only_view()
-        } else {
-            runtime.tools().clone()
-        };
-
-        if !self.allow_tools.is_empty() {
-            let allow: BTreeSet<&str> = self.allow_tools.iter().map(String::as_str).collect();
-            let existing = tools.names();
-            for name in existing {
-                if !allow.contains(name.as_str()) {
-                    tools.remove(&name);
-                }
-            }
-        }
-        for denied in &self.deny_tools {
-            tools.remove(denied);
-        }
-        // Shell commands and code evaluators can trivially bypass file-tool path checks; drop
-        // both `bash` and `eval` by default when path restrictions are active unless opted in.
-        if (!self.allowed_paths.is_empty() || !self.denied_paths.is_empty())
-            && !self.allow_bash_with_paths
-        {
-            tools.remove("bash");
-            tools.remove("eval");
-        }
+        let strip_shell_for_paths = (!self.allowed_paths.is_empty()
+            || !self.denied_paths.is_empty())
+            && !self.allow_bash_with_paths;
+        let tools = filter_tools(
+            runtime.tools(),
+            self.read_only,
+            &self.allow_tools,
+            &self.deny_tools,
+            strip_shell_for_paths,
+        );
 
         let mut scoped = runtime.with_tools(tools);
         if let Some(steps) = self.max_steps {
@@ -136,6 +121,43 @@ impl ScopePolicy {
         }
         scoped
     }
+}
+
+/// Unified tool-registry filter shared by `task` subagents, `hrn-mux` leaf subagents, MCP runs,
+/// and [`ScopePolicy::apply_to_runtime`].
+#[must_use]
+pub fn filter_tools(
+    base: &ToolRegistry,
+    read_only: bool,
+    allow_tools: &[String],
+    deny_tools: &[String],
+    strip_shell_for_paths: bool,
+) -> ToolRegistry {
+    let mut tools = if read_only {
+        base.read_only_view()
+    } else {
+        base.clone()
+    };
+    if !allow_tools.is_empty() {
+        let allow: BTreeSet<&str> = allow_tools.iter().map(String::as_str).collect();
+        let existing = tools.names();
+        for name in existing {
+            if !allow.contains(name.as_str()) {
+                tools.remove(&name);
+            }
+        }
+    }
+    for denied in deny_tools {
+        tools.remove(denied);
+    }
+    // Arbitrary shell/eval/check commands can bypass file-tool path checks; drop all three when
+    // path restrictions are active (caller-pinned checks are re-registered after filtering).
+    if strip_shell_for_paths {
+        tools.remove("bash");
+        tools.remove("eval");
+        tools.remove("check");
+    }
+    tools
 }
 
 /// Deterministic [`HarnessHook`] blocking mutating file tool calls outside `allowed_paths` or

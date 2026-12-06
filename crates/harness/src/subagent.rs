@@ -7,8 +7,10 @@ use crate::agents::run as run_agent_job;
 use crate::agents::{AgentRecord, GuardSlot, JobStatus, LiveHandle, NewAgent, ReviveSpec};
 use crate::agents::{Job, JobIsolation};
 use crate::join::join_all;
+use crate::pinned::PinnedTool;
 use crate::registry::ToolRegistry;
 use crate::runtime::AgentRuntime;
+use crate::scope::filter_tools;
 use crate::think_yield::YieldTool;
 use crate::wait::WaitTool;
 use hrn_kernel::{
@@ -75,23 +77,13 @@ pub(crate) fn filter_child_tools(
     force_read_only: bool,
 ) -> ToolRegistry {
     let effective_read_only = profile.read_only || force_read_only;
-    let mut child_tools = if effective_read_only {
-        runtime.tools().read_only_view()
-    } else {
-        runtime.tools().clone()
-    };
-    if !profile.tools.is_empty() {
-        let allow: BTreeSet<&str> = profile.tools.iter().map(String::as_str).collect();
-        let existing = child_tools.names();
-        for name in existing {
-            if !allow.contains(name.as_str()) {
-                child_tools.remove(&name);
-            }
-        }
-    }
-    for denied in &profile.deny_tools {
-        child_tools.remove(denied);
-    }
+    let mut child_tools = filter_tools(
+        runtime.tools(),
+        effective_read_only,
+        &profile.tools,
+        &profile.deny_tools,
+        false,
+    );
     // The child never sees `ask` (no UI); it gets nested `task` (and `wait`) only when allowed.
     child_tools.remove(TOOL_NAME);
     child_tools.remove("ask");
@@ -115,6 +107,43 @@ pub(crate) fn filter_child_tools(
         child_tools.register(Arc::new(WaitTool::new(Arc::clone(runtime.procs()))));
     }
     child_tools
+}
+
+/// Prepare git worktree isolation for a [`DelegationSpec`] when `spec.isolated` is set.
+/// Shared by `task`, `hrn-mux` Tier A/C leaves, and `hrn mcp serve`.
+///
+/// # Errors
+/// Returns an error when isolation is requested but no [`crate::WorktreeIsolator`] is configured,
+/// or when preparing the worktree fails.
+pub async fn prepare_isolation(
+    runtime: &AgentRuntime,
+    repo_cwd: &std::path::Path,
+    agent_id: &str,
+    spec: &DelegationSpec,
+) -> Result<(std::path::PathBuf, Option<JobIsolation>)> {
+    if !spec.isolated {
+        return Ok((repo_cwd.to_path_buf(), None));
+    }
+    let isolator = runtime.isolator().cloned().ok_or_else(|| {
+        HrnError::Tool("worktree isolation is not configured in this runtime".into())
+    })?;
+    let wt = isolator.prepare(repo_cwd, agent_id).await?;
+    let cwd = wt.path.clone();
+    let mut config = runtime.task_config().isolation.clone();
+    if let Some(apply) = spec.apply {
+        config.apply = apply;
+    }
+    Ok((
+        cwd,
+        Some(JobIsolation {
+            isolator,
+            worktree: wt,
+            allowed_paths: spec.scope.allowed_paths.clone(),
+            denied_paths: spec.scope.denied_paths.clone(),
+            config,
+            checks: spec.checks.clone(),
+        }),
+    ))
 }
 
 /// What happened to one prepared item.
@@ -209,25 +238,11 @@ impl Launch<'_> {
         p: &PreparedSubagentItem,
         record: &AgentRecord,
     ) -> Result<(std::path::PathBuf, Option<JobIsolation>)> {
-        if !p.isolated {
-            return Ok((self.ctx.cwd.clone(), None));
+        let (cwd, iso) = prepare_isolation(self.runtime, &self.ctx.cwd, &record.id, p).await?;
+        if let Some(ref job_iso) = iso {
+            record.set_worktree(job_iso.worktree.clone());
         }
-        let isolator = self.runtime.isolator().cloned().ok_or_else(|| {
-            HrnError::Tool("worktree isolation is not configured in this runtime".into())
-        })?;
-        let wt = isolator.prepare(&self.ctx.cwd, &record.id).await?;
-        record.set_worktree(wt.clone());
-        let cwd = wt.path.clone();
-        Ok((
-            cwd,
-            Some(JobIsolation {
-                isolator,
-                worktree: wt,
-                allowed_paths: p.scope.allowed_paths.clone(),
-                denied_paths: p.scope.denied_paths.clone(),
-                config: self.runtime.task_config().isolation.clone(),
-            }),
-        ))
+        Ok((cwd, iso))
     }
 
     async fn prepare_job(
@@ -237,28 +252,10 @@ impl Launch<'_> {
         slot: &GuardSlot,
     ) -> Result<Job> {
         let (child_cwd, isolation) = self.prepare_isolation(&p, record).await?;
-        let profile = p.profile;
         let plan_mode = self.ctx.permission_mode == PermissionMode::Plan;
-        let mut child_tools = filter_child_tools(self.runtime, &profile, self.depth, plan_mode);
-        if p.output_schema.is_some() && child_tools.get("yield").is_none() {
-            child_tools.register(Arc::new(YieldTool));
-        }
-
-        let mut child_runtime = self.runtime.with_tools(child_tools).as_subagent();
-        if profile.advisor != Some(true) {
-            child_runtime = child_runtime.without_advisor();
-        }
-        // A child always gets an explicit step budget from `[task]` config (a per-call
-        // `max_steps` in `p.scope` still overrides it below); it never inherits the parent's.
-        let max_steps = self.runtime.task_config().max_steps_for(
-            &profile.name,
-            &profile.aliases,
-            profile.max_steps,
-        );
-        child_runtime = child_runtime.with_max_steps(max_steps);
-        if !p.scope.is_empty() {
-            child_runtime = p.scope.apply_to_runtime(&child_runtime, child_cwd.clone());
-        }
+        let child_runtime =
+            p.build_child_runtime(self.runtime, &child_cwd, self.depth, plan_mode, true);
+        let profile = p.profile;
 
         let mode = if plan_mode || profile.read_only || p.scope.read_only {
             PermissionMode::Plan
@@ -504,7 +501,10 @@ use crate::task_config::TaskConfig;
 use hrn_kernel::{LevelSuffix, ThinkingLevel, split_level_suffix};
 use std::collections::BTreeMap;
 
-/// One validated `task` item ready to launch.
+/// Unified delegation specification shared across `task`, `hrn-mux` leaves, and `hrn mcp serve`.
+pub type DelegationSpec = PreparedSubagentItem;
+
+/// One validated `task` / delegation item ready to launch.
 #[derive(Clone, Debug)]
 pub struct PreparedSubagentItem {
     /// Optional user-chosen unique agent name.
@@ -523,6 +523,11 @@ pub struct PreparedSubagentItem {
     pub schema_mode: SchemaMode,
     /// Whether this item runs in a dedicated git worktree.
     pub isolated: bool,
+    /// Optional per-call override for whether to apply the captured patch into the parent repo.
+    pub apply: Option<bool>,
+    /// Caller-pinned verification commands run inside the worker (`PinnedTool`) and authoritatively
+    /// in `finalize_delegation_isolation` before apply/commit.
+    pub checks: Vec<String>,
     /// Resolved subagent profile.
     pub profile: SubagentProfile,
     /// Resolved model override selector (without trailing `:level` suffix), if any.
@@ -535,6 +540,103 @@ pub struct PreparedSubagentItem {
     pub scope: ScopePolicy,
     /// Non-fatal lenient-validation warnings (e.g. blank `solutionSpace` fallback).
     pub warnings: Vec<String>,
+}
+
+impl PreparedSubagentItem {
+    /// Build a flat (`depth = 1`) [`DelegationSpec`] for an `hrn-mux` leaf or MCP delegation.
+    #[must_use]
+    pub fn for_delegation(
+        profile: SubagentProfile,
+        task: String,
+        model: Option<String>,
+        scope: ScopePolicy,
+        isolated: bool,
+        apply: Option<bool>,
+        checks: Vec<String>,
+    ) -> Self {
+        Self {
+            name: None,
+            task,
+            steps: Vec::new(),
+            solution_space: String::new(),
+            effort: None,
+            output_schema: None,
+            schema_mode: SchemaMode::Permissive,
+            isolated,
+            apply,
+            checks,
+            profile,
+            model,
+            model_from_profile: false,
+            model_level: None,
+            scope,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Build the scoped child [`AgentRuntime`] for this delegation spec using the single shared
+    /// tool filter, step budget (`TaskConfig::max_steps_for`), [`ScopePolicy`], and post-filter
+    /// [`PinnedTool`] registration for `self.checks`.
+    #[must_use]
+    pub fn build_child_runtime(
+        &self,
+        base_runtime: &AgentRuntime,
+        child_cwd: &std::path::Path,
+        depth: usize,
+        plan_mode: bool,
+        allow_nested: bool,
+    ) -> AgentRuntime {
+        let effective_read_only = plan_mode || self.profile.read_only || self.scope.read_only;
+        let mut child_tools = if allow_nested {
+            filter_child_tools(base_runtime, &self.profile, depth, plan_mode)
+        } else {
+            let mut tools = filter_tools(
+                base_runtime.tools(),
+                effective_read_only,
+                &self.profile.tools,
+                &self.profile.deny_tools,
+                false,
+            );
+            tools.remove(TOOL_NAME);
+            tools.remove("ask");
+            tools.remove("wait");
+            tools
+        };
+        if self.output_schema.is_some() && child_tools.get("yield").is_none() {
+            child_tools.register(Arc::new(YieldTool));
+        }
+
+        let mut child_runtime = base_runtime.with_tools(child_tools).as_subagent();
+        if !allow_nested {
+            let mut task_cfg = base_runtime.task_config().clone();
+            task_cfg.max_recursion_depth = 1;
+            child_runtime = child_runtime.with_task_config(task_cfg);
+        }
+        if self.profile.advisor != Some(true) {
+            child_runtime = child_runtime.without_advisor();
+        }
+        let max_steps = base_runtime.task_config().max_steps_for(
+            &self.profile.name,
+            &self.profile.aliases,
+            self.profile.max_steps,
+        );
+        child_runtime = child_runtime.with_max_steps(max_steps);
+        if !self.scope.is_empty() {
+            child_runtime = self
+                .scope
+                .apply_to_runtime(&child_runtime, child_cwd.to_path_buf());
+        }
+        // Re-register caller-pinned `check` AFTER path-scope filtering strips arbitrary `check`.
+        if !self.checks.is_empty()
+            && !effective_read_only
+            && let Some(check_tool) = base_runtime.tools().get("check")
+        {
+            let mut tools = child_runtime.tools().clone();
+            tools.register(Arc::new(PinnedTool::pinned_check(check_tool, &self.checks)));
+            child_runtime = child_runtime.with_tools(tools);
+        }
+        child_runtime
+    }
 }
 
 /// Validated `task` invocation (either batch `{ context, tasks[] }` or flat single item).
@@ -676,6 +778,8 @@ fn prepare_item(
     let effort = parse_effort(item, cfg)?;
     let (output_schema, schema_mode) = parse_structured(item, cfg, &profile)?;
     let isolated = parse_isolated(item, permission_mode, runtime, cfg)?;
+    let apply = item.get("apply").and_then(Value::as_bool);
+    let checks = parse_checks(item);
     let (model, model_from_profile, model_level) = parse_model(item, runtime, cfg, &profile)?;
 
     Ok(PreparedSubagentItem {
@@ -687,6 +791,8 @@ fn prepare_item(
         output_schema,
         schema_mode,
         isolated,
+        apply,
+        checks,
         profile,
         model,
         model_from_profile,
@@ -694,6 +800,28 @@ fn prepare_item(
         scope: ScopePolicy::from_tool_args(item),
         warnings,
     })
+}
+
+fn parse_checks(item: &Value) -> Vec<String> {
+    if let Some(arr) = item.get("checks").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(single) = item
+        .get("check")
+        .or_else(|| item.get("checks"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return vec![single.to_owned()];
+    }
+    Vec::new()
 }
 
 fn parse_unique_name(item: &Value, seen: &mut BTreeSet<String>) -> Result<Option<String>> {
@@ -1246,6 +1374,14 @@ fn insert_core_schema(item_props: &mut Map<String, Value>, cfg: &TaskConfig) {
         item_props.insert(
             "isolated".to_owned(),
             json!({"type": "boolean", "description": "Run child in a dedicated git worktree."}),
+        );
+        item_props.insert(
+            "apply".to_owned(),
+            json!({"type": "boolean", "description": "Apply captured patch to parent working tree when checks pass."}),
+        );
+        item_props.insert(
+            "checks".to_owned(),
+            json!({"type": "array", "items": {"type": "string"}, "description": "Pinned verification commands run in the worktree before apply/commit."}),
         );
     }
     if cfg.per_call_model != "off" {

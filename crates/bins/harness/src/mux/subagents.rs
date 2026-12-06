@@ -1,8 +1,9 @@
 //! Flat (`depth = 1`) leaf subagent routing and execution for `hrn-mux`:
-//! - **Tier A (`hrn NativeLoop`)**: in-daemon execution (0 PTY) with stripped `task`/`ask`/`wait`
-//!   tools and `max_recursion_depth = 1`.
+//! - **Tier A (`hrn NativeLoop`)**: in-daemon execution (0 PTY) built through the shared
+//!   [`DelegationSpec`], unified tool filter, `TaskConfig::max_steps_for`, and `runtime.isolator()`.
 //! - **Tier C (cross-family `ConPTY`)**: live inspectable child `PtyPane` inside the parent tab's
-//!   `ProcessJob`, with `HRN_SUB_LEAF=1` and zero tab/admin tokens.
+//!   `ProcessJob`, with `HRN_SUB_LEAF=1`, `HRN_SUB_RETURN`, real CLI read-only flags, and the
+//!   exact same `prepare_isolation` / `finalize_delegation_isolation` envelope.
 
 use crate::mux::drivers::{
     CleanupGuard, TabLaunchContext, TabLaunchRole, build_launch_spec, graceful_exit_pane,
@@ -10,24 +11,29 @@ use crate::mux::drivers::{
 };
 use hrn_edge_ipc::auth::now_unix_ms;
 use hrn_edge_ipc::{AgentDriverKind, SubagentPaneDto, SubagentStatus, SubagentTier};
-use hrn_edge_proc::{ProcessJob, PtyPane, add_worktree, sanitize_worktree_slug};
+use hrn_edge_proc::{ProcessJob, PtyPane};
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_harness::profiles::{SubagentProfile, load_subagent_profiles, lookup_profile};
-use hrn_harness::{AgentRuntime, SessionControl, ToolRegistry, TurnIo};
+use hrn_harness::{
+    AgentRuntime, ArtifactStore, DelegationSpec, IsolationFinalize, JobIsolation, ScopePolicy,
+    SessionControl, TurnIo, finalize_delegation_isolation, prepare_isolation,
+};
 use hrn_kernel::{
     AgentEvent, ApprovalDecision, ApprovalGate, ApprovalRequest, BoxFuture, CancelFlag, EventSink,
     HrnError, PermissionMode, Result,
 };
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const MAX_SUMMARY_CHARS: usize = 600;
 const TIER_C_STARTUP_SETTLE: Duration = Duration::from_secs(3);
 const TIER_C_HARD_TIMEOUT: Duration = Duration::from_mins(20);
-const DEFAULT_LEAF_MAX_STEPS: usize = 40;
+
+/// Shared atomic ownership slot for an active leaf worktree [`JobIsolation`] so either normal
+/// leaf completion or tab close/restart finalizes it cleanly exactly once.
+pub(crate) type SharedIsolation = Arc<tokio::sync::Mutex<Option<JobIsolation>>>;
 
 /// Resolved execution target for a flat (`depth = 1`) leaf subagent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,12 +104,15 @@ pub(crate) struct LeafOutcome {
     pub(crate) summary: Option<String>,
     pub(crate) artifact_path: Option<String>,
     pub(crate) worktree_path: Option<String>,
+    pub(crate) patch_path: Option<String>,
+    pub(crate) branch: Option<String>,
     pub(crate) error: Option<String>,
 }
 
 /// Shared inputs for launching a Tier A in-daemon leaf subagent.
 pub(crate) struct TierALeafInput {
     pub(crate) runtime: AgentRuntime,
+    pub(crate) data_dir: PathBuf,
     pub(crate) tab_id: String,
     pub(crate) sub_id: String,
     pub(crate) tab_cwd: PathBuf,
@@ -113,63 +122,158 @@ pub(crate) struct TierALeafInput {
     pub(crate) prompt: String,
     pub(crate) model_override: Option<String>,
     pub(crate) worktree: bool,
-    pub(crate) read_only_override: Option<bool>,
+    pub(crate) apply: Option<bool>,
+    pub(crate) checks: Vec<String>,
+    pub(crate) scope: ScopePolicy,
+    pub(crate) active_isolation: SharedIsolation,
     pub(crate) cancel: CancelFlag,
 }
 
-/// Execute one Tier A (`hrn NativeLoop`, 0 PTY) leaf subagent, enforcing `depth = 1` tool
-/// stripping, optional git worktree isolation, and markdown artifact persistence.
-pub(crate) async fn run_tier_a_leaf(input: TierALeafInput) -> LeafOutcome {
-    let (work_cwd, worktree_path) = match prepare_leaf_cwd(
-        &input.tab_cwd,
-        &input.tab_id,
-        &input.sub_id,
-        input.worktree,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => return failed_outcome(None, err.to_string()),
-    };
-
-    let profiles = load_subagent_profiles(&StdWorkspaceFs, &work_cwd).unwrap_or_default();
-    let profile = lookup_profile(&profiles, &input.profile_name)
+/// Resolve the subagent profile for a mux leaf, falling back to `task` or a default worker profile.
+fn resolve_leaf_profile(cwd: &Path, profile_name: &str) -> SubagentProfile {
+    let profiles = load_subagent_profiles(&StdWorkspaceFs, cwd).unwrap_or_default();
+    lookup_profile(&profiles, profile_name)
         .or_else(|| lookup_profile(&profiles, "task"))
-        .cloned();
-    let effective_read_only = input
-        .read_only_override
-        .unwrap_or_else(|| profile.as_ref().is_some_and(|p| p.read_only));
+        .cloned()
+        .unwrap_or_else(|| SubagentProfile {
+            name: profile_name.to_owned(),
+            aliases: Vec::new(),
+            description: String::new(),
+            read_only: false,
+            model: None,
+            thinking: None,
+            tools: Vec::new(),
+            deny_tools: Vec::new(),
+            spawns: Some(Vec::new()),
+            output: None,
+            blocking: false,
+            structured: false,
+            advisor: Some(false),
+            max_steps: None,
+            instructions: "Execute the delegated subtask directly and summarize your findings."
+                .to_owned(),
+            source: hrn_harness::DiscoverySource::BuiltIn,
+        })
+}
 
-    let child_tools =
-        build_leaf_tool_registry(&input.runtime, profile.as_ref(), effective_read_only);
-    let mut task_cfg = input.runtime.task_config().clone();
-    task_cfg.max_recursion_depth = 1;
-    let max_steps = profile
+fn has_path_scope(scope: &ScopePolicy) -> bool {
+    !scope.allowed_paths.is_empty() || !scope.denied_paths.is_empty()
+}
+
+/// Finalize any active [`JobIsolation`] owned by a leaf subagent (running authoritative checks,
+/// capturing `<sub_id>.patch` in `ArtifactStore` outside `artifacts_dir`, committing branch when
+/// green, optionally applying, and cleaning up the worktree directory).
+async fn finalize_leaf_isolation(
+    runtime: &AgentRuntime,
+    data_dir: &Path,
+    tab_id: &str,
+    sub_id: &str,
+    shared_iso: &SharedIsolation,
+    child_succeeded: bool,
+    cancel: &CancelFlag,
+) -> (Option<String>, Option<String>, bool, Vec<String>) {
+    let Some(mut iso) = shared_iso.lock().await.take() else {
+        return (None, None, true, Vec::new());
+    };
+    "branch".clone_into(&mut iso.config.merge);
+    let artifacts = Some(Arc::new(ArtifactStore::new(data_dir.to_path_buf())));
+    let finalized = finalize_delegation_isolation(
+        runtime,
+        &format!("mux-{tab_id}"),
+        sub_id,
+        &iso,
+        child_succeeded,
+        artifacts,
+        cancel,
+    )
+    .await;
+    let mut notes = finalized.notes;
+    if let Err(err) = iso.isolator.cleanup(&iso.worktree).await {
+        notes.push(format!("worktree cleanup warning: {err}"));
+    }
+    let patch_path = finalized
+        .outcome
         .as_ref()
-        .and_then(|p| p.max_steps)
-        .unwrap_or(DEFAULT_LEAF_MAX_STEPS)
-        .max(1);
-    let child_runtime = input
-        .runtime
-        .with_tools(child_tools)
-        .with_task_config(task_cfg)
-        .as_subagent()
-        .with_max_steps(max_steps);
+        .and_then(|o| o.patch_path.as_ref())
+        .map(|p| p.to_string_lossy().into_owned());
+    let branch = finalized
+        .outcome
+        .as_ref()
+        .and_then(|o| o.branch.clone())
+        .or_else(|| Some(iso.worktree.branch.clone()));
+    (patch_path, branch, finalized.checks_passed, notes)
+}
 
+/// Salvage any unfinalized leaf worktree before a parent tab closes or restarts: captures patch
+/// into `ArtifactStore` (outside `artifacts_dir`) and commits the branch without applying to the
+/// parent working tree, then removes the temporary checkout directory.
+pub(crate) async fn salvage_leaf_isolation(
+    data_dir: &Path,
+    tab_id: &str,
+    sub_id: &str,
+    shared_iso: &SharedIsolation,
+) {
+    let Some(mut iso) = shared_iso.lock().await.take() else {
+        return;
+    };
+    "branch".clone_into(&mut iso.config.merge);
+    iso.config.apply = false;
+    let artifacts = Some(Arc::new(ArtifactStore::new(data_dir.to_path_buf())));
+    let req = IsolationFinalize {
+        root_session_id: format!("mux-{tab_id}"),
+        agent_id: sub_id.to_owned(),
+        allowed_paths: iso.allowed_paths.clone(),
+        denied_paths: iso.denied_paths.clone(),
+        config: iso.config.clone(),
+        child_succeeded: true,
+        artifacts,
+    };
+    let _ = iso.isolator.finalize(&iso.worktree, req).await;
+    let _ = iso.isolator.cleanup(&iso.worktree).await;
+}
+
+/// Execute one Tier A (`hrn NativeLoop`, 0 PTY) leaf subagent via the unified [`DelegationSpec`],
+/// shared tool filter, `TaskConfig::max_steps_for`, `prepare_isolation` /
+/// `finalize_delegation_isolation`, and guaranteed markdown artifact persistence (including
+/// partial results on failure or cancellation).
+pub(crate) async fn run_tier_a_leaf(input: TierALeafInput) -> LeafOutcome {
+    let profile = resolve_leaf_profile(&input.tab_cwd, &input.profile_name);
+    let effective_read_only = input.scope.read_only || profile.read_only;
+    let isolated = input.worktree || has_path_scope(&input.scope);
     let model = input
         .model_override
         .clone()
-        .or_else(|| profile.as_ref().and_then(|p| p.model.clone()));
-    let thinking = profile
+        .or_else(|| profile.model.clone());
+    let thinking = profile.thinking.unwrap_or_default();
+    let spec = DelegationSpec::for_delegation(
+        profile.clone(),
+        input.prompt.clone(),
+        model.clone(),
+        input.scope.clone(),
+        isolated,
+        input.apply,
+        input.checks.clone(),
+    );
+    let agent_slug = format!("{}-{}", input.tab_id, input.sub_id);
+    let (work_cwd, iso_opt) =
+        match prepare_isolation(&input.runtime, &input.tab_cwd, &agent_slug, &spec).await {
+            Ok(pair) => pair,
+            Err(err) => return failed_outcome(None, err.to_string()),
+        };
+    let worktree_path = iso_opt
         .as_ref()
-        .and_then(|p| p.thinking)
-        .unwrap_or_default();
+        .map(|i| i.worktree.path.to_string_lossy().into_owned());
+    if let Some(iso) = iso_opt {
+        *input.active_isolation.lock().await = Some(iso);
+    }
+
+    let child_runtime =
+        spec.build_child_runtime(&input.runtime, &work_cwd, 0, effective_read_only, false);
     let perm = if effective_read_only {
         PermissionMode::Plan
     } else {
         PermissionMode::Yolo
     };
-
     let session = match child_runtime.create_session(
         format!("mux:{}:{}:{}", input.tab_id, input.sub_id, input.role),
         &work_cwd,
@@ -178,85 +282,118 @@ pub(crate) async fn run_tier_a_leaf(input: TierALeafInput) -> LeafOutcome {
         perm,
     ) {
         Ok(meta) => meta,
-        Err(err) => return failed_outcome(worktree_path, err.to_string()),
+        Err(err) => {
+            let (patch_path, branch, _, _) = finalize_leaf_isolation(
+                &input.runtime,
+                &input.data_dir,
+                &input.tab_id,
+                &input.sub_id,
+                &input.active_isolation,
+                false,
+                &input.cancel,
+            )
+            .await;
+            return LeafOutcome {
+                status: SubagentStatus::Failed,
+                summary: Some(truncate_summary(&err.to_string())),
+                artifact_path: None,
+                worktree_path,
+                patch_path,
+                branch,
+                error: Some(err.to_string()),
+            };
+        }
     };
 
-    let full_prompt = compose_leaf_prompt(&input.role, profile.as_ref(), &input.prompt);
+    let collector = Arc::new(LeafTextCollector::default());
+    let full_prompt = compose_leaf_prompt(&input.role, Some(&profile), &input.prompt);
     let io = TurnIo {
         cancel: input.cancel.clone(),
-        events: Arc::new(NullEventSink),
+        events: Arc::clone(&collector) as Arc<dyn EventSink>,
         approval: Some(Arc::new(LeafApprovalGate {
             read_only: effective_read_only,
         })),
         ask: None,
     };
 
-    match child_runtime
+    let turn_res = child_runtime
         .run_turn(&session.id, &full_prompt, &SessionControl::default(), io)
-        .await
-    {
-        Ok(turn) => {
-            let artifact_path = write_leaf_artifact(
-                &input.artifacts_dir,
-                &input.sub_id,
-                &input.role,
-                "hrn",
-                &input.prompt,
-                worktree_path.as_deref(),
-                &turn.final_text,
-            );
-            LeafOutcome {
-                status: SubagentStatus::Completed,
-                summary: Some(truncate_summary(&turn.final_text)),
-                artifact_path,
-                worktree_path,
-                error: None,
-            }
-        }
-        Err(HrnError::Cancelled) => LeafOutcome {
-            status: SubagentStatus::Cancelled,
-            summary: Some("Cancelled".to_owned()),
-            artifact_path: None,
-            worktree_path,
-            error: None,
-        },
-        Err(err) => failed_outcome(worktree_path, err.to_string()),
-    }
+        .await;
+    finish_tier_a_leaf(&input, worktree_path, &collector, turn_res).await
 }
 
-/// Build the strictly flat (`depth = 1`) tool registry for a Tier A leaf: strips `task`, `ask`,
-/// and `wait` unconditionally so a leaf can never spawn a grandchild.
-pub(crate) fn build_leaf_tool_registry(
-    runtime: &AgentRuntime,
-    profile: Option<&SubagentProfile>,
-    read_only: bool,
-) -> ToolRegistry {
-    let mut tools = if read_only {
-        runtime.tools().read_only_view()
-    } else {
-        runtime.tools().clone()
-    };
-    if let Some(prof) = profile {
-        if !prof.tools.is_empty() {
-            let allow: BTreeSet<&str> = prof.tools.iter().map(String::as_str).collect();
-            for name in tools.names() {
-                if !allow.contains(name.as_str()) {
-                    tools.remove(&name);
-                }
+async fn finish_tier_a_leaf(
+    input: &TierALeafInput,
+    worktree_path: Option<String>,
+    collector: &LeafTextCollector,
+    turn_res: Result<hrn_harness::TurnResult>,
+) -> LeafOutcome {
+    let (patch_path, branch, checks_passed, iso_notes) = finalize_leaf_isolation(
+        &input.runtime,
+        &input.data_dir,
+        &input.tab_id,
+        &input.sub_id,
+        &input.active_isolation,
+        turn_res.is_ok(),
+        &input.cancel,
+    )
+    .await;
+    let (raw_body, status, error) = match turn_res {
+        Ok(turn) => {
+            if checks_passed {
+                (turn.final_text, SubagentStatus::Completed, None)
+            } else {
+                (
+                    turn.final_text,
+                    SubagentStatus::Failed,
+                    Some("verification checks failed; patch and branch preserved".to_owned()),
+                )
             }
         }
-        for denied in &prof.deny_tools {
-            tools.remove(denied);
+        Err(HrnError::Cancelled) => {
+            let partial = collector.text();
+            let text = if partial.trim().is_empty() {
+                "Cancelled before producing output.".to_owned()
+            } else {
+                partial.trim().to_owned()
+            };
+            (text, SubagentStatus::Cancelled, None)
         }
+        Err(err) => {
+            let partial = collector.text();
+            let text = if partial.trim().is_empty() {
+                format!("Error: {err}")
+            } else {
+                format!("[partial output before error: {err}]\n\n{}", partial.trim())
+            };
+            (text, SubagentStatus::Failed, Some(err.to_string()))
+        }
+    };
+    let body = append_isolation_notes(&raw_body, &iso_notes);
+    let artifact_path = write_leaf_artifact(
+        &input.artifacts_dir,
+        &input.sub_id,
+        &input.role,
+        "hrn",
+        &input.prompt,
+        worktree_path.as_deref(),
+        &body,
+    );
+    LeafOutcome {
+        status,
+        summary: Some(truncate_summary(&body)),
+        artifact_path,
+        worktree_path,
+        patch_path,
+        branch,
+        error,
     }
-    tools.remove("task");
-    tools.remove("ask");
-    tools.remove("wait");
-    tools
 }
 
 /// Shared inputs for launching a Tier C cross-family `ConPTY` child pane.
 pub(crate) struct TierCLeafInput {
+    pub(crate) runtime: AgentRuntime,
+    pub(crate) data_dir: PathBuf,
     pub(crate) tab_id: String,
     pub(crate) sub_id: String,
     pub(crate) tab_cwd: PathBuf,
@@ -266,6 +403,10 @@ pub(crate) struct TierCLeafInput {
     pub(crate) prompt: String,
     pub(crate) model_override: Option<String>,
     pub(crate) worktree: bool,
+    pub(crate) apply: Option<bool>,
+    pub(crate) checks: Vec<String>,
+    pub(crate) scope: ScopePolicy,
+    pub(crate) active_isolation: SharedIsolation,
     pub(crate) hook_url: String,
     pub(crate) hook_token: String,
     pub(crate) tab_job: Arc<ProcessJob>,
@@ -280,15 +421,51 @@ pub(crate) struct SpawnedTierCLeaf {
     pub(crate) pane: Arc<PtyPane>,
     pub(crate) work_cwd: PathBuf,
     pub(crate) worktree_path: Option<String>,
+    pub(crate) return_file: PathBuf,
     pub(crate) cleanup_guards: Vec<CleanupGuard>,
 }
 
-/// Prepare worktree + spawn the Tier C child `ConPTY` inside `tab_job` (without tab/admin tokens).
+/// Prepare worktree (via shared `prepare_isolation`) + spawn the Tier C child `ConPTY` inside
+/// `tab_job` with real CLI read-only flags and `HRN_SUB_RETURN`.
 pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedTierCLeaf> {
-    let (work_cwd, worktree_path) =
-        prepare_leaf_cwd(&input.tab_cwd, &input.tab_id, &input.sub_id, input.worktree).await?;
+    let profile = resolve_leaf_profile(&input.tab_cwd, &input.role);
+    let effective_read_only = input.scope.read_only || profile.read_only;
+    // Path-scoped leaves and read-only `agy` leaves (no native CLI read-only flag) require a
+    // dedicated worktree so the parent working tree can never be mutated directly.
+    let isolated = input.worktree
+        || has_path_scope(&input.scope)
+        || (input.driver == AgentDriverKind::Agy && effective_read_only);
+    let apply = if effective_read_only {
+        Some(false)
+    } else {
+        input.apply
+    };
+    let spec = DelegationSpec::for_delegation(
+        profile,
+        input.prompt.clone(),
+        input.model_override.clone(),
+        input.scope.clone(),
+        isolated,
+        apply,
+        input.checks.clone(),
+    );
+    let agent_slug = format!("{}-{}", input.tab_id, input.sub_id);
+    let (work_cwd, iso_opt) =
+        prepare_isolation(&input.runtime, &input.tab_cwd, &agent_slug, &spec).await?;
+    let worktree_path = iso_opt
+        .as_ref()
+        .map(|i| i.worktree.path.to_string_lossy().into_owned());
+    if let Some(iso) = iso_opt {
+        *input.active_isolation.lock().await = Some(iso);
+    }
 
-    let spec = build_launch_spec(&TabLaunchContext {
+    let _ = std::fs::create_dir_all(&input.artifacts_dir);
+    let return_file = input
+        .artifacts_dir
+        .join(format!("{}.return.md", input.sub_id));
+    let _ = std::fs::remove_file(&return_file);
+
+    let launch_spec = build_launch_spec(&TabLaunchContext {
         driver: input.driver,
         cwd: work_cwd.clone(),
         model: input.model_override.clone(),
@@ -303,9 +480,11 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
             role: input.role.clone(),
             instructions: "Return a concise final answer suitable for your parent agent."
                 .to_owned(),
+            read_only: effective_read_only,
+            return_file: Some(return_file.clone()),
         },
     })?;
-    let pane = Arc::new(PtyPane::spawn(spec.pty_config)?);
+    let pane = Arc::new(PtyPane::spawn(launch_spec.pty_config)?);
     if input.driver == AgentDriverKind::Claude {
         spawn_claude_trust_watcher(Arc::clone(&pane));
     }
@@ -313,31 +492,46 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
         pane,
         work_cwd,
         worktree_path,
-        cleanup_guards: spec.cleanup_guards,
+        return_file,
+        cleanup_guards: launch_spec.cleanup_guards,
     })
 }
 
 /// Drive a spawned Tier C child `ConPTY` pane through prompt submission, completion/cancel wait,
-/// artifact persistence, and isolated child teardown (never terminating the parent `tab_job`).
+/// `HRN_SUB_RETURN` capture, authoritative worktree checks/finalization, artifact persistence, and
+/// isolated child teardown (never terminating the parent `tab_job`).
 pub(crate) async fn await_tier_c_leaf(
-    input: TierCLeafInput,
+    mut input: TierCLeafInput,
     spawned: SpawnedTierCLeaf,
 ) -> LeafOutcome {
     let SpawnedTierCLeaf {
         pane,
         work_cwd,
         worktree_path,
+        return_file,
         cleanup_guards,
     } = spawned;
 
-    wait_for_child_ready(&pane, input.ready_rx, &input.cancel).await;
+    wait_for_child_ready(&pane, &mut input.ready_rx, &input.cancel).await;
     if input.cancel.is_cancelled() {
         teardown_tier_c_child(input.driver, &pane, cleanup_guards).await;
+        let (patch_path, branch, _, _) = finalize_leaf_isolation(
+            &input.runtime,
+            &input.data_dir,
+            &input.tab_id,
+            &input.sub_id,
+            &input.active_isolation,
+            false,
+            &input.cancel,
+        )
+        .await;
         return LeafOutcome {
             status: SubagentStatus::Cancelled,
             summary: Some("Cancelled".to_owned()),
             artifact_path: None,
             worktree_path,
+            patch_path,
+            branch,
             error: None,
         };
     }
@@ -346,13 +540,31 @@ pub(crate) async fn await_tier_c_leaf(
         submit_prompt_to_pane(input.driver, &work_cwd, &pane, None, false, &input.prompt).await
     {
         teardown_tier_c_child(input.driver, &pane, cleanup_guards).await;
-        return failed_outcome(worktree_path, err.to_string());
+        let (patch_path, branch, _, _) = finalize_leaf_isolation(
+            &input.runtime,
+            &input.data_dir,
+            &input.tab_id,
+            &input.sub_id,
+            &input.active_isolation,
+            false,
+            &input.cancel,
+        )
+        .await;
+        return LeafOutcome {
+            status: SubagentStatus::Failed,
+            summary: Some(truncate_summary(&err.to_string())),
+            artifact_path: None,
+            worktree_path,
+            patch_path,
+            branch,
+            error: Some(err.to_string()),
+        };
     }
 
-    let (status, raw_output, error) = tokio::select! {
+    let (status, hook_or_screen, error) = tokio::select! {
         biased;
-        () = input.cancel.cancelled() => (SubagentStatus::Cancelled, String::new(), None),
-        hook_res = input.done_rx => {
+        () = input.cancel.cancelled() => (SubagentStatus::Cancelled, pane.screen_text(), None),
+        hook_res = &mut input.done_rx => {
             let text = hook_res
                 .ok()
                 .flatten()
@@ -380,10 +592,49 @@ pub(crate) async fn await_tier_c_leaf(
     };
 
     teardown_tier_c_child(input.driver, &pane, cleanup_guards).await;
+    finish_tier_c_leaf(
+        &input,
+        &return_file,
+        worktree_path,
+        status,
+        hook_or_screen,
+        error,
+    )
+    .await
+}
 
-    let artifact_path = if raw_output.trim().is_empty() {
-        None
-    } else {
+async fn finish_tier_c_leaf(
+    input: &TierCLeafInput,
+    return_file: &Path,
+    worktree_path: Option<String>,
+    mut status: SubagentStatus,
+    hook_or_screen: String,
+    mut error: Option<String>,
+) -> LeafOutcome {
+    // Prefer structured `$HRN_SUB_RETURN` file over hook payload / raw terminal capture.
+    let return_text = std::fs::read_to_string(return_file)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let _ = std::fs::remove_file(return_file);
+    let raw_output = return_text.unwrap_or(hook_or_screen);
+
+    let (patch_path, branch, checks_passed, iso_notes) = finalize_leaf_isolation(
+        &input.runtime,
+        &input.data_dir,
+        &input.tab_id,
+        &input.sub_id,
+        &input.active_isolation,
+        status == SubagentStatus::Completed,
+        &input.cancel,
+    )
+    .await;
+    if status == SubagentStatus::Completed && !checks_passed {
+        status = SubagentStatus::Failed;
+        error = Some("verification checks failed; patch and branch preserved".to_owned());
+    }
+
+    let body = append_isolation_notes(&raw_output, &iso_notes);
+    let artifact_path = (!body.trim().is_empty()).then(|| {
         write_leaf_artifact(
             &input.artifacts_dir,
             &input.sub_id,
@@ -391,17 +642,14 @@ pub(crate) async fn await_tier_c_leaf(
             input.driver.as_str(),
             &input.prompt,
             worktree_path.as_deref(),
-            &raw_output,
+            &body,
         )
-    };
-    let summary = if raw_output.trim().is_empty() {
-        if status == SubagentStatus::Cancelled {
-            Some("Cancelled".to_owned())
-        } else {
-            None
-        }
+    });
+    let artifact_path = artifact_path.flatten();
+    let summary = if body.trim().is_empty() {
+        (status == SubagentStatus::Cancelled).then(|| "Cancelled".to_owned())
     } else {
-        Some(truncate_summary(&raw_output))
+        Some(truncate_summary(&body))
     };
 
     LeafOutcome {
@@ -409,13 +657,15 @@ pub(crate) async fn await_tier_c_leaf(
         summary,
         artifact_path,
         worktree_path,
+        patch_path,
+        branch,
         error,
     }
 }
 
 async fn wait_for_child_ready(
     pane: &PtyPane,
-    mut ready_rx: oneshot::Receiver<()>,
+    ready_rx: &mut oneshot::Receiver<()>,
     cancel: &CancelFlag,
 ) {
     let deadline = Instant::now() + TIER_C_STARTUP_SETTLE;
@@ -432,7 +682,7 @@ async fn wait_for_child_ready(
         }
         tokio::select! {
             () = cancel.cancelled() => return,
-            _ = &mut ready_rx => {
+            _ = &mut *ready_rx => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 return;
             }
@@ -452,21 +702,6 @@ async fn teardown_tier_c_child(
     drop(cleanup_guards);
 }
 
-async fn prepare_leaf_cwd(
-    tab_cwd: &Path,
-    tab_id: &str,
-    sub_id: &str,
-    worktree: bool,
-) -> Result<(PathBuf, Option<String>)> {
-    if !worktree {
-        return Ok((tab_cwd.to_path_buf(), None));
-    }
-    let slug = sanitize_worktree_slug(&format!("mux-{tab_id}-{sub_id}"), "mux-leaf");
-    let info = add_worktree(tab_cwd, &slug, None).await?;
-    let path_str = info.path.to_string_lossy().into_owned();
-    Ok((info.path, Some(path_str)))
-}
-
 fn compose_leaf_prompt(role: &str, profile: Option<&SubagentProfile>, prompt: &str) -> String {
     let instructions = profile.map_or(
         "Execute the delegated subtask directly and summarize your findings.",
@@ -478,6 +713,18 @@ fn compose_leaf_prompt(role: &str, profile: Option<&SubagentProfile>, prompt: &s
          Do not attempt nested subagent delegation.\n\n\
          Task:\n{prompt}"
     )
+}
+
+fn append_isolation_notes(base: &str, notes: &[String]) -> String {
+    let trimmed = base.trim();
+    if notes.is_empty() {
+        return trimmed.to_owned();
+    }
+    if trimmed.is_empty() {
+        format!("[isolation]\n{}", notes.join("\n"))
+    } else {
+        format!("{trimmed}\n\n[isolation]\n{}", notes.join("\n"))
+    }
 }
 
 fn write_leaf_artifact(
@@ -532,6 +779,8 @@ pub(crate) fn initial_subagent_dto(spec: InitialSubagentSpec<'_>) -> SubagentPan
         summary: None,
         artifact_path: None,
         worktree_path: None,
+        patch_path: None,
+        branch: None,
         started_at_ms: now_unix_ms(),
         finished_at_ms: None,
         error: None,
@@ -558,14 +807,33 @@ fn failed_outcome(worktree_path: Option<String>, message: String) -> LeafOutcome
         summary: Some(truncate_summary(&message)),
         artifact_path: None,
         worktree_path,
+        patch_path: None,
+        branch: None,
         error: Some(message),
     }
 }
 
-struct NullEventSink;
+#[derive(Default)]
+struct LeafTextCollector(Mutex<String>);
 
-impl EventSink for NullEventSink {
-    fn emit(&self, _event: AgentEvent) -> BoxFuture<bool> {
+impl LeafTextCollector {
+    fn text(&self) -> String {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl EventSink for LeafTextCollector {
+    fn emit(&self, event: AgentEvent) -> BoxFuture<bool> {
+        if let AgentEvent::TextDelta { delta } = event {
+            let mut guard = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push_str(&delta);
+        }
         Box::pin(async { true })
     }
 }

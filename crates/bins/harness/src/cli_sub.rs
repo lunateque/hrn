@@ -580,35 +580,7 @@ pub(crate) enum SubCommand {
         json: bool,
     },
     /// Spawn a single flat leaf subagent (Tier A `hrn` in-process or Tier C cross-family `ConPTY`).
-    Spawn {
-        /// Role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
-        #[arg(long)]
-        role: String,
-        /// Task prompt for the leaf subagent.
-        #[arg(long)]
-        prompt: String,
-        /// Explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
-        #[arg(long)]
-        runtime: Option<String>,
-        /// Optional model override.
-        #[arg(long)]
-        model: Option<String>,
-        /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
-        #[arg(long)]
-        worktree: bool,
-        /// Restrict Tier A leaf to read-only tools.
-        #[arg(long)]
-        read_only: bool,
-        /// Block until the spawned leaf completes.
-        #[arg(long)]
-        wait: bool,
-        /// Wait timeout in seconds (when `--wait` is set).
-        #[arg(long)]
-        timeout_secs: Option<u64>,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Spawn(Box<SubSpawnArgs>),
     /// Spawn a parallel batch of leaf subagents from a JSON array.
     Batch {
         /// Inline JSON array of subagent items (`[{"role":"scout","prompt":"..."}]`).
@@ -648,4 +620,61 @@ pub(crate) enum SubCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Arguments of `hrn sub spawn`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "SubSpawnArgs mirrors independent CLI spawn flags"
+)]
+#[derive(Debug, Default, Args)]
+pub(crate) struct SubSpawnArgs {
+    /// Role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
+    #[arg(long)]
+    pub(crate) role: String,
+    /// Task prompt for the leaf subagent.
+    #[arg(long)]
+    pub(crate) prompt: String,
+    /// Explicit runtime override (`hrn`, `claude`, `codex`, `agy`).
+    #[arg(long)]
+    pub(crate) runtime: Option<String>,
+    /// Optional model override.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Spawn inside an isolated git worktree (`<repo>/.harness/wt/...`).
+    #[arg(long)]
+    pub(crate) worktree: bool,
+    /// Restrict leaf to read-only tools / sandbox.
+    #[arg(long)]
+    pub(crate) read_only: bool,
+    /// Verification command(s) pinned to the worker and run authoritatively before apply/commit.
+    #[arg(long = "check", value_name = "CMD")]
+    pub(crate) checks: Vec<String>,
+    /// Apply the captured worktree patch back into the parent working tree when checks pass.
+    #[arg(long)]
+    pub(crate) apply: bool,
+    /// Allowed workspace-relative path globs or prefixes for edits (forces worktree isolation).
+    #[arg(long = "allow-path", value_name = "GLOB")]
+    pub(crate) allowed_paths: Vec<String>,
+    /// Denied workspace-relative path globs or prefixes for edits (forces worktree isolation).
+    #[arg(long = "deny-path", value_name = "GLOB")]
+    pub(crate) denied_paths: Vec<String>,
+    /// Explicit tool allowlist for Tier A leaves.
+    #[arg(long = "allow-tool", value_name = "TOOL")]
+    pub(crate) allow_tools: Vec<String>,
+    /// Explicit tool denylist for Tier A leaves.
+    #[arg(long = "deny-tool", value_name = "TOOL")]
+    pub(crate) deny_tools: Vec<String>,
+    /// Optional step budget override for Tier A leaves.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_steps: Option<usize>,
+    /// Block until the spawned leaf completes.
+    #[arg(long)]
+    pub(crate) wait: bool,
+    /// Wait timeout in seconds (when `--wait` is set).
+    #[arg(long)]
+    pub(crate) timeout_secs: Option<u64>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
