@@ -184,28 +184,20 @@ impl AgentRuntime {
             )
             .await;
         }
-        // Advisor notes are volatile: they reach the model as a `[system]` user message at the
-        // turn boundary instead of joining the cached system string.
-        let notes = control.drain_advisor_notes();
-        if let Some(body) = crate::advisor::format_pending_notes(&notes) {
-            self.append_message(meta, turn_id, Msg::user(format!("[system] {body}")))?;
-        }
         Ok(())
     }
 
-    /// The step's system prompt: the base, the magic-keyword notices, and the live
-    /// `goal_context` block (omp appends goal state to the system prompt each request).
-    fn turn_system(base: &str, notices: &str, meta: &SessionMeta) -> String {
-        let mut system = String::with_capacity(base.len() + notices.len() + 256);
+    /// The step's system prompt: the static base plus the static `goal_context` block when a goal
+    /// is active (all dynamic notices and budget alerts ride on `Msg.notice`, never `system`).
+    fn turn_system(base: &str, meta: &SessionMeta) -> String {
+        let Some(goal) = &meta.goal else {
+            return base.to_owned();
+        };
+        let active = crate::goal::active_prompt(goal);
+        let mut system = String::with_capacity(base.len() + active.len() + 1);
         system.push_str(base);
-        if !notices.is_empty() {
-            system.push_str("\n\n");
-            system.push_str(notices);
-        }
-        if let Some(goal) = &meta.goal {
-            system.push('\n');
-            system.push_str(&crate::goal::active_prompt(goal));
-        }
+        system.push('\n');
+        system.push_str(&active);
         system
     }
 
@@ -258,10 +250,12 @@ impl AgentRuntime {
         io: &TurnIo,
     ) -> Result<DrivenTurn> {
         let cwd = Path::new(&meta.cwd).to_path_buf();
-        let mut ctx = self.prepare_turn_context(meta, prompt, io).await?;
-        // Lifecycle events run before the prompt reaches the DAG; a hook's returned context is
-        // delivered to the model as messages around the prompt.
-        self.open_turn(meta, &cwd, prompt, images, turn_id, io)
+        let mut ctx = self
+            .prepare_turn_context(meta, prompt, Some(control), io)
+            .await?;
+        // Lifecycle events run before the prompt reaches the DAG; queued notices and hook context
+        // ride in `user_msg.notice` without mutating `content` or adding extra user turns.
+        self.open_turn(meta, &cwd, prompt, images, turn_id, control, io)
             .await?;
         self.drive_steps(meta, turn_id, prompt, &mut ctx, control, io)
             .await
@@ -481,14 +475,27 @@ impl AgentRuntime {
         turn_id: &str,
         calls: &[ToolCall],
         outputs: Vec<hrn_kernel::ToolOutput>,
+        control: &SessionControl,
     ) -> Result {
-        for (call, output) in calls.iter().zip(outputs) {
+        let count = calls.len().min(outputs.len());
+        let pending = if count > 0 {
+            control.drain_notices()
+        } else {
+            Vec::new()
+        };
+        for (idx, (call, output)) in calls.iter().zip(outputs).enumerate() {
             let mut msg = Msg::tool_result(call.id.clone(), call.name.clone(), output.content);
             msg.is_error = output.is_error;
+            msg.notice = output.notice;
             // A failed read must never supersede a successful one.
             msg.read_key = output.read_key.filter(|_| !output.is_error);
             if !output.is_error {
                 msg.images = output.images;
+            }
+            if idx + 1 == count {
+                for notice in &pending {
+                    msg.append_notice(notice);
+                }
             }
             self.append_payload(
                 meta,
@@ -676,7 +683,11 @@ impl AgentRuntime {
     }
 
     /// The turn's opening: lifecycle events first (`session_start`, `user_prompt`), then the
-    /// prompt message, then any context the hooks asked the model to see.
+    /// prompt message carrying any queued notices and hook context in `Msg.notice`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "turn opening threads session meta, cwd, prompt, images, turn_id, control, and io"
+    )]
     pub(crate) async fn open_turn(
         &self,
         meta: &mut SessionMeta,
@@ -684,19 +695,21 @@ impl AgentRuntime {
         prompt: &str,
         images: Vec<ImageAttachment>,
         turn_id: &str,
+        control: &SessionControl,
         io: &TurnIo,
     ) -> Result {
         let contexts = self.fire_turn_start_events(meta, cwd, prompt, io).await?;
-        self.append_message(meta, turn_id, Msg::user_with_images(prompt, images))?;
+        let mut user_msg = Msg::user_with_images(prompt, images);
+        for notice in control.drain_notices() {
+            user_msg.append_notice(&notice);
+        }
         for text in contexts {
             if !text.trim().is_empty() {
-                self.append_message(
-                    meta,
-                    turn_id,
-                    Msg::user(format!("<hook-context>\n{}\n</hook-context>", text.trim())),
-                )?;
+                user_msg
+                    .append_notice(&format!("<hook-context>\n{}\n</hook-context>", text.trim()));
             }
         }
+        self.append_message(meta, turn_id, user_msg)?;
         Ok(())
     }
 

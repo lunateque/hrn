@@ -25,28 +25,33 @@ impl AgentRuntime {
     }
 
     /// The thinking level this turn's steps request: the keyword-pinned one, else the session
-    /// level; `auto` is resolved once per turn from the keywords (ultrathink forces max tier,
-    /// chillax already pins) then a cheap classifier call.
-    pub(super) async fn resolve_thinking(
+    /// level; `auto` passes straight through on models flagged `adaptive` in the catalog, else
+    /// resolves via zero-token heuristics with per-session upward hysteresis (`max(prev, new)`).
+    pub(super) fn resolve_thinking(
         &self,
         meta: &SessionMeta,
         prompt: &str,
         st: &mut TurnState,
-    ) -> Result<ThinkingLevel> {
+    ) -> ThinkingLevel {
         let wanted = st.pinned_thinking.unwrap_or(meta.thinking);
         if wanted != ThinkingLevel::Auto {
-            return Ok(wanted);
+            return wanted;
+        }
+        if self.llm.supports_adaptive_thinking(meta.model.as_deref()) {
+            return ThinkingLevel::Auto;
         }
         if let Some(level) = st.resolved_auto {
-            return Ok(level);
+            return level;
         }
-        let level = self.classify_auto(prompt, meta.model.as_deref()).await;
+        let candidate = crate::thinking::auto_level(prompt);
+        let level = self.raise_auto_thinking(&meta.id, candidate);
         st.resolved_auto = Some(level);
-        Ok(level)
+        level
     }
 
-    /// Charge one step's usage to the live goal and flip it to `budget-limited` at the
-    /// boundary (omp's goal accounting; cached prompt reads are not new work).
+    /// Charge one step's usage to the live goal, emit edge-triggered 50/80/100% budget notices,
+    /// and flip the goal to `budget-limited` at the boundary (omp's goal accounting; cached prompt
+    /// reads are not new work).
     pub(super) async fn account_goal(
         &self,
         meta: &mut SessionMeta,
@@ -60,6 +65,8 @@ impl AgentRuntime {
         if !goal.status.is_accounting() {
             return Ok(());
         }
+        let prev_tokens = goal.tokens_used;
+        let prev_time = goal.time_used_seconds;
         let now = self.clock.now_ms();
         if let Some(usage) = usage {
             goal.tokens_used = goal
@@ -74,6 +81,9 @@ impl AgentRuntime {
             u64::try_from((now - goal.updated_at_ms).max(0) / 1000).unwrap_or(u64::MAX),
         );
         goal.updated_at_ms = now;
+        for notice in crate::goal::budget_notices(prev_tokens, prev_time, goal) {
+            control.push_notice(&notice);
+        }
         let limited =
             if crate::goal::budget_exhausted(goal, now) && goal.status == GoalStatus::Active {
                 goal.status = GoalStatus::BudgetLimited;

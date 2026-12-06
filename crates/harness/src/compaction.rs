@@ -107,7 +107,8 @@ pub(crate) fn prompt_bytes(m: &Msg) -> usize {
             .sum()
     };
     let images = m.images.len().saturating_mul(6000);
-    m.content.len() + calls + thinking + images
+    let notice = m.notice.as_ref().map_or(0, String::len);
+    m.content.len() + notice + calls + thinking + images
 }
 
 /// Rough byte-based token estimate (`prompt_bytes / 4`) for one message.

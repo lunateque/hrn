@@ -131,11 +131,12 @@ pub struct TurnResult {
 }
 
 /// Ephemeral per-session runtime cache (not persisted to SQLite): tracks per-message hashes
-/// of the previous LLM request for prefix-stability telemetry and, later, monotonic `auto`
-/// thinking levels.
+/// of the previous LLM request for prefix-stability telemetry and monotonic `auto` thinking
+/// levels.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionCacheEntry {
     pub(crate) last_msg_hashes: Vec<u64>,
+    pub(crate) auto_thinking: Option<hrn_kernel::ThinkingLevel>,
 }
 
 /// Thread-safe ephemeral session cache keyed by `session_id`.
@@ -161,6 +162,9 @@ fn hash_msg(msg: &hrn_kernel::Msg) -> u64 {
     };
     fnv_write(&mut h, &[role_tag, u8::from(msg.is_error)]);
     fnv_write(&mut h, msg.content.as_bytes());
+    if let Some(notice) = &msg.notice {
+        fnv_write(&mut h, notice.as_bytes());
+    }
     if let Some(id) = &msg.tool_call_id {
         fnv_write(&mut h, id.as_bytes());
     }
@@ -288,6 +292,25 @@ impl AgentRuntime {
             .count();
         entry.last_msg_hashes = hashes;
         crate::trace::PrefixStats { stable, total }
+    }
+
+    /// Monotonic `auto` thinking hysteresis per session: effort only rises (`max(prev, candidate)`)
+    /// so subsequent turns never downgrade and bust the provider prompt cache.
+    pub(crate) fn raise_auto_thinking(
+        &self,
+        session_id: &str,
+        candidate: hrn_kernel::ThinkingLevel,
+    ) -> hrn_kernel::ThinkingLevel {
+        let mut cache = self
+            .session_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entry(session_id.to_owned()).or_default();
+        let next = entry
+            .auto_thinking
+            .map_or(candidate, |prev| prev.max(candidate));
+        entry.auto_thinking = Some(next);
+        next
     }
 
     /// Clone this runtime with a [`WorktreeIsolator`] backing `task` items that set `isolated: true`.
@@ -957,9 +980,9 @@ impl AgentRuntime {
                 prompt
             }
         };
-        let notes = control.peek_advisor_notes();
+        let notes = control.peek_notices();
         if !notes.is_empty() {
-            prompt.push_str("\n\n[system] message the next turn receives:\n");
+            prompt.push_str("\n\nPending notices for the next turn:\n");
             let _ = std::fmt::write(&mut prompt, format_args!("{}", notes.join("\n")));
         }
         prompt
@@ -2102,7 +2125,7 @@ impl AgentRuntime {
         control: &SessionControl,
         io: &TurnIo,
     ) -> Result<crate::turn::DrivenTurn> {
-        let mut ctx = self.prepare_turn_context(meta, prompt, io).await?;
+        let mut ctx = self.prepare_turn_context(meta, prompt, None, io).await?;
         if let InterruptDiagnosis::UnansweredToolCalls {
             unanswered,
             all_cut_off,

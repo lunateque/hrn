@@ -1,8 +1,8 @@
 //! Turn thinking resolution: omp's magic keywords (embedded data file) and the `auto` level's
-//! per-prompt classifier (a cheap model call through the `fast` role, heuristics on failure).
+//! zero-token local heuristic ladder.
 
 use crate::runtime::AgentRuntime;
-use hrn_kernel::{LlmRequest, Msg, ThinkingLevel, ToolSpec};
+use hrn_kernel::{ThinkingLevel, ToolSpec};
 use serde::Deserialize;
 
 const KEYWORDS_JSON: &str = include_str!("../data/magic-keywords.json");
@@ -25,22 +25,14 @@ struct KeywordTable {
     keywords: Vec<Keyword>,
 }
 
-/// The `auto` classifier question, omp's `prompts/judge/auto-thinking.json` reduced to one
-/// ordinal choice a cheap model can answer in a word.
-const CLASSIFY_SYSTEM: &str = "You estimate how much reasoning a coding-agent prompt needs. \
-Answer with exactly one word: low, medium or high.\n\
-low: a lookup, a one-line change, a direct question.\n\
-medium: a scoped edit, a small bugfix, a focused explanation.\n\
-high: multi-file work, debugging unknown causes, design or migration decisions.";
-
 /// What the magic keywords decided for one prompt.
 #[derive(Default)]
 pub struct KeywordEffect {
     /// A pinned thinking level the keywords force (chillax), if any.
     pub level: Option<ThinkingLevel>,
-    /// `ultrathink`/`chillax` fired with `auto` thinking: force max/min instead of classifying.
+    /// `ultrathink`/`chillax` fired with `auto` thinking: force max/min instead of heuristics.
     pub auto_override: Option<ThinkingLevel>,
-    /// Hidden per-turn instructions to append to the system prompt.
+    /// Hidden per-turn instructions queued onto the turn's user message `notice`.
     pub notices: Vec<String>,
 }
 
@@ -136,56 +128,14 @@ impl AgentRuntime {
         }
         Ok(eff)
     }
+}
 
-    /// Resolve the `auto` level for `prompt`: a cheap classifier call through the `fast` role
-    /// (falling back to the session model), heuristics when no model can answer — omp's
-    /// auto-thinking classifies per prompt and falls back when its judge throws.
-    ///
-    /// When `prompt` carries a subagent `[solution-space: ...]` trailer, only that solution-space
-    /// string is fed to the classifier verbatim (never the rest of the task text).
-    pub async fn classify_auto(&self, prompt: &str, model: Option<&str>) -> ThinkingLevel {
-        let trimmed = extract_solution_space(prompt).unwrap_or_else(|| prompt.trim());
-        let request = |ask_model: Option<String>| LlmRequest {
-            model: ask_model,
-            messages: vec![
-                Msg::system(CLASSIFY_SYSTEM),
-                Msg::user(format!(
-                    "Model in use: {}.\nPrompt:\n{}",
-                    model.unwrap_or("default"),
-                    clipped(trimmed, 2000)
-                )),
-            ],
-            tools: Vec::new(),
-            thinking: ThinkingLevel::Off,
-            thinking_budgets: None,
-            temperature: None,
-            max_tokens: Some(4),
-            session_id: None,
-            turn_id: None,
-            service_tier: None,
-        };
-        let cancel = hrn_kernel::CancelFlag::new();
-        for ask_model in [Some("fast".to_owned()), model.map(str::to_owned)] {
-            let ask_model = match ask_model {
-                Some(m) => Some(m),
-                None => continue,
-            };
-            let Ok(resp) = self
-                .llm
-                .stream_chat(&request(ask_model), &cancel, &crate::runtime::NullSink)
-                .await
-            else {
-                continue;
-            };
-            return match ThinkingLevel::parse(resp.content.trim()) {
-                Some(
-                    level @ (ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High),
-                ) => level,
-                _ => heuristic_level(trimmed),
-            };
-        }
-        heuristic_level(trimmed)
-    }
+/// Zero-token `auto` thinking level for `prompt`: reads a subagent `[solution-space: ...]` trailer
+/// when present, else the prompt text, and classifies it locally without an extra LLM call.
+#[must_use]
+pub(crate) fn auto_level(prompt: &str) -> ThinkingLevel {
+    let trimmed = extract_solution_space(prompt).unwrap_or_else(|| prompt.trim());
+    heuristic_level(trimmed)
 }
 
 /// Heuristic ladder (omp's on-device fallback spirit): trivial lookups stay cheap, open-ended
@@ -222,14 +172,6 @@ fn heuristic_level(prompt: &str) -> ThinkingLevel {
     } else {
         ThinkingLevel::Medium
     }
-}
-
-fn clipped(text: &str, max: usize) -> &str {
-    let end = text
-        .char_indices()
-        .take_while(|(i, c)| *i + c.len_utf8() <= max || *i == 0)
-        .fold(0usize, |_, (i, c)| i + c.len_utf8());
-    &text[..end.min(text.len())]
 }
 
 /// Marker prefix for a subagent's `solutionSpace` trailer carried on the first prompt.

@@ -336,11 +336,12 @@ pub(crate) async fn run_call(env: &BatchEnv<'_>, call: &ToolCall) -> Result<Tool
         crate::attrib::record_tool_edit(store, env.session_id, env.cwd, &call.name, &args, &output);
     }
     if !contexts.is_empty() {
-        // Hooks' `additionalContext` is trusted instruction; hrn delivers it attached to the
-        // call's result so it persists on the branch and reaches the model on the next step.
-        output.content.push_str("\n\n<hook-context>\n");
-        output.content.push_str(&contexts.join("\n\n"));
-        output.content.push_str("\n</hook-context>");
+        // Hooks' `additionalContext` is trusted instruction; hrn delivers it out-of-band via
+        // `output.notice` so untrusted tool content stays clean for dedup/TAG/compaction.
+        output.append_notice(&format!(
+            "<hook-context>\n{}\n</hook-context>",
+            contexts.join("\n\n")
+        ));
     }
     Ok(output)
 }

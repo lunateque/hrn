@@ -416,6 +416,7 @@ fn proactive_effort_clamping_maps_high_to_xhigh_before_request() {
             efforts: Some(supported.to_vec()),
             default_level: Some(ThinkingLevel::Xhigh),
             effort_budgets: BTreeMap::new(),
+            adaptive: false,
         }),
         ..ModelPreset::default()
     };

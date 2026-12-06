@@ -100,6 +100,10 @@ pub struct Msg {
     /// Optional metadata tag for compaction (e.g., canonical path + line range for `read_file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_key: Option<String>,
+    /// Optional out-of-band harness/hook notice delivered alongside this message without mutating
+    /// `content` (keeps dedup, TAG, and compaction clean and avoids breaking prompt cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl Msg {
@@ -115,6 +119,22 @@ impl Msg {
             tool_name: None,
             is_error: false,
             read_key: None,
+            notice: None,
+        }
+    }
+
+    /// Append an out-of-band notice to this message, joining multiple notices with a blank line.
+    pub fn append_notice(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match &mut self.notice {
+            Some(existing) => {
+                existing.push_str("\n\n");
+                existing.push_str(trimmed);
+            }
+            None => self.notice = Some(trimmed.to_owned()),
         }
     }
 
@@ -217,6 +237,10 @@ pub struct ToolOutput {
     /// Optional structured tool metadata (e.g. `local://` spill locator from `eval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// Optional out-of-band notice attached by hooks or the runtime (delivered via `Msg.notice`
+    /// without mutating `content`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl ToolOutput {
@@ -231,6 +255,7 @@ impl ToolOutput {
             activated_tools: Vec::new(),
             session_effect: None,
             meta: None,
+            notice: None,
         }
     }
 
@@ -253,6 +278,22 @@ impl ToolOutput {
             activated_tools: Vec::new(),
             session_effect: None,
             meta: None,
+            notice: None,
+        }
+    }
+
+    /// Append an out-of-band notice to this output without mutating `content`.
+    pub fn append_notice(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match &mut self.notice {
+            Some(existing) => {
+                existing.push_str("\n\n");
+                existing.push_str(trimmed);
+            }
+            None => self.notice = Some(trimmed.to_owned()),
         }
     }
 }

@@ -85,8 +85,9 @@ pub(crate) fn encode_request(model_id: &str, req: &LlmRequest, strip_temp: bool)
             }
             Role::User => {
                 let mut parts: Vec<Value> = Vec::with_capacity(msg.images.len() + 1);
-                if !msg.content.is_empty() {
-                    parts.push(json!({"text": msg.content}));
+                let text = crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
+                if !text.is_empty() {
+                    parts.push(json!({"text": text.as_ref()}));
                 }
                 for img in &msg.images {
                     parts.push(encode_inline_image(img));
@@ -177,8 +178,9 @@ fn push_tool_result(contents: &mut Vec<Value>, msg: &hrn_kernel::Msg) -> Result 
         ));
     }
     let key = if msg.is_error { "error" } else { "output" };
+    let body = crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
     let mut new_parts = Vec::with_capacity(1 + msg.images.len());
-    new_parts.push(json!({"functionResponse": {"name": name, "response": {key: msg.content}}}));
+    new_parts.push(json!({"functionResponse": {"name": name, "response": {key: body.as_ref()}}}));
     for img in &msg.images {
         new_parts.push(encode_inline_image(img));
     }

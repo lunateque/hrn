@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct ControlState {
     steers: VecDeque<String>,
     follow_ups: VecDeque<String>,
-    advisor_notes: VecDeque<String>,
+    notices: VecDeque<String>,
     advisor_override: Option<(bool, Option<String>)>,
     active: Option<CancelFlag>,
     permission_mode: Option<PermissionMode>,
@@ -108,25 +108,44 @@ impl SessionControl {
         self.lock().advisor_override.clone()
     }
 
-    /// Queue a passive advisor note to be surfaced in the next turn's context.
-    pub fn push_advisor_note(&self, note: String) {
-        let mut state = self.lock();
-        if state.advisor_notes.len() >= 4 {
-            state.advisor_notes.pop_front();
+    /// Queue an out-of-band notice to be attached to the next appended user or tool message.
+    pub fn push_notice(&self, notice: &str) {
+        let trimmed = notice.trim();
+        if trimmed.is_empty() {
+            return;
         }
-        state.advisor_notes.push_back(note);
+        let mut state = self.lock();
+        if state.notices.len() >= 16 {
+            state.notices.pop_front();
+        }
+        state.notices.push_back(trimmed.to_owned());
     }
 
-    /// Take all pending advisor notes queued from earlier turns.
-    /// The queued notes without consuming them (the `/context` estimate must not change what
-    /// the next turn's prompt says).
+    /// Inspect queued out-of-band notices without consuming them (e.g. for `/context` preview).
+    pub fn peek_notices(&self) -> Vec<String> {
+        self.lock().notices.iter().cloned().collect()
+    }
+
+    /// Take all queued out-of-band notices (consumed when attaching to a user or tool message).
+    pub fn drain_notices(&self) -> Vec<String> {
+        self.lock().notices.drain(..).collect()
+    }
+
+    /// Queue a passive advisor note into the unified notice channel for the next turn.
+    pub fn push_advisor_note(&self, note: String) {
+        if let Some(body) = crate::advisor::format_pending_notes(&[note]) {
+            self.push_notice(&body);
+        }
+    }
+
+    /// Inspect queued notices without consuming them (compat alias for [`Self::peek_notices`]).
     pub fn peek_advisor_notes(&self) -> Vec<String> {
-        self.lock().advisor_notes.iter().cloned().collect()
+        self.peek_notices()
     }
 
-    /// Take the queued notes out (a turn's prompt consumes them).
+    /// Drain queued notices (compat alias for [`Self::drain_notices`]).
     pub fn drain_advisor_notes(&self) -> Vec<String> {
-        self.lock().advisor_notes.drain(..).collect()
+        self.drain_notices()
     }
 
     /// Queue a validated `/handoff` draft to commit at the next tool boundary (or when idle).

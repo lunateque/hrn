@@ -172,7 +172,7 @@ fn parse_compat(node: Option<&Yaml>) -> CompatFields {
     }
 }
 
-/// Parse a `thinking:` block (`efforts`, `defaultLevel`, `effortBudgets`).
+/// Parse a `thinking:` block (`efforts`, `defaultLevel`, `effortBudgets`, `adaptive`).
 fn thinking(model: &Yaml) -> Option<hrn_kernel::ThinkingBudgets> {
     let block = model.get("thinking")?;
     let efforts = block.get("efforts").map(|list| {
@@ -186,6 +186,7 @@ fn thinking(model: &Yaml) -> Option<hrn_kernel::ThinkingBudgets> {
         .get("defaultLevel")
         .and_then(Yaml::str)
         .and_then(hrn_kernel::ThinkingLevel::parse);
+    let adaptive = block.get("adaptive").and_then(Yaml::bool).unwrap_or(false);
     let mut effort_budgets = std::collections::BTreeMap::new();
     if let Some(map) = block.get("effortBudgets") {
         for (level, tokens) in map.entries() {
@@ -198,11 +199,12 @@ fn thinking(model: &Yaml) -> Option<hrn_kernel::ThinkingBudgets> {
         }
     }
     let empty = efforts.as_ref().is_none_or(std::vec::Vec::is_empty);
-    (default_level.is_some() || !effort_budgets.is_empty() || !empty).then(|| {
+    (default_level.is_some() || !effort_budgets.is_empty() || !empty || adaptive).then(|| {
         hrn_kernel::ThinkingBudgets {
             efforts: (!empty).then_some(efforts.unwrap_or_default()),
             default_level,
             effort_budgets,
+            adaptive,
         }
     })
 }

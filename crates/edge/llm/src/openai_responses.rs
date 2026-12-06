@@ -96,8 +96,13 @@ fn encode_input_items_for_model(
             Role::User => {
                 if let Some(replayed) = decode_remote_preserve(msg.read_key.as_deref()) {
                     input.extend(replayed);
+                    if let Some(notice) = msg.notice.as_deref().filter(|n| !n.trim().is_empty()) {
+                        input.push(encode_user_item(notice.trim(), &[]));
+                    }
                 } else {
-                    input.push(encode_user_item(&msg.content, &msg.images));
+                    let text =
+                        crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
+                    input.push(encode_user_item(&text, &msg.images));
                 }
             }
             Role::Assistant => {
@@ -134,10 +139,12 @@ fn encode_input_items_for_model(
                 if id.is_empty() {
                     return Err(fatal("tool result message without tool_call_id"));
                 }
+                let output =
+                    crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": id,
-                    "output": msg.content,
+                    "output": output.as_ref(),
                 }));
                 if !msg.images.is_empty() {
                     let tool = msg.tool_name.as_deref().unwrap_or("tool");
