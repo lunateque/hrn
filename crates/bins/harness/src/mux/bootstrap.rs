@@ -506,12 +506,24 @@ async fn run_new_session_subcommand(client: &IpcClient, args: MuxNewArgs) -> Res
             |c| c.default_session_driver.as_str().to_owned(),
         ),
     };
+    let inherited_workspace = args.workspace.or_else(|| {
+        let is_director = std::env::var("HRN_HUB_ADMIN")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if is_director {
+            return None;
+        }
+        std::env::var("HRN_WORKSPACE_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
     let tab = spawn_tab(
         client,
         SpawnTabArgs {
             driver_raw: &resolved_driver,
             cwd: args.cwd,
-            workspace: args.workspace,
+            workspace: inherited_workspace,
             title: args.title,
             model: args.model,
             resume_session_id: args.resume,

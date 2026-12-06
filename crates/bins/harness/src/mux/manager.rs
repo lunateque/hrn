@@ -9,16 +9,17 @@ use crate::mux::drivers::{
 };
 use crate::mux::hooks::{parse_hook_event, read_last_assistant_from_transcript};
 use crate::mux::notify::{
-    DEFAULT_TAB_WAIT_TIMEOUT_SECS, InboxReadiness, OrchestratorInbox, PendingOrchestratorNotice,
-    TabWatch, classify_transition_notice, disarm_watchers_on_human_takeover,
-    format_rate_limit_warning, format_wakeup_prompt, register_tab_watch,
-    should_disarm_watchers_on_human_input, tab_matches_wait_mode,
+    DEFAULT_TAB_WAIT_TIMEOUT_SECS, InboxReadiness, NoticeKind, OrchestratorInbox,
+    PendingOrchestratorNotice, TabWatch, classify_transition_notice,
+    disarm_watchers_on_human_takeover, format_rate_limit_warning, format_wakeup_prompt,
+    register_tab_watch, should_disarm_watchers_on_human_input, tab_matches_wait_mode,
 };
 use crate::mux::session_store::{
     PersistedMuxState, PersistedTabRecord, extract_session_id_from_transcript, find_last_director,
     find_last_subdirector, find_saved_director, find_saved_subdirector,
     is_valid_session_id_for_driver, load_persisted_sessions, push_recent_closed,
-    resolve_session_id, save_persisted_state, upsert_subdirector_history, validate_resume_id,
+    record_matches_workspace, resolve_session_id, save_persisted_state, upsert_subdirector_history,
+    validate_resume_id,
 };
 use crate::mux::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, TierALeafInput, TierCLeafInput,
@@ -79,6 +80,16 @@ struct SubagentEntry {
     cancel: CancelFlag,
     ready_tx: Option<oneshot::Sender<()>>,
     done_tx: Option<oneshot::Sender<Option<String>>>,
+}
+
+/// Pending turn-completion confirmation tracked on a PTY tab so intermediate `Stop` hooks while
+/// spinners or background subagents are still active cannot trigger premature wakeups or `wait`.
+#[derive(Clone, Copy, Debug)]
+struct PendingTurnDone {
+    idle_stamp: u64,
+    prev_status: TabStatus,
+    turn_finished_hook: bool,
+    defer_notify: bool,
 }
 
 #[derive(Clone)]
@@ -195,6 +206,30 @@ impl TabBacking {
     }
 }
 
+/// Why a tab is being removed from `MuxManager`, used to decide whether watching orchestrators
+/// should receive a close/eviction notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TabCloseReason {
+    /// Closed by the user (TUI), Global Director, or admin CLI.
+    ExternalClose,
+    /// Closed by a workspace Sub-director (`hrn mux close` / `prune` inside that workspace).
+    WorkspaceClose { actor_workspace_id: String },
+    /// Automatically evicted by `max_tabs_per_workspace` or `max_total_tabs`.
+    LimitEviction,
+    /// Replaced because an external ACP host claimed the same `cli_session_id` lease.
+    AcpTakeover,
+    /// Daemon shutdown or parent workspace teardown (`shutdown_all`, `close_workspace_inner`).
+    Shutdown,
+}
+
+/// Role-based watcher flags persisted across daemon restarts so restored sessions re-attach to
+/// their workspace Sub-director or Global Director even when tab IDs change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PersistedWatchRoles {
+    subdirector: bool,
+    director: bool,
+}
+
 struct TabEntry {
     dto: TabDto,
     cwd: PathBuf,
@@ -208,7 +243,10 @@ struct TabEntry {
     ready_watcher: Option<tokio::task::JoinHandle<()>>,
     prompt_count: usize,
     initial_prompt_pending: bool,
+    seen_hook: bool,
+    pending_turn_done: Option<PendingTurnDone>,
     watchers: HashMap<String, TabWatch>,
+    persisted_watch: PersistedWatchRoles,
     inbox: OrchestratorInbox,
     sub_seq: usize,
     subagents: HashMap<String, SubagentEntry>,
@@ -371,22 +409,32 @@ impl MuxManager {
             let guard = lock_unpoisoned(&self.mux_config);
             guard.workspaces.clone()
         };
+        let mut migrated_missing_id = false;
         for ws in saved {
             let dir = PathBuf::from(&ws.cwd);
             if !dir.is_dir() {
                 continue;
             }
+            let saved_id = ws.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if saved_id.is_none() {
+                migrated_missing_id = true;
+            }
             let key = normalize_cwd_key(&dir);
             let branch = detect_git_branch(&dir);
             let mut guard = lock_unpoisoned(&self.state);
-            let exists = guard
-                .workspaces
-                .values()
-                .any(|e| normalize_cwd_key(Path::new(&e.dto.cwd)) == key);
+            let exists = saved_id.is_some_and(|id| guard.workspaces.contains_key(id))
+                || guard
+                    .workspaces
+                    .values()
+                    .any(|e| normalize_cwd_key(Path::new(&e.dto.cwd)) == key);
             if exists {
                 continue;
             }
-            let _ = allocate_workspace_locked(&mut guard, &dir, ws.name.as_deref(), branch);
+            let _ =
+                allocate_workspace_locked(&mut guard, &dir, ws.name.as_deref(), saved_id, branch);
+        }
+        if migrated_missing_id {
+            self.sync_saved_workspaces();
         }
     }
 
@@ -518,15 +566,22 @@ impl MuxManager {
         let workspaces = self.list_workspaces_inner();
         for ws in workspaces {
             let ws_key = normalize_cwd_key(Path::new(&ws.cwd));
-            let saved_live = find_saved_subdirector(saved, &ws_key, normalize_cwd_key);
-            let saved_hist = find_last_subdirector(saved, &ws_key, normalize_cwd_key);
+            let saved_live =
+                find_saved_subdirector(saved, Some(ws.id.as_str()), &ws_key, normalize_cwd_key);
+            let saved_hist =
+                find_last_subdirector(saved, Some(ws.id.as_str()), &ws_key, normalize_cwd_key);
             if !cfg.subdirector.auto_start && saved_live.is_none() {
                 continue;
             }
             let ws_cfg = cfg
                 .workspaces
                 .iter()
-                .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == ws_key);
+                .find(|s| s.id.as_deref() == Some(ws.id.as_str()))
+                .or_else(|| {
+                    cfg.workspaces
+                        .iter()
+                        .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == ws_key)
+                });
             let (driver, model, title, cols, rows, resume_session_id, transcript_path) =
                 if cfg.subdirector.auto_start {
                     let driver = ws_cfg
@@ -602,33 +657,46 @@ impl MuxManager {
     }
 
     async fn restore_session_tabs(self: &Arc<Self>, saved: &PersistedMuxState) {
-        let ws_by_key: HashMap<String, String> = self
-            .list_workspaces_inner()
+        let live_workspaces = self.list_workspaces_inner();
+        let live_ws_ids: HashSet<String> = live_workspaces.iter().map(|ws| ws.id.clone()).collect();
+        let ws_by_key: HashMap<String, String> = live_workspaces
             .into_iter()
             .map(|ws| (normalize_cwd_key(Path::new(&ws.cwd)), ws.id))
             .collect();
         for record in saved.tabs.iter().filter(|r| r.role == TabRole::Session) {
             let cwd_path = Path::new(&record.cwd);
             if !cwd_path.is_dir() {
+                self.report_restore_failure(
+                    record.workspace_id.as_deref(),
+                    record,
+                    &format!("directory no longer exists: {}", record.cwd),
+                );
                 continue;
             }
             let workspace_id = record
-                .workspace_cwd
+                .workspace_id
                 .as_deref()
-                .and_then(|wc| ws_by_key.get(&normalize_cwd_key(Path::new(wc))))
-                .or_else(|| ws_by_key.get(&normalize_cwd_key(cwd_path)))
-                .cloned();
+                .filter(|id| live_ws_ids.contains(*id))
+                .map(str::to_owned)
+                .or_else(|| {
+                    record
+                        .workspace_cwd
+                        .as_deref()
+                        .and_then(|wc| ws_by_key.get(&normalize_cwd_key(Path::new(wc))))
+                        .cloned()
+                })
+                .or_else(|| ws_by_key.get(&normalize_cwd_key(cwd_path)).cloned());
             let resume_session_id = validate_resume_id(
                 record.driver,
                 record.cli_session_id.as_deref(),
                 record.transcript_path.as_deref(),
             );
             let resumed = resume_session_id.is_some();
-            if let Ok(tab) = Arc::clone(self)
+            match Arc::clone(self)
                 .create_tab_inner(CreateTabRequest {
                     driver: record.driver,
                     cwd: record.cwd.clone(),
-                    workspace_id,
+                    workspace_id: workspace_id.clone(),
                     title: Some(record.title.clone()),
                     model: record.model.clone(),
                     initial_prompt: None,
@@ -641,11 +709,131 @@ impl MuxManager {
                     fresh: false,
                 })
                 .await
-                && resumed
-                && let Some(tp) = record.transcript_path.clone()
             {
-                self.seed_restored_transcript_path(&tab.id, tp);
+                Ok(tab) => {
+                    if resumed && let Some(tp) = record.transcript_path.clone() {
+                        self.seed_restored_transcript_path(&tab.id, tp);
+                    }
+                    self.restore_tab_watchers(
+                        &tab.id,
+                        tab.workspace_id.as_deref(),
+                        record.watched_by_subdirector,
+                        record.watched_by_director,
+                    );
+                }
+                Err(err) => {
+                    self.report_restore_failure(workspace_id.as_deref(), record, &err.to_string());
+                }
             }
+        }
+    }
+
+    fn restore_tab_watchers(
+        &self,
+        tab_id: &str,
+        workspace_id: Option<&str>,
+        watched_by_subdirector: bool,
+        watched_by_director: bool,
+    ) {
+        let mut guard = lock_unpoisoned(&self.state);
+        let sub_id = workspace_id.and_then(|ws_id| {
+            guard
+                .tabs
+                .values()
+                .find(|t| {
+                    t.dto.workspace_id.as_deref() == Some(ws_id)
+                        && t.dto.effective_role() == TabRole::Subdirector
+                        && is_entry_alive(t)
+                })
+                .map(|t| t.dto.id.clone())
+        });
+        let has_director = guard.tabs.get("tab_0").is_some_and(is_entry_alive);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return;
+        };
+        tab.persisted_watch.subdirector = watched_by_subdirector || sub_id.is_some();
+        tab.persisted_watch.director = watched_by_director;
+        if let Some(observer) = sub_id {
+            register_tab_watch(&mut tab.watchers, tab_id, &observer, false);
+        }
+        if watched_by_director && has_director {
+            register_tab_watch(&mut tab.watchers, tab_id, "tab_0", false);
+        }
+    }
+
+    fn report_restore_failure(
+        &self,
+        workspace_id: Option<&str>,
+        record: &PersistedTabRecord,
+        reason: &str,
+    ) {
+        let (notify_enabled, _) = self.orchestrator_notify_config();
+        let now_ms = now_unix_ms();
+        let msg = format!(
+            "[hrn-mux] failed to restore session \"{}\" [{}] ({}): {reason}",
+            record.title,
+            record.driver.as_str(),
+            record.cwd
+        );
+        let emitted = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let target_id = workspace_id
+                .and_then(|ws_id| {
+                    guard
+                        .tabs
+                        .values()
+                        .find(|t| {
+                            t.dto.workspace_id.as_deref() == Some(ws_id)
+                                && t.dto.effective_role() == TabRole::Subdirector
+                                && is_entry_alive(t)
+                        })
+                        .map(|t| t.dto.id.clone())
+                })
+                .or_else(|| {
+                    guard
+                        .tabs
+                        .get("tab_0")
+                        .filter(|t| is_entry_alive(t))
+                        .map(|t| t.dto.id.clone())
+                });
+            let Some(observer_id) = target_id else {
+                return;
+            };
+            let Some(observer) = guard.tabs.get_mut(&observer_id) else {
+                return;
+            };
+            let entry = ChatTurnEntry {
+                role: "system".to_owned(),
+                text: msg.clone(),
+                timestamp_ms: now_ms,
+            };
+            push_chat_entry(&mut observer.dto.chat_history, entry.clone());
+            observer.dto.last_message = Some(preview_text(&msg, 300));
+            observer.dto.updated_at_ms = now_ms;
+            if notify_enabled {
+                observer.inbox.enqueue(
+                    PendingOrchestratorNotice {
+                        source_tab_id: format!("restore:{}", record.title),
+                        source_index: 0,
+                        workspace_id: workspace_id.map(str::to_owned),
+                        title: record.title.clone(),
+                        driver: record.driver,
+                        kind: NoticeKind::Error,
+                        exit_code: None,
+                        summary: Some(format!("failed to restore on daemon restart: {reason}")),
+                    },
+                    Instant::now(),
+                );
+            }
+            (observer_id, entry, observer.snapshot_dto())
+        };
+        self.emit(MuxEvent::ChatMessage {
+            tab_id: emitted.0,
+            entry: emitted.1,
+        });
+        self.emit(MuxEvent::TabUpdated { tab: emitted.2 });
+        if notify_enabled {
+            self.inbox_notify.notify_waiters();
         }
     }
 
@@ -804,7 +992,7 @@ impl MuxManager {
         for tab_id in tab_ids {
             let mgr = Arc::clone(self);
             set.spawn(async move {
-                let _ = mgr.close_tab_inner(tab_id).await;
+                let _ = mgr.close_tab_inner(tab_id, TabCloseReason::Shutdown).await;
             });
         }
         while set.join_next().await.is_some() {}
@@ -857,7 +1045,7 @@ impl MuxManager {
         let git_branch = detect_git_branch(&cwd);
         let dto = {
             let mut guard = lock_unpoisoned(&self.state);
-            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), git_branch)?
+            allocate_workspace_locked(&mut guard, &cwd, req.name.as_deref(), None, git_branch)?
         };
         self.emit(MuxEvent::WorkspaceCreated {
             workspace: dto.clone(),
@@ -920,7 +1108,7 @@ impl MuxManager {
         for tab_id in tab_ids {
             let mgr = Arc::clone(&self);
             set.spawn(async move {
-                let _ = mgr.close_tab_inner(tab_id).await;
+                let _ = mgr.close_tab_inner(tab_id, TabCloseReason::Shutdown).await;
             });
         }
         while set.join_next().await.is_some() {}
@@ -1022,7 +1210,7 @@ impl MuxManager {
             if let Some(binding) = existing {
                 (binding, None)
             } else {
-                let dto = allocate_workspace_locked(&mut guard, cwd, None, git_branch)?;
+                let dto = allocate_workspace_locked(&mut guard, cwd, None, None, git_branch)?;
                 let ws_token = guard
                     .workspaces
                     .get(&dto.id)
@@ -1094,10 +1282,8 @@ impl MuxManager {
                     .last_subdirectors
                     .iter()
                     .find(|r| {
-                        r.driver == driver && {
-                            let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-                            normalize_cwd_key(Path::new(cand)) == ws_key
-                        }
+                        r.driver == driver
+                            && record_matches_workspace(r, Some(ws_id), &ws_key, &normalize_cwd_key)
                     })
                     .cloned()
             }
@@ -1354,6 +1540,22 @@ impl MuxManager {
             let mut guard = lock_unpoisoned(&self.state);
             guard.panes.insert(pane_id, PaneHandle::Pty(pane));
             guard.tabs.insert(tab_id.clone(), entry);
+            // When a workspace Sub-director launches on demand, re-attach it (exit/error/input
+            // notices only, `arm_turn_done: false`) to any live L1 sessions in the same workspace
+            // that were previously watched across a restart.
+            if dto.effective_role() == TabRole::Subdirector
+                && let Some(ws_id) = dto.workspace_id.as_deref()
+            {
+                for other in guard.tabs.values_mut() {
+                    if other.dto.effective_role() == TabRole::Session
+                        && other.dto.workspace_id.as_deref() == Some(ws_id)
+                        && other.persisted_watch.subdirector
+                        && is_entry_alive(other)
+                    {
+                        register_tab_watch(&mut other.watchers, &other.dto.id, &tab_id, false);
+                    }
+                }
+            }
             record_tab_history_locked(&mut guard, &tab_id, false);
         }
         self.emit(MuxEvent::TabCreated { tab: dto.clone() });
@@ -1409,7 +1611,10 @@ impl MuxManager {
             )),
             prompt_count: 0,
             initial_prompt_pending,
+            seen_hook: false,
+            pending_turn_done: None,
             watchers,
+            persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
             sub_seq: 0,
             subagents: HashMap::new(),
@@ -1583,6 +1788,7 @@ impl MuxManager {
                 return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
             }
             tab.initial_prompt_pending = false;
+            tab.pending_turn_done = None;
             if let Some(observer) = notify_observer.as_deref() {
                 register_tab_watch(&mut tab.watchers, &tab_id, observer, true);
             }
@@ -1613,7 +1819,9 @@ impl MuxManager {
                     control_tx: control_tx.clone(),
                 },
             };
-            (dispatch, tab.snapshot_dto(), entry)
+            let snap = tab.snapshot_dto();
+            let _ = cancel_pending_turn_done_locked(&mut guard, &tab_id);
+            (dispatch, snap, entry)
         };
 
         match dispatch {
@@ -1669,8 +1877,9 @@ impl MuxManager {
         Ok(())
     }
 
-    async fn close_tab_inner(&self, tab_id: String) -> Result<()> {
-        let removed = {
+    async fn close_tab_inner(&self, tab_id: String, reason: TabCloseReason) -> Result<()> {
+        let (notify_enabled, _) = self.orchestrator_notify_config();
+        let (removed, enqueued_notice) = {
             let mut guard = lock_unpoisoned(&self.state);
             if !guard.tabs.contains_key(&tab_id) {
                 return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
@@ -1679,6 +1888,8 @@ impl MuxManager {
             let Some(mut tab) = guard.tabs.remove(&tab_id) else {
                 return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
             };
+            let enqueued =
+                notify_watchers_on_close_locked(&mut guard, &tab, &reason, notify_enabled);
             for other in guard.tabs.values_mut() {
                 other.watchers.remove(&tab_id);
             }
@@ -1695,7 +1906,7 @@ impl MuxManager {
             if let Some(watcher) = tab.ready_watcher.take() {
                 watcher.abort();
             }
-            tab
+            (tab, enqueued)
         };
 
         let driver = removed.dto.driver;
@@ -1735,6 +1946,9 @@ impl MuxManager {
         self.persist_live_sessions();
         self.sub_notify.notify_waiters();
         self.tab_notify.notify_waiters();
+        if enqueued_notice {
+            self.inbox_notify.notify_waiters();
+        }
         Ok(())
     }
 
@@ -1866,6 +2080,8 @@ impl MuxManager {
                 tab.cleanup_guards = spec.new_cleanup_guards;
                 tab.prompt_count = 0;
                 tab.initial_prompt_pending = false;
+                tab.seen_hook = false;
+                tab.pending_turn_done = None;
                 tab.dto.driver = spec.effective_driver;
                 tab.dto.model = spec.effective_model;
                 tab.dto.pane_id.clone_from(&spec.new_pane_id);
@@ -2237,7 +2453,9 @@ impl MuxManager {
                 return Ok(());
             }
             if let Some(dead_id) = victim {
-                let _ = self.close_tab_inner(dead_id).await;
+                let _ = self
+                    .close_tab_inner(dead_id, TabCloseReason::LimitEviction)
+                    .await;
                 continue;
             }
             return Err(HrnError::Config(format!(
@@ -2265,7 +2483,9 @@ impl MuxManager {
                 return Ok(());
             }
             if let Some(dead_id) = victim {
-                let _ = self.close_tab_inner(dead_id).await;
+                let _ = self
+                    .close_tab_inner(dead_id, TabCloseReason::LimitEviction)
+                    .await;
                 continue;
             }
             return Err(HrnError::Config(format!(
@@ -2305,8 +2525,17 @@ impl MuxManager {
         to_prune.sort_by_key(|(idx, _)| *idx);
 
         let mut pruned_tab_ids = Vec::with_capacity(to_prune.len());
+        let close_reason = workspace_id.map_or(TabCloseReason::ExternalClose, |ws_id| {
+            TabCloseReason::WorkspaceClose {
+                actor_workspace_id: ws_id,
+            }
+        });
         for (_, tab_id) in to_prune {
-            if self.close_tab_inner(tab_id.clone()).await.is_ok() {
+            if self
+                .close_tab_inner(tab_id.clone(), close_reason.clone())
+                .await
+                .is_ok()
+            {
                 pruned_tab_ids.push(tab_id);
             }
         }
@@ -2428,58 +2657,35 @@ impl MuxManager {
             .map(|t| t.dto.driver)
             .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
 
-        let candidate_sid = action
-            .cli_session_id
-            .filter(|sid| {
-                tab_driver == AgentDriverKind::Shell
-                    || is_valid_session_id_for_driver(tab_driver, sid)
-            })
-            .filter(|sid| {
-                find_live_session_id_owner(&guard, tab_driver, sid, Some(tab_id)).is_none()
-            });
-        let derived_sid = action
-            .transcript_path
-            .as_deref()
-            .filter(|_| tab_driver != AgentDriverKind::Shell)
-            .and_then(|tp| extract_session_id_from_transcript(tab_driver, tp))
-            .filter(|sid| {
-                find_live_session_id_owner(&guard, tab_driver, sid, Some(tab_id)).is_none()
-            });
+        let candidate_sid =
+            resolve_hook_candidate_sid(&guard, tab_driver, tab_id, action.cli_session_id);
+        let derived_sid = resolve_hook_derived_sid(
+            &guard,
+            tab_driver,
+            tab_id,
+            action.transcript_path.as_deref(),
+        );
 
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
         };
+        tab.seen_hook = true;
         let now = now_unix_ms();
         let prev_status = tab.dto.status;
-        let turn_finished = action.turn_finished;
-        if let Some(status) = action.status {
+        let (next_status_opt, turn_finished) =
+            guard_agy_false_idle_hook(tab_driver, tab, action.status, action.turn_finished);
+        if let Some(status) = next_status_opt {
             tab.dto.status = status;
         }
-        let mut session_meta_changed = false;
-        if let Some(sid) = candidate_sid
-            && tab.dto.cli_session_id.as_deref() != Some(sid.as_str())
-        {
-            tab.dto.cli_session_id = Some(sid);
-            session_meta_changed = true;
-        }
-        if let Some(tp) = action.transcript_path {
-            if tab.dto.transcript_path.as_deref() != Some(tp.as_str()) {
-                tab.dto.transcript_path = Some(tp);
-                session_meta_changed = true;
-            }
-            if let Some(derived) = derived_sid {
-                let needs_sync = tab
-                    .dto
-                    .cli_session_id
-                    .as_deref()
-                    .is_none_or(|cur| !is_valid_session_id_for_driver(tab_driver, cur));
-                if needs_sync && tab.dto.cli_session_id.as_deref() != Some(derived.as_str()) {
-                    tab.dto.cli_session_id = Some(derived);
-                    session_meta_changed = true;
-                }
-            }
-        }
-        if tab.backing.is_acp() && turn_finished && tab.dto.status == TabStatus::Idle {
+        let next_status = tab.dto.status;
+        let session_meta_changed = apply_hook_session_metadata(
+            tab,
+            tab_driver,
+            candidate_sid,
+            action.transcript_path,
+            derived_sid,
+        );
+        if tab.backing.is_acp() && turn_finished && next_status == TabStatus::Idle {
             tab.dto.turn_done_at_ms = Some(now);
         }
 
@@ -2498,17 +2704,37 @@ impl MuxManager {
             action.passive_subagent_stop,
         );
         tab.dto.updated_at_ms = now;
+        let defer_turn_done = update_pending_turn_done(
+            tab,
+            tab_driver,
+            prev_status,
+            next_status,
+            turn_finished,
+            now,
+        );
         let dto = tab.snapshot_dto();
         if session_meta_changed {
             record_tab_history_locked(&mut guard, tab_id, false);
         }
-        let enqueued = on_tab_status_transition_locked(
-            &mut guard,
-            tab_id,
-            prev_status,
-            turn_finished,
-            notify_enabled,
-        );
+        if next_status == TabStatus::Working {
+            let _ = cancel_pending_turn_done_locked(&mut guard, tab_id);
+        }
+        let enqueued = if defer_turn_done {
+            if prev_status != TabStatus::Idle
+                && let Some(t) = guard.tabs.get_mut(tab_id)
+            {
+                t.inbox.mark_became_idle(Instant::now());
+            }
+            false
+        } else {
+            on_tab_status_transition_locked(
+                &mut guard,
+                tab_id,
+                prev_status,
+                turn_finished,
+                notify_enabled,
+            )
+        };
         Ok(TabHookOutcome {
             tab: dto,
             chats,
@@ -2911,7 +3137,8 @@ impl MuxManager {
                             req.mode,
                             &dto,
                             tab.backing.is_alive(),
-                            tab.initial_prompt_pending,
+                            tab.initial_prompt_pending
+                                || tab.pending_turn_done.is_some_and(|p| p.defer_notify),
                             initial_status.get(tid).copied(),
                         ) {
                             matched.push(tid.clone());
@@ -3208,7 +3435,9 @@ impl MuxManager {
             };
             if let Some(owner) = conflict {
                 if req.takeover && owner.role == TabRole::Session {
-                    let _ = self.close_tab_inner(owner.tab_id).await;
+                    let _ = self
+                        .close_tab_inner(owner.tab_id, TabCloseReason::AcpTakeover)
+                        .await;
                 } else {
                     return Err(session_lease_conflict_error(sid, &owner));
                 }
@@ -3274,7 +3503,10 @@ impl MuxManager {
             ready_watcher: None,
             prompt_count: 0,
             initial_prompt_pending: false,
+            seen_hook: false,
+            pending_turn_done: None,
             watchers: HashMap::new(),
+            persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
             sub_seq: 0,
             subagents: HashMap::new(),
@@ -3538,7 +3770,10 @@ impl MuxBackend for MuxBackendHandle {
 
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
         let this = Arc::clone(&self.0);
-        Box::pin(async move { this.close_tab_inner(tab_id).await })
+        Box::pin(async move {
+            this.close_tab_inner(tab_id, TabCloseReason::ExternalClose)
+                .await
+        })
     }
 
     fn restart_tab(&self, tab_id: String, req: RestartTabRequest) -> BoxFuture<Result<TabDto>> {
@@ -3939,7 +4174,13 @@ impl MuxBackend for MuxBackendHandle {
         let this = Arc::clone(&self.0);
         Box::pin(async move {
             this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
-            this.close_tab_inner(tab_id).await
+            this.close_tab_inner(
+                tab_id,
+                TabCloseReason::WorkspaceClose {
+                    actor_workspace_id: workspace_id,
+                },
+            )
+            .await
         })
     }
 
@@ -4082,6 +4323,68 @@ struct DrainWakeupsOutput {
     next_sleep: Option<Duration>,
 }
 
+fn notify_watchers_on_close_locked(
+    state: &mut MuxState,
+    tab: &TabEntry,
+    reason: &TabCloseReason,
+    notify_enabled: bool,
+) -> bool {
+    if !notify_enabled || tab.watchers.is_empty() || matches!(reason, TabCloseReason::Shutdown) {
+        return false;
+    }
+    if matches!(tab.dto.status, TabStatus::Exited | TabStatus::Error) {
+        return false;
+    }
+    let summary = match reason {
+        TabCloseReason::ExternalClose => "[closed externally]",
+        TabCloseReason::WorkspaceClose { .. } => "[closed by workspace orchestrator]",
+        TabCloseReason::LimitEviction => "[evicted by tab limit]",
+        TabCloseReason::AcpTakeover => "[closed by ACP session takeover]",
+        TabCloseReason::Shutdown => return false,
+    };
+    let now = Instant::now();
+    let mut enqueued = false;
+    for observer_id in tab.watchers.keys() {
+        let Some(observer) = state.tabs.get_mut(observer_id) else {
+            continue;
+        };
+        if observer.dto.effective_role() == TabRole::Session {
+            continue;
+        }
+        if let TabCloseReason::WorkspaceClose { actor_workspace_id } = reason
+            && observer.dto.effective_role() == TabRole::Subdirector
+            && observer.dto.workspace_id.as_deref() == Some(actor_workspace_id.as_str())
+        {
+            continue;
+        }
+        observer.inbox.enqueue(
+            PendingOrchestratorNotice {
+                source_tab_id: tab.dto.id.clone(),
+                source_index: tab.dto.index,
+                workspace_id: tab.dto.workspace_id.clone(),
+                title: tab.dto.title.clone(),
+                driver: tab.dto.driver,
+                kind: NoticeKind::Exited,
+                exit_code: tab.dto.exit_code,
+                summary: Some(summary.to_owned()),
+            },
+            now,
+        );
+        enqueued = true;
+    }
+    enqueued
+}
+
+fn cancel_pending_turn_done_locked(state: &mut MuxState, source_tab_id: &str) -> bool {
+    let mut cancelled = false;
+    for tab in state.tabs.values_mut() {
+        if tab.inbox.cancel_turn_done(source_tab_id) {
+            cancelled = true;
+        }
+    }
+    cancelled
+}
+
 fn on_tab_status_transition_locked(
     state: &mut MuxState,
     tab_id: &str,
@@ -4215,6 +4518,7 @@ fn spawn_pane_exit_watcher(
             };
             let prev_status = tab.dto.status;
             tab.initial_prompt_pending = false;
+            tab.pending_turn_done = None;
             tab.dto.exit_code = exit.exit_code;
             tab.dto.status = if exit.killed || exit.exit_code.unwrap_or(0) == 0 {
                 TabStatus::Exited
@@ -4325,20 +4629,101 @@ fn default_workspace_name(cwd: &Path) -> String {
         .to_owned()
 }
 
+fn sanitize_workspace_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn slugify_workspace_id(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !slug.is_empty() && !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+        if slug.len() >= 36 {
+            break;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    slug
+}
+
+fn allocate_workspace_id(
+    state: &MuxState,
+    index: usize,
+    name: &str,
+    cwd: &Path,
+    explicit_id: Option<&str>,
+) -> String {
+    if let Some(saved) = explicit_id.and_then(sanitize_workspace_id)
+        && !state.workspaces.contains_key(&saved)
+    {
+        return saved;
+    }
+    let slug = {
+        let from_name = slugify_workspace_id(name);
+        if from_name.is_empty() {
+            slugify_workspace_id(&default_workspace_name(cwd))
+        } else {
+            from_name
+        }
+    };
+    if !slug.is_empty() {
+        let base = format!("ws_{slug}");
+        if !state.workspaces.contains_key(&base) {
+            return base;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if !state.workspaces.contains_key(&candidate) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+    let mut fallback_idx = index;
+    loop {
+        let candidate = format!("ws_{fallback_idx}");
+        if !state.workspaces.contains_key(&candidate) {
+            return candidate;
+        }
+        fallback_idx = fallback_idx.saturating_add(1);
+    }
+}
+
 fn allocate_workspace_locked(
     state: &mut MuxState,
     cwd: &Path,
     explicit_name: Option<&str>,
+    explicit_id: Option<&str>,
     git_branch: Option<String>,
 ) -> Result<WorkspaceDto> {
     let ws_token = generate_token()?;
     let index = state.next_workspace_index;
     state.next_workspace_index = index.saturating_add(1);
-    let id = format!("ws_{index}");
     let name = explicit_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| default_workspace_name(cwd), ToOwned::to_owned);
+    let id = allocate_workspace_id(state, index, &name, cwd, explicit_id);
     let now = now_unix_ms();
     let dto = WorkspaceDto {
         id: id.clone(),
@@ -4369,8 +4754,14 @@ fn merge_saved_workspaces(
             let key = normalize_cwd_key(Path::new(&ws.cwd));
             let prev = existing
                 .iter()
-                .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == key);
+                .find(|s| s.id.as_deref() == Some(ws.id.as_str()))
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == key)
+                });
             SavedWorkspaceDto {
+                id: Some(ws.id.clone()),
                 name: Some(ws.name.clone()),
                 cwd: ws.cwd.clone(),
                 subdirector_driver: prev.and_then(|p| p.subdirector_driver),
@@ -4630,8 +5021,7 @@ fn seed_history_from_persisted(state: &mut MuxState, saved: &PersistedMuxState) 
             sd.workspace_cwd.as_deref().unwrap_or(sd.cwd.as_str()),
         ));
         let existing = state.last_subdirectors.iter().find(|r| {
-            let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-            normalize_cwd_key(Path::new(cand)) == key
+            record_matches_workspace(r, sd.workspace_id.as_deref(), &key, &normalize_cwd_key)
         });
         if should_replace_orchestrator_history(existing, sd) {
             upsert_subdirector_history(&mut state.last_subdirectors, sd.clone(), normalize_cwd_key);
@@ -4660,8 +5050,23 @@ fn build_persisted_record_locked(state: &MuxState, tab_id: &str) -> Option<Persi
             tab.dto.transcript_path.as_deref(),
         )
     };
+    let watched_by_subdirector = tab.persisted_watch.subdirector
+        || tab.watchers.keys().any(|obs_id| {
+            state
+                .tabs
+                .get(obs_id)
+                .is_some_and(|t| t.dto.effective_role() == TabRole::Subdirector)
+        });
+    let watched_by_director = tab.persisted_watch.director
+        || tab.watchers.keys().any(|obs_id| {
+            state
+                .tabs
+                .get(obs_id)
+                .is_some_and(|t| t.dto.effective_role() == TabRole::Director)
+        });
     Some(PersistedTabRecord {
         role: tab.dto.effective_role(),
+        workspace_id: tab.dto.workspace_id.clone(),
         workspace_cwd,
         title: tab.dto.title.clone(),
         driver: tab.dto.driver,
@@ -4671,6 +5076,8 @@ fn build_persisted_record_locked(state: &MuxState, tab_id: &str) -> Option<Persi
         transcript_path: tab.dto.transcript_path.clone(),
         cols,
         rows,
+        watched_by_subdirector,
+        watched_by_director,
     })
 }
 
@@ -4692,8 +5099,12 @@ fn record_tab_history_locked(state: &mut MuxState, tab_id: &str, record_session_
                     .unwrap_or(record.cwd.as_str()),
             ));
             let existing = state.last_subdirectors.iter().find(|r| {
-                let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-                normalize_cwd_key(Path::new(cand)) == key
+                record_matches_workspace(
+                    r,
+                    record.workspace_id.as_deref(),
+                    &key,
+                    &normalize_cwd_key,
+                )
             });
             if should_replace_orchestrator_history(existing, &record) {
                 upsert_subdirector_history(&mut state.last_subdirectors, record, normalize_cwd_key);
@@ -4719,6 +5130,110 @@ struct SubagentSlot {
     artifacts_dir: PathBuf,
     hook_token: String,
     tab_job: Arc<ProcessJob>,
+}
+
+fn resolve_hook_candidate_sid(
+    state: &MuxState,
+    tab_driver: AgentDriverKind,
+    tab_id: &str,
+    cli_session_id: Option<String>,
+) -> Option<String> {
+    cli_session_id
+        .filter(|sid| {
+            tab_driver == AgentDriverKind::Shell || is_valid_session_id_for_driver(tab_driver, sid)
+        })
+        .filter(|sid| find_live_session_id_owner(state, tab_driver, sid, Some(tab_id)).is_none())
+}
+
+fn resolve_hook_derived_sid(
+    state: &MuxState,
+    tab_driver: AgentDriverKind,
+    tab_id: &str,
+    transcript_path: Option<&str>,
+) -> Option<String> {
+    transcript_path
+        .filter(|_| tab_driver != AgentDriverKind::Shell)
+        .and_then(|tp| extract_session_id_from_transcript(tab_driver, tp))
+        .filter(|sid| find_live_session_id_owner(state, tab_driver, sid, Some(tab_id)).is_none())
+}
+
+fn guard_agy_false_idle_hook(
+    tab_driver: AgentDriverKind,
+    tab: &TabEntry,
+    status: Option<TabStatus>,
+    turn_finished: bool,
+) -> (Option<TabStatus>, bool) {
+    if tab_driver == AgentDriverKind::Agy
+        && status == Some(TabStatus::Idle)
+        && tab
+            .backing
+            .as_pty()
+            .is_some_and(|(pane, _)| screen_shows_work(&pane.screen_text()))
+    {
+        (Some(TabStatus::Working), false)
+    } else {
+        (status, turn_finished)
+    }
+}
+
+fn apply_hook_session_metadata(
+    tab: &mut TabEntry,
+    tab_driver: AgentDriverKind,
+    candidate_sid: Option<String>,
+    transcript_path: Option<String>,
+    derived_sid: Option<String>,
+) -> bool {
+    let mut changed = false;
+    if let Some(sid) = candidate_sid
+        && tab.dto.cli_session_id.as_deref() != Some(sid.as_str())
+    {
+        tab.dto.cli_session_id = Some(sid);
+        changed = true;
+    }
+    if let Some(tp) = transcript_path {
+        if tab.dto.transcript_path.as_deref() != Some(tp.as_str()) {
+            tab.dto.transcript_path = Some(tp);
+            changed = true;
+        }
+        if let Some(derived) = derived_sid {
+            let needs_sync = tab
+                .dto
+                .cli_session_id
+                .as_deref()
+                .is_none_or(|cur| !is_valid_session_id_for_driver(tab_driver, cur));
+            if needs_sync && tab.dto.cli_session_id.as_deref() != Some(derived.as_str()) {
+                tab.dto.cli_session_id = Some(derived);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn update_pending_turn_done(
+    tab: &mut TabEntry,
+    tab_driver: AgentDriverKind,
+    prev_status: TabStatus,
+    next_status: TabStatus,
+    turn_finished: bool,
+    now: u64,
+) -> bool {
+    let is_turn_candidate = prev_status == TabStatus::Working || turn_finished;
+    let defer_notify = next_status == TabStatus::Idle
+        && is_turn_candidate
+        && tab.ready_watcher.is_some()
+        && tab_driver == AgentDriverKind::Agy;
+    if next_status == TabStatus::Idle && is_turn_candidate && tab.ready_watcher.is_some() {
+        tab.pending_turn_done = Some(PendingTurnDone {
+            idle_stamp: now,
+            prev_status,
+            turn_finished_hook: turn_finished,
+            defer_notify,
+        });
+    } else if next_status != TabStatus::Idle {
+        tab.pending_turn_done = None;
+    }
+    defer_notify
 }
 
 fn record_hook_chat_entries(
@@ -4818,7 +5333,7 @@ fn record_passive_subagents(
 
 fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -> bool {
     let (notify_enabled, _) = mgr.orchestrator_notify_config();
-    let updated = {
+    let (updated, enqueued) = {
         let mut guard = lock_unpoisoned(&mgr.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return false;
@@ -4826,41 +5341,88 @@ fn transition_tab_to_idle(mgr: &MuxManager, tab_id: &str, expected: TabStatus) -
         if tab.dto.status != expected {
             return false;
         }
+        let now = now_unix_ms();
         tab.dto.status = TabStatus::Idle;
-        tab.dto.updated_at_ms = now_unix_ms();
+        tab.dto.updated_at_ms = now;
+        let defer_notify = expected == TabStatus::Working
+            && tab.ready_watcher.is_some()
+            && tab.dto.driver == AgentDriverKind::Agy;
+        if expected == TabStatus::Working && tab.ready_watcher.is_some() {
+            tab.pending_turn_done = Some(PendingTurnDone {
+                idle_stamp: now,
+                prev_status: expected,
+                turn_finished_hook: false,
+                defer_notify,
+            });
+        }
         let dto = tab.snapshot_dto();
-        let _ =
-            on_tab_status_transition_locked(&mut guard, tab_id, expected, false, notify_enabled);
-        dto
+        let enqueued = if defer_notify {
+            if let Some(t) = guard.tabs.get_mut(tab_id) {
+                t.inbox.mark_became_idle(Instant::now());
+            }
+            false
+        } else {
+            on_tab_status_transition_locked(&mut guard, tab_id, expected, false, notify_enabled)
+        };
+        (dto, enqueued)
     };
+    let is_orchestrator = updated.effective_role() != TabRole::Session;
     mgr.emit(MuxEvent::TabUpdated { tab: updated });
     mgr.tab_notify.notify_waiters();
-    mgr.inbox_notify.notify_waiters();
+    if enqueued || is_orchestrator {
+        mgr.inbox_notify.notify_waiters();
+    }
     true
 }
 
-/// Stamp `turn_done_at_ms` once an idle tab has held still; `idle_stamp` is the `updated_at_ms` the
-/// watcher saw when the tab went idle, so a newer hook (a new turn) cancels the confirmation.
+/// Stamp `turn_done_at_ms` once an idle tab has held still and flush any deferred `TurnDone`
+/// orchestrator notice; `idle_stamp` matches `PendingTurnDone::idle_stamp`, so any newer hook
+/// (a new turn or `reopen_false_idle`) cancels the confirmation.
 fn confirm_turn_done(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
-    let updated = {
+    let (notify_enabled, _) = mgr.orchestrator_notify_config();
+    let (updated, enqueued) = {
         let mut guard = lock_unpoisoned(&mgr.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return false;
         };
-        if tab.dto.status != TabStatus::Idle || tab.dto.updated_at_ms != idle_stamp {
+        if tab.dto.status != TabStatus::Idle
+            || tab
+                .pending_turn_done
+                .is_none_or(|p| p.idle_stamp != idle_stamp)
+        {
             return false;
         }
+        let pending = tab.pending_turn_done.take();
         let now = now_unix_ms();
         tab.dto.turn_done_at_ms = Some(now);
         tab.dto.updated_at_ms = now;
-        tab.snapshot_dto()
+        let dto = tab.snapshot_dto();
+        let enqueued = if let Some(p) = pending
+            && p.defer_notify
+        {
+            on_tab_status_transition_locked(
+                &mut guard,
+                tab_id,
+                p.prev_status,
+                p.turn_finished_hook,
+                notify_enabled,
+            )
+        } else {
+            false
+        };
+        (dto, enqueued)
     };
+    let is_orchestrator = updated.effective_role() != TabRole::Session;
     mgr.emit(MuxEvent::TabUpdated { tab: updated });
+    mgr.tab_notify.notify_waiters();
+    if enqueued || is_orchestrator {
+        mgr.inbox_notify.notify_waiters();
+    }
     true
 }
 
 /// agy reports `Stop` between steps of a turn that is still running; put such a tab back to
-/// `Working` while its screen still shows the spinner.
+/// `Working` while its screen still shows the spinner and cancel any pending `TurnDone` wakeup.
 fn reopen_false_idle(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
     let (notify_enabled, _) = mgr.orchestrator_notify_config();
     let updated = {
@@ -4868,12 +5430,18 @@ fn reopen_false_idle(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) -> bool {
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
             return false;
         };
-        if tab.dto.status != TabStatus::Idle || tab.dto.updated_at_ms != idle_stamp {
+        let stamp_matches = tab
+            .pending_turn_done
+            .is_some_and(|p| p.idle_stamp == idle_stamp)
+            || tab.dto.updated_at_ms == idle_stamp;
+        if tab.dto.status != TabStatus::Idle || !stamp_matches {
             return false;
         }
+        tab.pending_turn_done = None;
         tab.dto.status = TabStatus::Working;
         tab.dto.updated_at_ms = now_unix_ms();
         let dto = tab.snapshot_dto();
+        let _ = cancel_pending_turn_done_locked(&mut guard, tab_id);
         let _ = on_tab_status_transition_locked(
             &mut guard,
             tab_id,
@@ -4907,48 +5475,42 @@ fn spawn_tab_status_watcher(
         let started_at = Instant::now();
         let mut last_output_at = Instant::now();
         let mut last_working_stamp: Option<u64> = None;
-        let mut prev_status: Option<TabStatus> = None;
-        // `updated_at_ms` of the `Working -> Idle` flip still waiting to be confirmed.
-        let mut pending_done: Option<u64> = None;
 
         loop {
             if !pane.is_alive() {
                 return;
             }
-            let status_and_stamp = {
+            let state_snap = {
                 let guard = lock_unpoisoned(&mgr.state);
-                guard
-                    .tabs
-                    .get(&tab_id)
-                    .map(|t| (t.dto.status, t.dto.updated_at_ms))
+                guard.tabs.get(&tab_id).map(|t| {
+                    (
+                        t.dto.status,
+                        t.dto.updated_at_ms,
+                        t.seen_hook,
+                        t.pending_turn_done,
+                    )
+                })
             };
-            let Some((status, updated_at_ms)) = status_and_stamp else {
+            let Some((status, updated_at_ms, seen_hook, pending_turn_done)) = state_snap else {
                 return;
             };
 
-            if status == TabStatus::Idle && driver != AgentDriverKind::Shell {
-                if prev_status == Some(TabStatus::Working) {
-                    pending_done = Some(updated_at_ms);
-                }
-            } else {
-                pending_done = None;
-            }
-            prev_status = Some(status);
-            if let Some(idle_stamp) = pending_done
-                && last_output_at.elapsed() >= turn_done_quiet(driver)
+            if status == TabStatus::Idle
+                && driver != AgentDriverKind::Shell
+                && let Some(pending) = pending_turn_done
             {
-                let screen = pane.screen_text();
-                if screen_shows_work(&screen) {
-                    if driver == AgentDriverKind::Agy
-                        && reopen_false_idle(&mgr, &tab_id, idle_stamp)
-                    {
-                        pending_done = None;
-                        continue;
-                    }
-                } else {
-                    pending_done = None;
-                    if confirm_turn_done(&mgr, &tab_id, idle_stamp) {
-                        prev_status = Some(TabStatus::Idle);
+                let quiet = turn_done_quiet(driver);
+                let idle_elapsed =
+                    Duration::from_millis(now_unix_ms().saturating_sub(pending.idle_stamp));
+                if last_output_at.elapsed() >= quiet && idle_elapsed >= quiet {
+                    let screen = pane.screen_text();
+                    if screen_shows_work(&screen) {
+                        if driver == AgentDriverKind::Agy
+                            && reopen_false_idle(&mgr, &tab_id, pending.idle_stamp)
+                        {
+                            continue;
+                        }
+                    } else if confirm_turn_done(&mgr, &tab_id, pending.idle_stamp) {
                         continue;
                     }
                 }
@@ -4977,7 +5539,13 @@ fn spawn_tab_status_watcher(
                         STATUS_WATCH_IDLE_POLL
                     }
                 }
-                TabStatus::Working if driver != AgentDriverKind::Shell => {
+                // For hook-active `agy` tabs, never let the 2.5s screen-scrape fallback flip
+                // `Working -> Idle`: `agy` renders `>` continuously even while running subagents
+                // or silent background tools, so its `Stop` hook is authoritative.
+                TabStatus::Working
+                    if driver != AgentDriverKind::Shell
+                        && !(driver == AgentDriverKind::Agy && seen_hook) =>
+                {
                     let age_ms = now_unix_ms().saturating_sub(updated_at_ms);
                     if last_output_at.elapsed() >= WORKING_IDLE_QUIET_SETTLE
                         && age_ms >= WORKING_IDLE_MIN_AGE_MS
@@ -5678,6 +6246,444 @@ Do you want to proceed?\n\
 
         let _ = handle.close_tab(att2.tab_id).await;
         let _ = handle.close_tab(att3.tab_id).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn insert_virtual_tab(
+        mgr: &MuxManager,
+        tab_id: &str,
+        index: usize,
+        workspace_id: Option<String>,
+        role: TabRole,
+        driver: AgentDriverKind,
+        cwd: &Path,
+    ) {
+        let pane_id = format!("pane_{tab_id}");
+        let pane = Arc::new(VirtualPane::new(120, 36));
+        let sub_job = Arc::new(ProcessJob::new().expect("sub job"));
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let dto = build_initial_tab_dto(InitialTabDtoSpec {
+            tab_id,
+            index,
+            workspace_id,
+            title: Some(tab_id),
+            driver,
+            transport: TabTransport::Acp { client: None },
+            cwd,
+            pane_id: &pane_id,
+            role,
+            initial_status: TabStatus::Idle,
+            model: None,
+            cli_session_id: None,
+            cols: 120,
+            rows: 36,
+        });
+        let entry = TabEntry {
+            dto,
+            cwd: cwd.to_path_buf(),
+            backing: TabBacking::ExternalAcp {
+                pane: Arc::clone(&pane),
+                sub_job,
+                control_tx,
+            },
+            pane_gen: 1,
+            hook_token: "hook_tok".to_owned(),
+            tab_token: "tab_tok".to_owned(),
+            artifacts_dir: mgr.data_dir.join("mux-artifacts").join(tab_id),
+            cleanup_guards: Vec::new(),
+            exit_watcher: None,
+            ready_watcher: None,
+            prompt_count: 0,
+            initial_prompt_pending: false,
+            seen_hook: false,
+            pending_turn_done: None,
+            watchers: HashMap::new(),
+            persisted_watch: PersistedWatchRoles::default(),
+            inbox: OrchestratorInbox::default(),
+            sub_seq: 0,
+            subagents: HashMap::new(),
+            sub_order: Vec::new(),
+        };
+        let mut guard = lock_unpoisoned(&mgr.state);
+        guard.panes.insert(pane_id, PaneHandle::Virtual(pane));
+        guard.tabs.insert(tab_id.to_owned(), entry);
+    }
+
+    fn set_deferred_agy_idle(mgr: &MuxManager, tab_id: &str, idle_stamp: u64) {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let tab = guard.tabs.get_mut(tab_id).expect("tab");
+        tab.dto.status = TabStatus::Idle;
+        tab.dto.updated_at_ms = idle_stamp;
+        tab.pending_turn_done = Some(PendingTurnDone {
+            idle_stamp,
+            prev_status: TabStatus::Working,
+            turn_finished_hook: true,
+            defer_notify: true,
+        });
+    }
+
+    #[tokio::test]
+    async fn agy_deferred_turn_done_cancels_on_reopen_and_flushes_on_confirm() {
+        let (mgr, base) = make_test_manager("agy-defer", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let ws = mgr
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: work_dir.to_string_lossy().into_owned(),
+                name: Some("ecosystem".to_owned()),
+            })
+            .expect("create ws");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            Some(ws.id.clone()),
+            TabRole::Subdirector,
+            AgentDriverKind::Claude,
+            &work_dir,
+        );
+        insert_virtual_tab(
+            &mgr,
+            "tab_2",
+            2,
+            Some(ws.id.clone()),
+            TabRole::Session,
+            AgentDriverKind::Agy,
+            &work_dir,
+        );
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_2").expect("tab_2");
+            register_tab_watch(&mut tab.watchers, "tab_2", "tab_1", true);
+            tab.dto.status = TabStatus::Working;
+        }
+
+        // 1. Proto3 Stop with `terminationReason` and omitted `fullyIdle` keeps tab Working.
+        mgr.ingest_hook_inner(
+            "tab_2",
+            None,
+            &HookIngestBody {
+                driver: "agy".to_owned(),
+                event: "Stop".to_owned(),
+                payload: serde_json::json!({
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 1
+                }),
+            },
+        )
+        .expect("proto3 stop");
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            assert_eq!(guard.tabs["tab_2"].dto.status, TabStatus::Working);
+            assert!(guard.tabs["tab_1"].inbox.is_empty());
+        }
+
+        // 2. Deferred AGY Idle holds TurnDone; reopen_false_idle cancels any queued TurnDone.
+        let idle_stamp = now_unix_ms();
+        set_deferred_agy_idle(&mgr, "tab_2", idle_stamp);
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            guard.tabs.get_mut("tab_1").expect("tab_1").inbox.enqueue(
+                PendingOrchestratorNotice {
+                    source_tab_id: "tab_2".to_owned(),
+                    source_index: 2,
+                    workspace_id: Some(ws.id.clone()),
+                    title: "tab_2".to_owned(),
+                    driver: AgentDriverKind::Agy,
+                    kind: NoticeKind::TurnDone,
+                    exit_code: None,
+                    summary: None,
+                },
+                Instant::now(),
+            );
+        }
+        assert!(reopen_false_idle(&mgr, "tab_2", idle_stamp));
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            assert_eq!(guard.tabs["tab_2"].dto.status, TabStatus::Working);
+            assert!(guard.tabs["tab_2"].pending_turn_done.is_none());
+            assert!(guard.tabs["tab_1"].inbox.is_empty());
+        }
+
+        // 3. Genuine finish: confirm_turn_done stamps turn_done_at_ms and flushes TurnDone.
+        let idle_stamp_2 = idle_stamp.saturating_add(500);
+        set_deferred_agy_idle(&mgr, "tab_2", idle_stamp_2);
+        assert!(confirm_turn_done(&mgr, "tab_2", idle_stamp_2));
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            assert!(guard.tabs["tab_2"].dto.turn_done_at_ms.is_some());
+            assert!(guard.tabs["tab_2"].pending_turn_done.is_none());
+            assert!(!guard.tabs["tab_1"].inbox.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn workspace_ids_persist_stably_across_close_and_daemon_restart() {
+        let base = std::env::temp_dir().join(format!(
+            "hrn-mux-ws-stable-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let cfg_path = base.join("config.toml");
+        let dir_a = base.join("alpha");
+        let dir_eco = base.join("Ecosystem");
+        let dir_dup = base.join("other").join("Ecosystem");
+        for d in [&data_dir, &dir_a, &dir_eco, &dir_dup] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let seed_cfg = "\
+[[providers]]
+name = \"gateway\"
+kind = \"openai_chat\"
+base_url = \"http://127.0.0.1:1/v1\"
+api_key_env = \"OPENAI_API_KEY\"
+
+[models.test]
+provider = \"gateway\"
+id = \"test-model\"
+context_window = 128000
+
+[roles]
+default = \"test\"
+";
+        std::fs::write(&cfg_path, seed_cfg).expect("seed config.toml");
+
+        let mk_mgr = |cfg: MuxConfigDto| {
+            let store = Arc::new(hrn_edge_store::SqliteStore::open_in_memory().expect("mem store"));
+            let runtime = AgentRuntime::new(
+                Arc::new(DummyLlm),
+                store,
+                hrn_harness::ToolRegistry::new(),
+                Arc::new(hrn_edge_tools::StdWorkspaceFs),
+                hrn_harness::HarnessConfig::default(),
+            );
+            Arc::new(MuxManager::new_with_config(
+                runtime,
+                data_dir.clone(),
+                "admin-test-token".to_owned(),
+                cfg,
+                Some(cfg_path.clone()),
+            ))
+        };
+
+        let mgr1 = mk_mgr(MuxConfigDto::default());
+        let ws_a = mgr1
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: dir_a.to_string_lossy().into_owned(),
+                name: Some("alpha".to_owned()),
+            })
+            .expect("create alpha");
+        let ws_eco = mgr1
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: dir_eco.to_string_lossy().into_owned(),
+                name: Some("Ecosystem".to_owned()),
+            })
+            .expect("create ecosystem");
+        let ws_dup = mgr1
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: dir_dup.to_string_lossy().into_owned(),
+                name: Some("Ecosystem".to_owned()),
+            })
+            .expect("create dup ecosystem");
+        assert_eq!(ws_a.id, "ws_alpha");
+        assert_eq!(ws_eco.id, "ws_ecosystem");
+        assert_eq!(ws_dup.id, "ws_ecosystem_2");
+
+        // Close the first workspace (`ws_alpha`), then restart daemon from persisted config.toml.
+        Arc::clone(&mgr1)
+            .close_workspace_inner(ws_a.id.clone())
+            .await
+            .expect("close alpha");
+
+        let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read saved config");
+        let parsed = crate::config::Config::parse(&raw_cfg).expect("parse saved config");
+        let mgr2 = mk_mgr(parsed.mux);
+        mgr2.restore_saved_workspaces();
+        let restored = mgr2.list_workspaces_inner();
+        let ids: Vec<&str> = restored.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["ws_ecosystem", "ws_ecosystem_2"],
+            "remaining workspaces must keep their exact persisted IDs after restart"
+        );
+
+        // Legacy explicit ID (`ws_4`) is also preserved verbatim on restore.
+        let mut legacy_cfg = MuxConfigDto::default();
+        legacy_cfg.workspaces.push(SavedWorkspaceDto {
+            id: Some("ws_4".to_owned()),
+            name: Some("Legacy".to_owned()),
+            cwd: dir_a.to_string_lossy().into_owned(),
+            subdirector_driver: None,
+            subdirector_model: None,
+        });
+        let mgr3 = mk_mgr(legacy_cfg);
+        mgr3.restore_saved_workspaces();
+        let restored3 = mgr3.list_workspaces_inner();
+        assert_eq!(
+            restored3.first().map(|w| w.id.as_str()),
+            Some("ws_4"),
+            "explicit saved id must be preserved verbatim"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn seed_watched_close_fixture(mgr: &MuxManager, work_dir: &Path) -> WorkspaceDto {
+        let ws = mgr
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: work_dir.to_string_lossy().into_owned(),
+                name: Some("harness".to_owned()),
+            })
+            .expect("create ws");
+        insert_virtual_tab(
+            mgr,
+            "tab_0",
+            0,
+            None,
+            TabRole::Director,
+            AgentDriverKind::Claude,
+            work_dir,
+        );
+        insert_virtual_tab(
+            mgr,
+            "tab_1",
+            1,
+            Some(ws.id.clone()),
+            TabRole::Subdirector,
+            AgentDriverKind::Claude,
+            work_dir,
+        );
+        insert_virtual_tab(
+            mgr,
+            "tab_2",
+            2,
+            Some(ws.id.clone()),
+            TabRole::Session,
+            AgentDriverKind::Agy,
+            work_dir,
+        );
+        insert_virtual_tab(
+            mgr,
+            "tab_3",
+            3,
+            Some(ws.id.clone()),
+            TabRole::Session,
+            AgentDriverKind::Agy,
+            work_dir,
+        );
+        let mut guard = lock_unpoisoned(&mgr.state);
+        register_tab_watch(
+            &mut guard.tabs.get_mut("tab_2").expect("t2").watchers,
+            "tab_2",
+            "tab_1",
+            true,
+        );
+        register_tab_watch(
+            &mut guard.tabs.get_mut("tab_3").expect("t3").watchers,
+            "tab_3",
+            "tab_1",
+            true,
+        );
+        register_tab_watch(
+            &mut guard.tabs.get_mut("tab_3").expect("t3").watchers,
+            "tab_3",
+            "tab_0",
+            true,
+        );
+        ws
+    }
+
+    #[tokio::test]
+    async fn close_tab_and_restore_failure_notify_watching_orchestrators() {
+        let (mgr, base) = make_test_manager("close-notify", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let ws = seed_watched_close_fixture(&mgr, &work_dir);
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            let rec = build_persisted_record_locked(&guard, "tab_3").expect("persisted t3");
+            assert_eq!(rec.workspace_id.as_deref(), Some(ws.id.as_str()));
+            assert!(rec.watched_by_subdirector);
+            assert!(rec.watched_by_director);
+        }
+
+        // 1. External close notifies Sub-director with `[closed externally]`.
+        mgr.close_tab_inner("tab_2".to_owned(), TabCloseReason::ExternalClose)
+            .await
+            .expect("close tab_2");
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let batch = guard
+                .tabs
+                .get_mut("tab_1")
+                .expect("sub")
+                .inbox
+                .take_batch(Instant::now());
+            assert_eq!(batch.len(), 1);
+            let notice = batch.first().expect("notice");
+            assert_eq!(notice.source_tab_id, "tab_2");
+            assert_eq!(notice.kind, NoticeKind::Exited);
+            assert_eq!(notice.summary.as_deref(), Some("[closed externally]"));
+        }
+
+        // 2. WorkspaceClose by Sub-director skips self-bounce, while still notifying Director.
+        mgr.close_tab_inner(
+            "tab_3".to_owned(),
+            TabCloseReason::WorkspaceClose {
+                actor_workspace_id: ws.id.clone(),
+            },
+        )
+        .await
+        .expect("close tab_3");
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            assert!(guard.tabs["tab_1"].inbox.is_empty());
+            let dir_batch = guard
+                .tabs
+                .get_mut("tab_0")
+                .expect("dir")
+                .inbox
+                .take_batch(Instant::now());
+            assert_eq!(dir_batch.len(), 1);
+            assert_eq!(
+                dir_batch.first().map(|n| n.source_tab_id.as_str()),
+                Some("tab_3")
+            );
+        }
+
+        // 3. Session restore failure writes a system note + Error wakeup to the workspace Sub-director.
+        let missing = PersistedTabRecord {
+            role: TabRole::Session,
+            workspace_id: Some(ws.id.clone()),
+            workspace_cwd: Some(work_dir.to_string_lossy().into_owned()),
+            title: "Harness".to_owned(),
+            driver: AgentDriverKind::Agy,
+            cwd: base.join("deleted-dir").to_string_lossy().into_owned(),
+            model: None,
+            cli_session_id: None,
+            transcript_path: None,
+            cols: 120,
+            rows: 36,
+            watched_by_subdirector: true,
+            watched_by_director: false,
+        };
+        mgr.report_restore_failure(Some(&ws.id), &missing, "directory missing");
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let sub = guard.tabs.get_mut("tab_1").expect("sub");
+            assert!(
+                sub.dto
+                    .chat_history
+                    .iter()
+                    .any(|e| e.role == "system" && e.text.contains("failed to restore session"))
+            );
+            let batch = sub.inbox.take_batch(Instant::now());
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.first().map(|n| n.kind), Some(NoticeKind::Error));
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

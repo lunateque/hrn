@@ -116,6 +116,20 @@ impl OrchestratorInbox {
         self.dirty_since = None;
     }
 
+    /// Drop any queued-but-undelivered `TurnDone` notice for `source_tab_id` (for example when
+    /// a tab resumes work or `reopen_false_idle` catches an active spinner before delivery).
+    /// Non-turn-done notices (`Exited`, `Error`, `WaitingInput`) are preserved.
+    pub(crate) fn cancel_turn_done(&mut self, source_tab_id: &str) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|item| {
+            !(item.source_tab_id == source_tab_id && item.kind == NoticeKind::TurnDone)
+        });
+        if self.pending.is_empty() {
+            self.dirty_since = None;
+        }
+        self.pending.len() != before
+    }
+
     /// Record direct human PTY input so automated wakeups yield while the user is typing.
     pub(crate) fn mark_human_input(&mut self, now: Instant) {
         self.last_human_input_at = Some(now);
@@ -652,6 +666,30 @@ mod tests {
             inbox.readiness(t_blocked + Duration::from_secs(5), 0),
             InboxReadiness::Ready
         );
+    }
+
+    #[test]
+    fn inbox_cancel_turn_done_removes_only_matching_turn_done() {
+        let t0 = Instant::now();
+        let mut inbox = OrchestratorInbox::default();
+        inbox.enqueue(sample_notice("tab_2", NoticeKind::TurnDone), t0);
+        inbox.enqueue(sample_notice("tab_3", NoticeKind::Exited), t0);
+        inbox.enqueue(sample_notice("tab_4", NoticeKind::WaitingInput), t0);
+
+        assert!(inbox.cancel_turn_done("tab_2"));
+        assert!(!inbox.cancel_turn_done("tab_2"));
+        assert!(!inbox.cancel_turn_done("tab_3"));
+        assert!(!inbox.cancel_turn_done("tab_4"));
+
+        let batch = inbox.take_batch(t0 + Duration::from_secs(5));
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().all(|n| n.source_tab_id != "tab_2"));
+
+        // Cancelling the sole queued TurnDone leaves inbox empty.
+        inbox.enqueue(sample_notice("tab_5", NoticeKind::TurnDone), t0);
+        assert!(inbox.cancel_turn_done("tab_5"));
+        assert!(inbox.is_empty());
+        assert_eq!(inbox.readiness(t0, 10), InboxReadiness::Empty);
     }
 
     #[test]

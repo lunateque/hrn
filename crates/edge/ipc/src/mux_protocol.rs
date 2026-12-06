@@ -273,6 +273,9 @@ impl RoleAgentConfigDto {
 /// Persisted workspace definition stored under `[[mux.workspaces]]` in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedWorkspaceDto {
+    /// Stable persisted workspace identifier (e.g. `ws_ecosystem` or legacy `ws_2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Optional explicit workspace name (defaults to directory basename).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -407,7 +410,7 @@ impl Default for MuxConfigDto {
 /// Top-level Herdr-style workspace grouping project terminals and AI agent tabs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDto {
-    /// Stable workspace identifier (`ws_1`, `ws_2`, ...).
+    /// Stable workspace identifier (e.g. `ws_ecosystem` or legacy `ws_1`).
     pub id: String,
     /// Numeric display index (`1..`).
     pub index: usize,

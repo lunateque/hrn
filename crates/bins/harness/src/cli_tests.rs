@@ -743,3 +743,17 @@ fn acp_and_acp_worker_cli_flags_parse() {
     assert_eq!(wargs.model.as_deref(), Some("sonnet"));
     assert_eq!(wargs.append_system_prompt.as_deref(), Some("Use hrn sub"));
 }
+
+#[test]
+fn sub_show_alias_parses_to_result_subcommand() {
+    let parsed = Cli::try_parse_from(["hrn", "sub", "show", "sub_01", "--json"])
+        .expect("parse hrn sub show");
+    let Some(Command::Sub {
+        command: SubCommand::Result { id, json },
+    }) = parsed.command
+    else {
+        unreachable!("expected Command::Sub(SubCommand::Result)");
+    };
+    assert_eq!(id, "sub_01");
+    assert!(json);
+}

@@ -194,7 +194,7 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
                 &["lastUserInput", "prompt", "user_prompt", "message"],
             );
         }
-        "PostInvocation" => {
+        "PostInvocation" | "PreToolUse" | "PostToolUse" => {
             act.status = Some(TabStatus::Working);
         }
         "Notification" => {
@@ -206,7 +206,23 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
                 .get("fullyIdle")
                 .or_else(|| payload.get("fully_idle"))
                 .and_then(Value::as_bool);
-            if fully_idle == Some(false) {
+            // Antigravity encodes hook payloads via protojson (proto3), where default
+            // boolean values (`fullyIdle: false`) may be omitted. When structured proto
+            // stop fields are present without `fullyIdle: true`, keep the tab `Working`
+            // until background tasks and subagents finish.
+            let has_proto_stop_fields = payload.get("terminationReason").is_some()
+                || payload.get("termination_reason").is_some()
+                || payload.get("executionNum").is_some()
+                || payload.get("execution_num").is_some()
+                || payload.get("hookEventName").is_some()
+                || payload.get("continuationActive").is_some()
+                || payload.get("continuation_active").is_some();
+            let still_busy = match fully_idle {
+                Some(false) => true,
+                Some(true) => false,
+                None => has_proto_stop_fields,
+            };
+            if still_busy {
                 act.status = Some(TabStatus::Working);
                 act.turn_finished = false;
             } else {
@@ -330,6 +346,43 @@ mod tests {
         assert_eq!(idle.status, Some(TabStatus::Idle));
         assert!(idle.turn_finished);
         assert_eq!(idle.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+
+        // Proto3 Stop payload omitting `fullyIdle` (default `false`) while `terminationReason`
+        // is present must stay `Working` so background subagents/tasks do not fire false idle.
+        let proto_omitted = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "Stop".to_owned(),
+            payload: json!({
+                "terminationReason": "NO_TOOL_CALL",
+                "executionNum": 1,
+                "transcript_path": "/tmp/t.jsonl"
+            }),
+        });
+        assert_eq!(proto_omitted.status, Some(TabStatus::Working));
+        assert!(!proto_omitted.turn_finished);
+
+        let proto_idle = parse_hook_event(&HookIngestBody {
+            driver: "agy".to_owned(),
+            event: "Stop".to_owned(),
+            payload: json!({
+                "terminationReason": "NO_TOOL_CALL",
+                "executionNum": 1,
+                "fullyIdle": true,
+                "last_assistant_message": "done"
+            }),
+        });
+        assert_eq!(proto_idle.status, Some(TabStatus::Idle));
+        assert!(proto_idle.turn_finished);
+        assert_eq!(proto_idle.assistant_text.as_deref(), Some("done"));
+
+        for ev in ["PreToolUse", "PostToolUse"] {
+            let tool_ev = parse_hook_event(&HookIngestBody {
+                driver: "agy".to_owned(),
+                event: ev.to_owned(),
+                payload: json!({}),
+            });
+            assert_eq!(tool_ev.status, Some(TabStatus::Working));
+        }
     }
 
     #[test]

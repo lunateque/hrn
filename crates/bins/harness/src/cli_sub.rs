@@ -640,6 +640,7 @@ pub(crate) enum SubCommand {
         json: bool,
     },
     /// Fetch the final summary and markdown artifact of one leaf subagent.
+    #[command(visible_alias = "show")]
     Result {
         /// Leaf subagent identifier (e.g. `sub_01`).
         id: String,
