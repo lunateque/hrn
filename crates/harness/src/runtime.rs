@@ -1359,6 +1359,31 @@ impl AgentRuntime {
         }))
     }
 
+    /// Commit a batched Tier 1/2 projection overlay (`method == "shake"`) when stale reads and old
+    /// tool outputs cross `policy.supersede_threshold_pct`. Returns `true` when an overlay node
+    /// was appended to the DAG.
+    pub(crate) fn commit_projection_overlay(
+        &self,
+        meta: &mut SessionMeta,
+        branch: &[DagNode],
+        policy: &CompactionPolicy,
+    ) -> Result<bool> {
+        let Some(plan) = crate::compaction::plan_projection_overlay(branch, policy) else {
+            return Ok(false);
+        };
+        let preserve = plan.preserve_value();
+        self.append_payload(
+            meta,
+            DagPayload::Summary {
+                covers_node_id: plan.covers_node_id,
+                text: plan.summary_text,
+                method: Some("shake".to_owned()),
+                preserve: Some(preserve),
+            },
+        )?;
+        Ok(true)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "method attempt needs session, branch, policy, method name, instructions, cancel, events"

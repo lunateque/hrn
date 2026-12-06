@@ -833,3 +833,57 @@ fn max_steps_wrap_up_falls_back_to_partial_summary_when_wrap_call_returns_empty(
         "wrap-up tool call must not execute"
     );
 }
+
+#[test]
+fn prefix_stability_grows_monotonically_over_ten_turns_with_repeated_reads() {
+    let mut script = Vec::new();
+    for t in 0..10usize {
+        script.push(response(
+            "",
+            vec![call(&format!("c{t}"), "first")],
+            FinishReason::ToolCalls,
+        ));
+        script.push(response(&format!("reply {t}"), vec![], FinishReason::Stop));
+    }
+    let h = harness(script, false);
+    let meta =
+        h.rt.create_session(
+            "prefix-10",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    for t in 0..10usize {
+        let io = TurnIo {
+            cancel: CancelFlag::new(),
+            events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+            approval: None,
+            ask: None,
+        };
+        block_on(h.rt.run_turn(&meta.id, &format!("turn {t}"), &control, io)).expect("turn ok");
+    }
+    let traces = h.store.list_traces(&meta.id).expect("traces");
+    let llm_spans: Vec<(u64, u64)> = traces
+        .iter()
+        .filter(|t| t.kind == "llm")
+        .map(|t| {
+            (
+                t.payload["prefix_stable"].as_u64().expect("prefix_stable"),
+                t.payload["prefix_total"].as_u64().expect("prefix_total"),
+            )
+        })
+        .collect();
+    assert_eq!(llm_spans.len(), 20);
+    // Every call after the first matches the entire message list of the preceding call.
+    for pair in llm_spans.windows(2) {
+        let prev_total = pair[0].1;
+        let cur_stable = pair[1].0;
+        assert_eq!(
+            cur_stable, prev_total,
+            "every step across 10 turns must preserve the full prior prefix"
+        );
+    }
+}

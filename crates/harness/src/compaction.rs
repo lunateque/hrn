@@ -1,8 +1,10 @@
-//! Non-mutating context compaction (`project_branch`):
-//! - Tier 1: Batched `supersedeReads` (only triggers when reclaimable bytes > 15% to keep prompt caches warm)
-//! - Tier 2: Head/tail cap on older tool results outside the recent turn window
-//! - Shake overlay: applies persisted `method == "shake"` tool-output elisions without losing conversation turns
-//! - Full summary / handoff: projects from the latest non-shake `Summary` node plus verbatim recent tail.
+//! Overlay-based context compaction (`project_branch`):
+//! - Persisted `method == "shake"` overlays carry Tier 1 supersede, Tier 2 old-tool caps (counted
+//!   by `turn_id` changes), and `/shake` elisions, committed only when savings cross threshold so
+//!   the projected prefix stays byte-stable between overlay commits.
+//! - Post-overlay forward-only dedup elides duplicate `read` (matching `#TAG` in `read_key`) and
+//!   duplicate `grep`/`glob`/`find` (exact content match) without mutating earlier messages.
+//! - Full summary / handoff: projects from the latest non-shake `Summary` node plus verbatim tail.
 
 use hrn_kernel::{DagNode, DagPayload, ImageAttachment, Msg, Role};
 use serde_json::Value;
@@ -188,9 +190,29 @@ pub(crate) fn collect_shake_elisions(
     (by_node, by_call)
 }
 
-/// Project a chronological DAG branch into LLM messages without mutating stored history.
+/// Minimum byte length for post-overlay forward dedup on `read`/`grep`/`glob`/`find`.
+const DEDUP_MIN_BYTES: usize = 160;
+
+/// Split a `read_key` (`<path>:<spans>[:raw]#<4HEX>`) into `(location, Option<tag>)`.
+/// Legacy keys without a `#<4HEX>` suffix return `(key, None)`.
+#[must_use]
+pub(crate) fn split_read_key(key: &str) -> (&str, Option<&str>) {
+    if let Some((base, tag)) = key.rsplit_once('#')
+        && !base.is_empty()
+        && tag.len() == 4
+        && tag.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return (base, Some(tag));
+    }
+    (key, None)
+}
+
+/// Pure projection of a chronological DAG branch into LLM messages without on-the-fly rewrites of
+/// earlier messages: applies the latest full summary, persisted `shake` overlays, and forward-only
+/// post-overlay dedup so the projection of a prefix stays byte-identical until an overlay commits.
 pub fn project_branch(nodes: &[DagNode], policy: &CompactionPolicy) -> ProjectedContext {
     let mut msgs: Vec<Msg> = Vec::with_capacity(nodes.len());
+    let mut elided: Vec<bool> = Vec::with_capacity(nodes.len());
     if let Some(si) = latest_full_summary_idx(nodes)
         && let Some(DagPayload::Summary {
             text,
@@ -204,12 +226,14 @@ pub fn project_branch(nodes: &[DagNode], policy: &CompactionPolicy) -> Projected
             method.as_deref(),
             preserve.as_ref(),
         ));
+        elided.push(false);
     }
     let (node_elisions, call_elisions) = collect_shake_elisions(nodes);
     for node in nodes.get(active_start(nodes)..).unwrap_or_default() {
         match &node.payload {
             DagPayload::Message { msg, .. } => {
                 let mut projected = msg.clone();
+                let mut was_elided = false;
                 if projected.role == Role::Tool
                     && let Some(replacement) = node_elisions.get(&node.id).or_else(|| {
                         projected
@@ -220,22 +244,20 @@ pub fn project_branch(nodes: &[DagNode], policy: &CompactionPolicy) -> Projected
                 {
                     replacement.clone_into(&mut projected.content);
                     projected.images.clear();
+                    was_elided = true;
                 }
                 msgs.push(projected);
+                elided.push(was_elided);
             }
             DagPayload::BranchSummary { text, .. } => {
                 msgs.push(Msg::user(format!("[Summary of abandoned branch]\n{text}")));
+                elided.push(false);
             }
             _ => {}
         }
     }
 
-    let superseded_reads = apply_batched_supersede_reads(&mut msgs, policy.supersede_threshold_pct);
-    apply_tier2_old_tool_cap(
-        &mut msgs,
-        policy.keep_recent_turns,
-        policy.old_tool_cap_bytes,
-    );
+    let superseded_reads = apply_post_overlay_dedup(&mut msgs, &elided);
 
     let total_bytes: usize = msgs.iter().map(prompt_bytes).sum();
     let estimated_tokens = (u64::try_from(total_bytes).unwrap_or(u64::MAX) / 4)
@@ -249,80 +271,341 @@ pub fn project_branch(nodes: &[DagNode], policy: &CompactionPolicy) -> Projected
     }
 }
 
-fn apply_batched_supersede_reads(msgs: &mut [Msg], threshold_pct: usize) -> usize {
-    let mut latest_idx_by_key: HashMap<String, usize> = HashMap::new();
-    for (idx, msg) in msgs.iter().enumerate() {
-        if msg.role == Role::Tool
-            && let Some(key) = &msg.read_key
-        {
-            latest_idx_by_key.insert(key.clone(), idx);
-        }
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    let total_bytes: usize = msgs.iter().map(prompt_bytes).sum();
-    if total_bytes == 0 {
-        return 0;
-    }
-
-    let mut stale: Vec<usize> = Vec::new();
-    let mut reclaimable = 0usize;
-    for (idx, msg) in msgs.iter().enumerate() {
-        if msg.role == Role::Tool
-            && let Some(key) = &msg.read_key
-            && latest_idx_by_key.get(key).copied() != Some(idx)
-            && msg.content.len() > 120
-        {
-            reclaimable += msg.content.len().saturating_sub(64);
-            stale.push(idx);
-        }
-    }
-    if stale.is_empty() || reclaimable * 100 < total_bytes * threshold_pct {
-        return 0;
-    }
-    let count = stale.len();
-    for idx in stale {
-        if let Some(msg) = msgs.get_mut(idx) {
-            let key = msg.read_key.clone().unwrap_or_default();
-            msg.content = format!("[superseded by a later read of `{key}`]");
-        }
-    }
-    count
+    h
 }
 
-fn apply_tier2_old_tool_cap(msgs: &mut [Msg], keep_recent_turns: usize, cap_bytes: usize) {
-    let user_positions: Vec<usize> = msgs
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == Role::User)
-        .map(|(i, _)| i)
-        .collect();
-    let keep = keep_recent_turns.max(1);
-    if user_positions.len() <= keep {
-        return;
-    }
-    let cutoff = user_positions
-        .get(user_positions.len() - keep)
-        .copied()
-        .unwrap_or(0);
+fn is_elided_placeholder(content: &str) -> bool {
+    content.starts_with("[Output truncated - ")
+        || content == "[Uneventful result elided]"
+        || content.starts_with("[superseded by ")
+}
 
-    for msg in msgs.iter_mut().take(cutoff) {
-        if msg.role == Role::Tool {
-            if !msg.images.is_empty() {
-                msg.images.clear();
+fn dedup_read_stub(content: &str, read_key: &str, earlier_call_id: Option<&str>) -> String {
+    let first_line = content.lines().next().unwrap_or("");
+    let keep_header =
+        first_line.starts_with('[') && first_line.contains('#') && first_line.contains("] (");
+    let ref_part = match earlier_call_id {
+        Some(cid) if !cid.is_empty() => format!("earlier read `{cid}`"),
+        _ => "earlier read in this conversation".to_owned(),
+    };
+    if keep_header {
+        format!("{first_line}\n[unchanged; identical to {ref_part}]")
+    } else {
+        format!("[unchanged `{read_key}`; identical to {ref_part}]")
+    }
+}
+
+/// Forward-only, prefix-preserving post-overlay dedup:
+/// - `read` results whose `read_key` carries `#TAG` are replaced when an earlier live (non-elided)
+///   read already has the exact same `read_key` (including `#TAG`). Legacy keys without `#TAG` are
+///   skipped. The stub preserves `[path#TAG] (lines a-b of N)` so `edit` anchors remain usable.
+/// - `grep`, `glob`, and `find` results above `DEDUP_MIN_BYTES` are replaced when an earlier live
+///   result from the same tool has byte-identical `content`.
+///
+/// Earlier messages are never mutated, and `Msg.notice` is never touched.
+fn apply_post_overlay_dedup(msgs: &mut [Msg], elided: &[bool]) -> usize {
+    let mut seen_reads: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen_search: HashMap<(&'static str, u64), Vec<usize>> = HashMap::new();
+    let mut deduped = 0usize;
+
+    for i in 0..msgs.len() {
+        let (earlier, tail) = msgs.split_at_mut(i);
+        let Some(msg) = tail.first_mut() else {
+            break;
+        };
+        if elided.get(i).copied().unwrap_or(false)
+            || msg.role != Role::Tool
+            || msg.is_error
+            || !msg.images.is_empty()
+            || msg.content.len() < DEDUP_MIN_BYTES
+            || is_elided_placeholder(&msg.content)
+        {
+            continue;
+        }
+        if let Some(key) = msg.read_key.as_deref()
+            && split_read_key(key).1.is_some()
+        {
+            if let Some(earlier_id) = seen_reads.get(key) {
+                let stub = dedup_read_stub(&msg.content, key, earlier_id.as_deref());
+                if stub.len() < msg.content.len() {
+                    msg.content = stub;
+                    deduped += 1;
+                }
+            } else {
+                seen_reads.insert(key.to_owned(), msg.tool_call_id.clone());
             }
-            if msg.content.len() > cap_bytes {
-                let head = msg.content.floor_char_boundary((cap_bytes * 60) / 100);
-                let tail_start = msg
-                    .content
-                    .ceil_char_boundary(msg.content.len().saturating_sub((cap_bytes * 35) / 100));
-                let omitted = tail_start.saturating_sub(head);
-                msg.content = format!(
-                    "{}\n... [compacted {omitted} bytes] ...\n{}",
-                    msg.content.get(..head).unwrap_or(""),
-                    msg.content.get(tail_start..).unwrap_or("")
+            continue;
+        }
+        let tool_tag: Option<&'static str> = match msg.tool_name.as_deref() {
+            Some("grep") => Some("grep"),
+            Some("glob") => Some("glob"),
+            Some("find") => Some("find"),
+            _ => None,
+        };
+        if let Some(tool) = tool_tag {
+            let hash = fnv1a_bytes(msg.content.as_bytes());
+            let matched_call_id = seen_search.get(&(tool, hash)).and_then(|indices| {
+                indices.iter().find_map(|&prev_idx| {
+                    earlier
+                        .get(prev_idx)
+                        .filter(|prev| prev.content == msg.content)
+                        .map(|prev| prev.tool_call_id.clone())
+                })
+            });
+            if let Some(earlier_id) = matched_call_id {
+                let ref_part = match earlier_id.as_deref() {
+                    Some(cid) if !cid.is_empty() => format!("earlier `{tool}` call `{cid}`"),
+                    _ => format!("earlier `{tool}` result in this conversation"),
+                };
+                let stub = format!(
+                    "[identical to {ref_part}; {} bytes elided]",
+                    msg.content.len()
                 );
+                if stub.len() < msg.content.len() {
+                    msg.content = stub;
+                    deduped += 1;
+                }
+            } else {
+                seen_search.entry((tool, hash)).or_default().push(i);
             }
         }
     }
+    deduped
+}
+
+/// Indices in `region` where a new `turn_id` starts on a `DagPayload::Message`.
+fn turn_starts(region: &[DagNode]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut last_turn: Option<&str> = None;
+    for (idx, node) in region.iter().enumerate() {
+        if let DagPayload::Message { turn_id, .. } = &node.payload
+            && last_turn != Some(turn_id.as_str())
+        {
+            starts.push(idx);
+            last_turn = Some(turn_id.as_str());
+        }
+    }
+    starts
+}
+
+struct OverlayDraft {
+    elisions: BTreeMap<NodeId, String>,
+    call_elisions: BTreeMap<String, String>,
+    saved_chars: usize,
+    reclaimable_bytes: usize,
+    last_affected: Option<NodeId>,
+}
+
+impl OverlayDraft {
+    fn new() -> Self {
+        Self {
+            elisions: BTreeMap::new(),
+            call_elisions: BTreeMap::new(),
+            saved_chars: 0,
+            reclaimable_bytes: 0,
+            last_affected: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        node_id: &str,
+        call_id: Option<&str>,
+        replacement: String,
+        text_saved: usize,
+        total_saved: usize,
+    ) {
+        self.reclaimable_bytes = self.reclaimable_bytes.saturating_add(total_saved);
+        self.saved_chars = self.saved_chars.saturating_add(text_saved);
+        self.elisions
+            .insert(node_id.to_owned(), replacement.clone());
+        if let Some(cid) = call_id {
+            self.call_elisions.insert(cid.to_owned(), replacement);
+        }
+        self.last_affected = Some(node_id.to_owned());
+    }
+}
+
+fn collect_supersede_overlay(
+    region: &[DagNode],
+    existing_node: &HashMap<String, String>,
+    existing_call: &HashMap<String, String>,
+    call_meta: &HashMap<&str, (&str, &str)>,
+    draft: &mut OverlayDraft,
+) {
+    let latest_read = index_latest_reads(region, existing_node, existing_call);
+    for (idx, node) in region.iter().enumerate() {
+        let DagPayload::Message { msg, .. } = &node.payload else {
+            continue;
+        };
+        if msg.role != Role::Tool
+            || is_already_elided(node, msg, existing_node, existing_call)
+            || msg.content.len() <= 120
+        {
+            continue;
+        }
+        let call_info = msg
+            .tool_call_id
+            .as_deref()
+            .and_then(|cid| call_meta.get(cid))
+            .copied();
+        if is_protected_tool_result(msg, call_info) {
+            continue;
+        }
+        if let Some(key) = msg.read_key.as_deref() {
+            let base = split_read_key(key).0;
+            if latest_read.get(base).copied() != Some(idx) {
+                let replacement = format!("[superseded by a later read of `{base}`]");
+                if replacement.len() < msg.content.len() {
+                    let saved = msg.content.len().saturating_sub(replacement.len());
+                    draft.record(
+                        &node.id,
+                        msg.tool_call_id.as_deref(),
+                        replacement,
+                        saved,
+                        saved,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_tier2_cap_overlay(
+    region: &[DagNode],
+    policy: &CompactionPolicy,
+    existing_node: &HashMap<String, String>,
+    existing_call: &HashMap<String, String>,
+    call_meta: &HashMap<&str, (&str, &str)>,
+    draft: &mut OverlayDraft,
+) {
+    let starts = turn_starts(region);
+    let keep = policy.keep_recent_turns.max(1);
+    if starts.len() <= keep {
+        return;
+    }
+    let cutoff = starts.get(starts.len() - keep).copied().unwrap_or(0);
+    let cap_bytes = policy.old_tool_cap_bytes;
+    for node in region.iter().take(cutoff) {
+        let DagPayload::Message { msg, .. } = &node.payload else {
+            continue;
+        };
+        if msg.role != Role::Tool
+            || draft.elisions.contains_key(&node.id)
+            || is_already_elided(node, msg, existing_node, existing_call)
+        {
+            continue;
+        }
+        let call_info = msg
+            .tool_call_id
+            .as_deref()
+            .and_then(|cid| call_meta.get(cid))
+            .copied();
+        if is_protected_tool_result(msg, call_info)
+            || (msg.images.is_empty() && msg.content.len() <= cap_bytes)
+        {
+            continue;
+        }
+        let replacement = if msg.content.len() > cap_bytes {
+            let head = msg.content.floor_char_boundary((cap_bytes * 60) / 100);
+            let tail_start = msg
+                .content
+                .ceil_char_boundary(msg.content.len().saturating_sub((cap_bytes * 35) / 100));
+            let omitted = tail_start.saturating_sub(head);
+            format!(
+                "{}\n... [compacted {omitted} bytes] ...\n{}",
+                msg.content.get(..head).unwrap_or(""),
+                msg.content.get(tail_start..).unwrap_or("")
+            )
+        } else {
+            msg.content.clone()
+        };
+        let text_saved = msg.content.len().saturating_sub(replacement.len());
+        let total_saved = text_saved.saturating_add(msg.images.len().saturating_mul(6000));
+        if total_saved > 0 {
+            draft.record(
+                &node.id,
+                msg.tool_call_id.as_deref(),
+                replacement,
+                text_saved,
+                total_saved,
+            );
+        }
+    }
+}
+
+/// Plan a batched Tier 1 (supersede stale reads) + Tier 2 (cap old tool results outside
+/// `keep_recent_turns`, counted by `turn_id` changes) overlay built on the `shake` overlay
+/// format. Returns `None` until reclaimable bytes reach `policy.supersede_threshold_pct` of the
+/// current projected prompt so prompt caches stay warm across turns.
+pub(crate) fn plan_projection_overlay(
+    branch: &[DagNode],
+    policy: &CompactionPolicy,
+) -> Option<ShakePlan> {
+    let before = project_branch(branch, policy);
+    let total_bytes: usize = before.messages.iter().map(prompt_bytes).sum();
+    if total_bytes == 0 {
+        return None;
+    }
+    let region = branch.get(active_start(branch)..).unwrap_or_default();
+    let (existing_node, existing_call) = collect_shake_elisions(branch);
+    let call_meta = index_tool_calls(region);
+    let mut draft = OverlayDraft::new();
+    collect_supersede_overlay(
+        region,
+        &existing_node,
+        &existing_call,
+        &call_meta,
+        &mut draft,
+    );
+    collect_tier2_cap_overlay(
+        region,
+        policy,
+        &existing_node,
+        &existing_call,
+        &call_meta,
+        &mut draft,
+    );
+
+    let covers_node_id = draft.last_affected?;
+    if draft.elisions.is_empty()
+        || draft.reclaimable_bytes.saturating_mul(100)
+            < total_bytes.saturating_mul(policy.supersede_threshold_pct)
+    {
+        return None;
+    }
+    let count = draft.elisions.len();
+    let plan = ShakePlan {
+        covers_node_id,
+        elisions: draft.elisions,
+        call_elisions: draft.call_elisions,
+        saved_chars: draft.saved_chars,
+        tokens_before: before.estimated_tokens,
+        tokens_after: before.estimated_tokens,
+        summary_text: String::new(),
+    };
+    let after = project_trial_shake(branch, policy, &plan);
+    if after.estimated_tokens >= before.estimated_tokens {
+        return None;
+    }
+    let saved_tokens = before
+        .estimated_tokens
+        .saturating_sub(after.estimated_tokens);
+    Some(ShakePlan {
+        tokens_before: before.estimated_tokens,
+        tokens_after: after.estimated_tokens,
+        summary_text: format!(
+            "Compacted {count} stale tool result{} (~{saved_tokens} tokens reclaimed)",
+            if count == 1 { "" } else { "s" }
+        ),
+        ..plan
+    })
 }
 
 fn project_summary_msg(text: &str, method: Option<&str>, preserve: Option<&Value>) -> Msg {
@@ -1515,7 +1798,7 @@ fn collect_candidates(
     spill: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<ShakePlan, String> {
     let call_meta = index_tool_calls(region);
-    let latest_read = index_latest_reads(region);
+    let latest_read = index_latest_reads(region, existing_node_elisions, existing_call_elisions);
     let mut elisions = BTreeMap::new();
     let mut call_elisions = BTreeMap::new();
     let mut saved_chars = 0usize;
@@ -1546,7 +1829,7 @@ fn collect_candidates(
         let is_superseded = msg
             .read_key
             .as_deref()
-            .is_some_and(|key| latest_read.get(key).copied() != Some(idx));
+            .is_some_and(|key| latest_read.get(split_read_key(key).0).copied() != Some(idx));
         let replacement = build_placeholder(msg, call_info, est_tokens, is_superseded, spill);
         if replacement.len() >= msg.content.len() && msg.images.is_empty() {
             continue;
@@ -1615,14 +1898,20 @@ fn index_tool_calls(region: &[DagNode]) -> HashMap<&str, (&str, &str)> {
     map
 }
 
-fn index_latest_reads(region: &[DagNode]) -> HashMap<&str, usize> {
+fn index_latest_reads<'a>(
+    region: &'a [DagNode],
+    node_elisions: &HashMap<String, String>,
+    call_elisions: &HashMap<String, String>,
+) -> HashMap<&'a str, usize> {
     let mut latest = HashMap::new();
     for (idx, node) in region.iter().enumerate() {
         if let DagPayload::Message { msg, .. } = &node.payload
             && msg.role == Role::Tool
+            && !msg.is_error
+            && !is_already_elided(node, msg, node_elisions, call_elisions)
             && let Some(key) = msg.read_key.as_deref()
         {
-            latest.insert(key, idx);
+            latest.insert(split_read_key(key).0, idx);
         }
     }
     latest
@@ -1666,8 +1955,7 @@ fn is_already_elided(
             .tool_call_id
             .as_deref()
             .is_some_and(|cid| call_elisions.contains_key(cid))
-        || msg.content.starts_with("[Output truncated - ")
-        || msg.content == "[Uneventful result elided]"
+        || is_elided_placeholder(&msg.content)
 }
 
 /// Protect `skill://` reads and plan reads from being elided by `shake`.
@@ -1691,8 +1979,25 @@ fn is_protected_tool_result(msg: &Msg, call_info: Option<(&str, &str)>) -> bool 
     false
 }
 
+fn strip_read_key_suffix(raw: &str) -> &str {
+    let without_tag = split_read_key(raw).0;
+    let without_raw = without_tag.strip_suffix(":raw").unwrap_or(without_tag);
+    if let Some((path, spans)) = without_raw.rsplit_once(':')
+        && !path.is_empty()
+        && !spans.is_empty()
+        && spans
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b','))
+    {
+        return path;
+    }
+    without_raw
+}
+
 fn is_protected_path_or_url(raw: &str) -> bool {
-    let low = raw.trim().to_ascii_lowercase().replace('\\', "/");
+    let low = strip_read_key_suffix(raw.trim())
+        .to_ascii_lowercase()
+        .replace('\\', "/");
     low.starts_with("skill://")
         || low.starts_with("plan://")
         || low.contains("/.harness/plans/")

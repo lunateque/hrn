@@ -217,7 +217,10 @@ impl AgentRuntime {
         if !policy.config.enabled || st.recovery.gave_up() {
             return Ok(());
         }
-        let branch = self.load_head_branch(meta)?;
+        let mut branch = self.load_head_branch(meta)?;
+        if self.commit_projection_overlay(meta, &branch, policy)? {
+            branch = self.load_head_branch(meta)?;
+        }
         let projected = project_branch(&branch, policy);
         let trigger = policy.trigger_tokens();
         let effective_tokens = projected.estimated_tokens.max(st.last_prompt_tokens);

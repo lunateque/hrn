@@ -309,9 +309,18 @@ impl AgentRuntime {
         st: &mut TurnState,
         io: &TurnIo,
     ) -> Result<ProjectedContext> {
-        let branch = self.load_head_branch(meta)?;
+        let mut branch = self.load_head_branch(meta)?;
+        let just_recovered = st.recovery.take_just_recovered();
+        if !just_recovered
+            && policy.config.enabled
+            && !st.recovery.gave_up()
+            && (st.steps == 0 || policy.config.mid_turn_enabled)
+            && self.commit_projection_overlay(meta, &branch, policy)?
+        {
+            branch = self.load_head_branch(meta)?;
+        }
         let projected = project_branch(&branch, policy);
-        if st.recovery.take_just_recovered() {
+        if just_recovered {
             return Ok(projected);
         }
         let trigger = policy.trigger_tokens();
