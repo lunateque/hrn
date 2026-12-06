@@ -507,9 +507,7 @@ async fn run_new_session_subcommand(client: &IpcClient, args: MuxNewArgs) -> Res
         ),
     };
     let inherited_workspace = args.workspace.or_else(|| {
-        let is_director = std::env::var("HRN_HUB_ADMIN")
-            .ok()
-            .is_some_and(|v| v.trim() == "1");
+        let is_director = std::env::var("HRN_HUB_ADMIN").is_ok_and(|v| v.trim() == "1");
         if is_director {
             return None;
         }
