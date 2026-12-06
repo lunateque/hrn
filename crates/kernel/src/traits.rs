@@ -82,6 +82,12 @@ pub trait LlmProvider: Send + Sync {
         false
     }
 
+    /// Whether the serving model supports provider-native adaptive thinking (e.g. Anthropic
+    /// `thinking: { type: "adaptive" }`) so `ThinkingLevel::Auto` passes through directly.
+    fn supports_adaptive_thinking(&self, _model: Option<&str>) -> bool {
+        false
+    }
+
     /// Run provider-native server-side compaction (e.g. OpenAI Responses `/responses/compact`).
     /// Returns `Ok(None)` when the model/provider does not support native compaction.
     fn compact_remote<'a>(

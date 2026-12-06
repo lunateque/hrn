@@ -536,3 +536,354 @@ fn usage_is_recorded_under_the_provider_slash_id_name() {
     assert_eq!(model_name(&shared, Some("a"), "x"), "first/x");
     assert_eq!(model_name(&shared, None, "x"), "second/x");
 }
+
+#[test]
+fn goal_mode_keeps_system_byte_identical_and_routes_budget_notices_to_tool_results() {
+    let usage_resp = |calls: Vec<ToolCall>, prompt: u64, completion: u64, text: &str| {
+        let mut r = response(
+            text,
+            calls,
+            if text.is_empty() {
+                FinishReason::ToolCalls
+            } else {
+                FinishReason::Stop
+            },
+        );
+        r.usage = Some(Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..Usage::default()
+        });
+        r
+    };
+    let h = harness(
+        vec![
+            usage_resp(vec![call("c1", "first")], 400, 150, ""),
+            usage_resp(vec![call("c2", "second")], 200, 100, ""),
+            usage_resp(vec![], 100, 50, "done"),
+        ],
+        false,
+    );
+    let mut meta =
+        h.rt.create_session(
+            "goal-test",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    crate::goal::apply_op(
+        &mut meta.goal,
+        hrn_kernel::GoalOp::Create,
+        Some("ship stable prompt"),
+        Some(1000),
+        None,
+        100,
+    )
+    .expect("goal create");
+    h.store.update_session(&meta).expect("save goal");
+
+    let control = SessionControl::default();
+    let io = TurnIo {
+        cancel: CancelFlag::new(),
+        events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+        approval: None,
+        ask: None,
+    };
+    let done = block_on(h.rt.run_turn(&meta.id, "start", &control, io)).expect("turn ok");
+    assert_eq!(done.final_text, "done");
+
+    let reqs = h.llm.requests.lock().expect("reqs");
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].messages[0].content, reqs[1].messages[0].content);
+    assert_eq!(reqs[1].messages[0].content, reqs[2].messages[0].content);
+    assert!(reqs[0].messages[0].content.contains("ship stable prompt"));
+
+    // Step 1 crossed 50% (550/1000) -> notice rides on tool result c1 without mutating content.
+    let tool1 = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+        .expect("tool1");
+    assert_eq!(tool1.content, "tool output");
+    assert!(tool1.notice.as_deref().is_some_and(|n| n.contains("50%")));
+
+    // Step 2 crossed 80% (850/1000) -> notice rides on tool result c2.
+    let tool2 = reqs[2]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c2"))
+        .expect("tool2");
+    assert_eq!(tool2.content, "tool output");
+    assert!(tool2.notice.as_deref().is_some_and(|n| n.contains("80%")));
+
+    // Prefix stability in trace grows strictly monotonically across all 3 steps.
+    let traces = h.store.list_traces(&meta.id).expect("traces");
+    let stable: Vec<u64> = traces
+        .iter()
+        .filter(|t| t.kind == "llm")
+        .map(|t| t.payload["prefix_stable"].as_u64().expect("prefix_stable"))
+        .collect();
+    assert_eq!(stable, vec![0, 2, 4]);
+}
+
+#[test]
+fn magic_keyword_notice_rides_on_user_msg_without_mutating_system_or_content() {
+    let h = harness(
+        vec![
+            response("one", vec![], FinishReason::Stop),
+            response("two", vec![], FinishReason::Stop),
+        ],
+        false,
+    );
+    let meta =
+        h.rt.create_session(
+            "magic",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Auto,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    let run = |prompt: &str| {
+        let io = TurnIo {
+            cancel: CancelFlag::new(),
+            events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+            approval: None,
+            ask: None,
+        };
+        block_on(h.rt.run_turn(&meta.id, prompt, &control, io)).expect("turn ok")
+    };
+    run("plain prompt");
+    run("please ultrathink about this");
+
+    let reqs = h.llm.requests.lock().expect("reqs");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].messages[0].content, reqs[1].messages[0].content,
+        "magic keyword notice must not mutate system prompt"
+    );
+    let second_user = reqs[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .expect("second user msg");
+    assert_eq!(second_user.content, "please ultrathink about this");
+    assert!(
+        second_user
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("[magic · ultrathink]"))
+    );
+    assert_eq!(reqs[1].thinking, ThinkingLevel::Xhigh);
+}
+
+#[test]
+fn auto_thinking_uses_zero_token_heuristics_with_upward_hysteresis() {
+    let h = harness(
+        vec![
+            response("r1", vec![], FinishReason::Stop),
+            response("r2", vec![], FinishReason::Stop),
+            response("r3", vec![], FinishReason::Stop),
+        ],
+        false,
+    );
+    let meta =
+        h.rt.create_session(
+            "auto",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Auto,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    let run = |prompt: &str| {
+        let io = TurnIo {
+            cancel: CancelFlag::new(),
+            events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+            approval: None,
+            ask: None,
+        };
+        block_on(h.rt.run_turn(&meta.id, prompt, &control, io)).expect("turn ok")
+    };
+    run("list the files here");
+    run("find the root cause of the deadlock");
+    run("list the files here");
+
+    let reqs = h.llm.requests.lock().expect("reqs");
+    assert_eq!(reqs.len(), 3, "no extra classifier LLM calls");
+    assert_eq!(reqs[0].thinking, ThinkingLevel::Low);
+    assert_eq!(reqs[1].thinking, ThinkingLevel::High);
+    assert_eq!(
+        reqs[2].thinking,
+        ThinkingLevel::High,
+        "auto thinking must only rise within a session"
+    );
+}
+
+#[test]
+fn soft_max_steps_warns_at_50_and_80_pct_and_wraps_up_cleanly() {
+    let h = harness(
+        vec![
+            response(
+                "found A",
+                vec![call("c1", "first")],
+                FinishReason::ToolCalls,
+            ),
+            response("", vec![call("c2", "first")], FinishReason::ToolCalls),
+            response("", vec![call("c3", "first")], FinishReason::ToolCalls),
+            response("", vec![call("c4", "first")], FinishReason::ToolCalls),
+            response("", vec![call("c5", "first")], FinishReason::ToolCalls),
+            response("final wrap-up summary", vec![], FinishReason::Stop),
+        ],
+        false,
+    );
+    let rt = h.rt.with_max_steps(5);
+    let meta = rt
+        .create_session(
+            "steps",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    let io = TurnIo {
+        cancel: CancelFlag::new(),
+        events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+        approval: None,
+        ask: None,
+    };
+    let done = block_on(rt.run_turn(&meta.id, "explore", &control, io)).expect("wrap-up succeeds");
+    assert_eq!(done.final_text, "final wrap-up summary");
+
+    let reqs = h.llm.requests.lock().expect("reqs");
+    assert_eq!(reqs.len(), 6, "5 budget steps + 1 final wrap-up call");
+    // Step 3 (3/5 = 60%) crossed 50% -> attached to tool c3 seen on req[3].
+    let c3 = reqs[3]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c3"))
+        .expect("c3");
+    assert!(c3.notice.as_deref().is_some_and(|n| n.contains("50%")));
+    // Step 4 (4/5 = 80%) crossed 80% -> attached to tool c4 seen on req[4].
+    let c4 = reqs[4]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c4"))
+        .expect("c4");
+    assert!(
+        c4.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("80%") && n.contains("Start wrapping up"))
+    );
+    // Final wrap-up request keeps tools intact (cache + Anthropic compat) and attaches wrap notice.
+    assert!(!reqs[5].tools.is_empty());
+    assert!(
+        reqs[5]
+            .messages
+            .last()
+            .and_then(|m| m.notice.as_deref())
+            .is_some_and(|n| n.contains("Step budget reached (5/5)"))
+    );
+}
+
+#[test]
+fn max_steps_wrap_up_falls_back_to_partial_summary_when_wrap_call_returns_empty() {
+    let h = harness(
+        vec![
+            response(
+                "partial findings on module X",
+                vec![call("c1", "first")],
+                FinishReason::ToolCalls,
+            ),
+            // Wrap-up call tries to emit another tool call with empty text.
+            response("", vec![call("c2", "second")], FinishReason::ToolCalls),
+        ],
+        false,
+    );
+    let rt = h.rt.with_max_steps(1);
+    let meta = rt
+        .create_session(
+            "steps-fallback",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    let io = TurnIo {
+        cancel: CancelFlag::new(),
+        events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+        approval: None,
+        ask: None,
+    };
+    let done = block_on(rt.run_turn(&meta.id, "explore", &control, io)).expect("fallback ok");
+    assert!(done.final_text.contains("partial findings on module X"));
+    assert_eq!(
+        h.ran.load(Ordering::SeqCst),
+        1,
+        "wrap-up tool call must not execute"
+    );
+}
+
+#[test]
+fn prefix_stability_grows_monotonically_over_ten_turns_with_repeated_reads() {
+    let mut script = Vec::new();
+    for t in 0..10usize {
+        script.push(response(
+            "",
+            vec![call(&format!("c{t}"), "first")],
+            FinishReason::ToolCalls,
+        ));
+        script.push(response(&format!("reply {t}"), vec![], FinishReason::Stop));
+    }
+    let h = harness(script, false);
+    let meta =
+        h.rt.create_session(
+            "prefix-10",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let control = SessionControl::default();
+    for t in 0..10usize {
+        let io = TurnIo {
+            cancel: CancelFlag::new(),
+            events: Arc::clone(&h.events) as Arc<dyn EventSink>,
+            approval: None,
+            ask: None,
+        };
+        block_on(h.rt.run_turn(&meta.id, &format!("turn {t}"), &control, io)).expect("turn ok");
+    }
+    let traces = h.store.list_traces(&meta.id).expect("traces");
+    let llm_spans: Vec<(u64, u64)> = traces
+        .iter()
+        .filter(|t| t.kind == "llm")
+        .map(|t| {
+            (
+                t.payload["prefix_stable"].as_u64().expect("prefix_stable"),
+                t.payload["prefix_total"].as_u64().expect("prefix_total"),
+            )
+        })
+        .collect();
+    assert_eq!(llm_spans.len(), 20);
+    // Every call after the first matches the entire message list of the preceding call.
+    for pair in llm_spans.windows(2) {
+        let prev_total = pair[0].1;
+        let cur_stable = pair[1].0;
+        assert_eq!(
+            cur_stable, prev_total,
+            "every step across 10 turns must preserve the full prior prefix"
+        );
+    }
+}

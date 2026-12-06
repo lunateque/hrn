@@ -422,10 +422,11 @@ fn render_text_tracked(
         );
     }
 
+    let tag = crate::hashline::tag_of(text);
     let mut result = ToolOutput::ok(out);
     result.read_key = key_path.map(|p| {
         format!(
-            "{}:{spans}{}",
+            "{}:{spans}{}#{tag}",
             key_of(p).display(),
             if sel.raw { ":raw" } else { "" }
         )

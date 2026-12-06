@@ -106,6 +106,7 @@ async fn score_batch(
         temperature: Some(0.0),
         max_tokens: Some(count.saturating_mul(TOKENS_PER_EXCERPT) + REPLY_ALLOWANCE),
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
     let response = llm.stream_chat(&request, &cancel, &Silent).await?;

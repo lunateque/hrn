@@ -75,7 +75,10 @@ impl Default for PersistedMuxState {
 pub(crate) struct PersistedTabRecord {
     /// Orchestration role (`director`, `subdirector`, or `session`).
     pub(crate) role: TabRole,
-    /// Root working directory of the owning workspace (stable across workspace ID reallocation).
+    /// Stable workspace identifier (`ws_...`) persisted alongside `workspace_cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_id: Option<String>,
+    /// Root working directory of the owning workspace (fallback key for legacy snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_cwd: Option<String>,
     /// User-visible tab title.
@@ -99,6 +102,12 @@ pub(crate) struct PersistedTabRecord {
     /// Last known terminal row count.
     #[serde(default = "default_rows")]
     pub(crate) rows: u16,
+    /// Whether this session was watched by its workspace Sub-director prior to restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) watched_by_subdirector: bool,
+    /// Whether this session was watched by the Global Director prior to restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) watched_by_director: bool,
 }
 
 /// Return `<data_dir>/mux-sessions.json`.
@@ -293,39 +302,64 @@ pub(crate) fn find_last_director(saved: &PersistedMuxState) -> Option<&Persisted
     find_saved_director(saved).or(saved.last_director.as_ref())
 }
 
-/// Find the saved live Sub-director record in `saved.tabs` matching `workspace_cwd_key`.
+/// Return `true` when `record` matches a workspace by stable `workspace_id` first, falling back
+/// to normalized `workspace_cwd` / `cwd` for legacy records written before `workspace_id`.
+pub(crate) fn record_matches_workspace(
+    record: &PersistedTabRecord,
+    workspace_id: Option<&str>,
+    workspace_cwd_key: &str,
+    normalize_fn: &impl Fn(&Path) -> String,
+) -> bool {
+    if let (Some(want_id), Some(rec_id)) = (
+        workspace_id.map(str::trim).filter(|s| !s.is_empty()),
+        record
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        return rec_id == want_id;
+    }
+    let candidate = record
+        .workspace_cwd
+        .as_deref()
+        .unwrap_or(record.cwd.as_str());
+    normalize_fn(Path::new(candidate)) == workspace_cwd_key
+}
+
+/// Find the saved live Sub-director record in `saved.tabs` matching `workspace_id` or `workspace_cwd_key`.
 #[must_use]
 pub(crate) fn find_saved_subdirector<'a>(
     saved: &'a PersistedMuxState,
+    workspace_id: Option<&str>,
     workspace_cwd_key: &str,
     normalize_fn: impl Fn(&Path) -> String,
 ) -> Option<&'a PersistedTabRecord> {
     saved.tabs.iter().find(|r| {
-        if r.role != TabRole::Subdirector {
-            return false;
-        }
-        let candidate = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-        normalize_fn(Path::new(candidate)) == workspace_cwd_key
+        r.role == TabRole::Subdirector
+            && record_matches_workspace(r, workspace_id, workspace_cwd_key, &normalize_fn)
     })
 }
 
-/// Find the most recent Sub-director record matching `workspace_cwd_key` (live `saved.tabs`
-/// first, then `last_subdirectors`).
+/// Find the most recent Sub-director record matching `workspace_id` or `workspace_cwd_key` (live
+/// `saved.tabs` first, then `last_subdirectors`).
 #[must_use]
 pub(crate) fn find_last_subdirector<'a>(
     saved: &'a PersistedMuxState,
+    workspace_id: Option<&str>,
     workspace_cwd_key: &str,
     normalize_fn: impl Fn(&Path) -> String,
 ) -> Option<&'a PersistedTabRecord> {
-    find_saved_subdirector(saved, workspace_cwd_key, &normalize_fn).or_else(|| {
-        saved.last_subdirectors.iter().find(|r| {
-            let candidate = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-            normalize_fn(Path::new(candidate)) == workspace_cwd_key
-        })
+    find_saved_subdirector(saved, workspace_id, workspace_cwd_key, &normalize_fn).or_else(|| {
+        saved
+            .last_subdirectors
+            .iter()
+            .find(|r| record_matches_workspace(r, workspace_id, workspace_cwd_key, &normalize_fn))
     })
 }
 
-/// Insert or update a Sub-director history entry keyed by normalized `workspace_cwd`.
+/// Insert or update a Sub-director history entry keyed by stable `workspace_id` (falling back to
+/// normalized `workspace_cwd`).
 pub(crate) fn upsert_subdirector_history(
     list: &mut Vec<PersistedTabRecord>,
     record: PersistedTabRecord,
@@ -337,10 +371,11 @@ pub(crate) fn upsert_subdirector_history(
             .as_deref()
             .unwrap_or(record.cwd.as_str()),
     ));
-    if let Some(slot) = list.iter_mut().find(|r| {
-        let cand = r.workspace_cwd.as_deref().unwrap_or(r.cwd.as_str());
-        normalize_fn(Path::new(cand)) == key
-    }) {
+    let ws_id = record.workspace_id.as_deref();
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|r| record_matches_workspace(r, ws_id, &key, &normalize_fn))
+    {
         *slot = record;
     } else {
         list.push(record);
@@ -389,6 +424,7 @@ mod tests {
         let records = vec![
             PersistedTabRecord {
                 role: TabRole::Director,
+                workspace_id: None,
                 workspace_cwd: None,
                 title: "Director".to_owned(),
                 driver: AgentDriverKind::Agy,
@@ -398,9 +434,12 @@ mod tests {
                 transcript_path: Some("C:/tmp/conv-001.jsonl".to_owned()),
                 cols: 140,
                 rows: 42,
+                watched_by_subdirector: false,
+                watched_by_director: false,
             },
             PersistedTabRecord {
                 role: TabRole::Subdirector,
+                workspace_id: Some("ws_sidegig".to_owned()),
                 workspace_cwd: Some("C:/Users/Anek/sidegig".to_owned()),
                 title: "Sub-director".to_owned(),
                 driver: AgentDriverKind::Claude,
@@ -410,9 +449,12 @@ mod tests {
                 transcript_path: None,
                 cols: 120,
                 rows: 36,
+                watched_by_subdirector: false,
+                watched_by_director: false,
             },
             PersistedTabRecord {
                 role: TabRole::Session,
+                workspace_id: Some("ws_sidegig".to_owned()),
                 workspace_cwd: Some("C:/Users/Anek/sidegig".to_owned()),
                 title: "dev".to_owned(),
                 driver: AgentDriverKind::Codex,
@@ -422,6 +464,8 @@ mod tests {
                 transcript_path: None,
                 cols: 120,
                 rows: 36,
+                watched_by_subdirector: true,
+                watched_by_director: false,
             },
         ];
 
@@ -544,6 +588,7 @@ mod tests {
         let dir = temp_dir("history");
         let dir_rec = PersistedTabRecord {
             role: TabRole::Director,
+            workspace_id: None,
             workspace_cwd: None,
             title: "Director".to_owned(),
             driver: AgentDriverKind::Agy,
@@ -553,12 +598,15 @@ mod tests {
             transcript_path: None,
             cols: 120,
             rows: 36,
+            watched_by_subdirector: false,
+            watched_by_director: false,
         };
         let mut sds = Vec::new();
         upsert_subdirector_history(
             &mut sds,
             PersistedTabRecord {
                 role: TabRole::Subdirector,
+                workspace_id: Some("ws_afm".to_owned()),
                 workspace_cwd: Some("C:/work/afm".to_owned()),
                 title: "Sub-director".to_owned(),
                 driver: AgentDriverKind::Claude,
@@ -568,6 +616,8 @@ mod tests {
                 transcript_path: None,
                 cols: 120,
                 rows: 36,
+                watched_by_subdirector: false,
+                watched_by_director: false,
             },
             |p| p.to_string_lossy().to_ascii_lowercase(),
         );
@@ -575,6 +625,7 @@ mod tests {
             &mut sds,
             PersistedTabRecord {
                 role: TabRole::Subdirector,
+                workspace_id: Some("ws_afm".to_owned()),
                 workspace_cwd: Some("C:/work/afm".to_owned()),
                 title: "Sub-director".to_owned(),
                 driver: AgentDriverKind::Claude,
@@ -584,6 +635,8 @@ mod tests {
                 transcript_path: None,
                 cols: 120,
                 rows: 36,
+                watched_by_subdirector: false,
+                watched_by_director: false,
             },
             |p| p.to_string_lossy().to_ascii_lowercase(),
         );
@@ -596,6 +649,7 @@ mod tests {
                 &mut recent,
                 PersistedTabRecord {
                     role: TabRole::Session,
+                    workspace_id: Some("ws_afm".to_owned()),
                     workspace_cwd: Some("C:/work/afm".to_owned()),
                     title: format!("tab-{i}"),
                     driver: AgentDriverKind::Claude,
@@ -605,6 +659,8 @@ mod tests {
                     transcript_path: None,
                     cols: 120,
                     rows: 36,
+                    watched_by_subdirector: false,
+                    watched_by_director: false,
                 },
             );
         }
@@ -622,7 +678,7 @@ mod tests {
         let loaded = load_persisted_sessions(&dir);
         assert_eq!(find_last_director(&loaded), Some(&dir_rec));
         assert_eq!(
-            find_last_subdirector(&loaded, "c:/work/afm", |p| p
+            find_last_subdirector(&loaded, Some("ws_afm"), "c:/work/afm", |p| p
                 .to_string_lossy()
                 .to_ascii_lowercase())
             .and_then(|r| r.cli_session_id.as_deref()),

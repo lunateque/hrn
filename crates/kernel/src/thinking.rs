@@ -122,14 +122,21 @@ pub struct ThinkingBudgets {
     /// built-in ladder.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_budgets: BTreeMap<ThinkingLevel, u32>,
+    /// Whether the model supports provider-native adaptive thinking (e.g. Anthropic
+    /// `thinking: { type: "adaptive" }`) so `ThinkingLevel::Auto` passes straight through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive: bool,
 }
 
 impl ThinkingBudgets {
     /// The concrete level `requested` resolves to for this model: the requested one clamped
-    /// into the supported ladder (nearest supported level), and `auto` replaced by the model's
-    /// `default_level` (else `medium`).
+    /// into the supported ladder (nearest supported level), and `auto` preserved when native
+    /// `adaptive` is enabled or replaced by the model's `default_level` (else `medium`).
     #[must_use]
     pub fn resolve(&self, requested: ThinkingLevel) -> ThinkingLevel {
+        if requested == ThinkingLevel::Auto && self.adaptive {
+            return ThinkingLevel::Auto;
+        }
         let level = match requested {
             ThinkingLevel::Auto => self.default_level.unwrap_or(ThinkingLevel::Medium),
             other => other,
@@ -190,8 +197,14 @@ mod tests {
             efforts: Some(vec![L::Low, L::Medium, L::High]),
             default_level: Some(L::Low),
             effort_budgets: BTreeMap::new(),
+            adaptive: false,
         };
         assert_eq!(table.resolve(L::Auto), L::Low);
+        let adaptive = ThinkingBudgets {
+            adaptive: true,
+            ..table.clone()
+        };
+        assert_eq!(adaptive.resolve(L::Auto), L::Auto);
         assert_eq!(
             table.resolve(L::Max),
             L::High,

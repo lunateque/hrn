@@ -678,9 +678,7 @@ fn apply_post_decision(label: &str, decision: Decision, output: &mut ToolOutput)
         }
         Decision::Proceed { context, .. } => {
             if let Some(text) = context.filter(|t| !t.trim().is_empty()) {
-                output.content.push_str("\n\n<hook-context>\n");
-                output.content.push_str(text.trim());
-                output.content.push_str("\n</hook-context>");
+                output.append_notice(&format!("<hook-context>\n{}\n</hook-context>", text.trim()));
             }
         }
     }

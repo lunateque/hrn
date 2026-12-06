@@ -842,7 +842,7 @@ fn draw_new_workspace_modal(
 }
 
 fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
-    let popup = centered_rect(area, 78, 25);
+    let popup = centered_rect(area, 78, 26);
     frame.render_widget(Clear, popup);
     let block = modal_block(
         " hrn Daemon · Shortcuts & Hierarchy ",
@@ -892,6 +892,10 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: &MuxPalette) {
         row(
             "Wheel / S-PgUp",
             "Scroll PTY app or local scrollback (End/Esc returns to live)",
+        ),
+        row(
+            "Shift+drag",
+            "Select and copy text while TUI mouse capture is active",
         ),
         Line::raw(""),
         section("NAVIGATION & MONITOR MODE"),

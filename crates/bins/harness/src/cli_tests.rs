@@ -743,3 +743,58 @@ fn acp_and_acp_worker_cli_flags_parse() {
     assert_eq!(wargs.model.as_deref(), Some("sonnet"));
     assert_eq!(wargs.append_system_prompt.as_deref(), Some("Use hrn sub"));
 }
+
+#[test]
+fn sub_show_alias_parses_to_result_subcommand() {
+    let parsed = Cli::try_parse_from(["hrn", "sub", "show", "sub_01", "--json"])
+        .expect("parse hrn sub show");
+    let Some(Command::Sub {
+        command: SubCommand::Result { id, json },
+    }) = parsed.command
+    else {
+        unreachable!("expected Command::Sub(SubCommand::Result)");
+    };
+    assert_eq!(id, "sub_01");
+    assert!(json);
+}
+
+#[test]
+fn sub_spawn_parses_worktree_checks_apply_and_scope_flags() {
+    let parsed = Cli::try_parse_from([
+        "hrn",
+        "sub",
+        "spawn",
+        "--role",
+        "implementer",
+        "--prompt",
+        "fix bug",
+        "--worktree",
+        "--check",
+        "cargo test -p hrn-kernel",
+        "--check",
+        "cargo clippy -p hrn-kernel",
+        "--apply",
+        "--allow-path",
+        "crates/kernel/**",
+        "--deny-path",
+        "crates/kernel/Cargo.toml",
+        "--max-steps",
+        "50",
+    ])
+    .expect("parse hrn sub spawn with checks and scope");
+    let Some(Command::Sub {
+        command: SubCommand::Spawn(args),
+    }) = parsed.command
+    else {
+        unreachable!("expected Command::Sub(SubCommand::Spawn)");
+    };
+    assert!(args.worktree);
+    assert!(args.apply);
+    assert_eq!(
+        args.checks,
+        vec!["cargo test -p hrn-kernel", "cargo clippy -p hrn-kernel"]
+    );
+    assert_eq!(args.allowed_paths, vec!["crates/kernel/**"]);
+    assert_eq!(args.denied_paths, vec!["crates/kernel/Cargo.toml"]);
+    assert_eq!(args.max_steps, Some(50));
+}

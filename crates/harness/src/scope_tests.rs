@@ -305,3 +305,79 @@ fn lsp_format_enforces_scope_while_read_only_lsp_continues() {
     );
     assert!(matches!(fmt_denied, HookVerdict::ShortCircuit(out) if out.is_error));
 }
+
+#[test]
+fn path_scope_strips_arbitrary_check_and_delegation_re_registers_pinned_check() {
+    use crate::registry::ToolRegistry;
+    use crate::runtime::{AgentRuntime, HarnessConfig};
+    use crate::subagent::DelegationSpec;
+    use crate::testutil::{MemFs, MemStore, ScriptedLlm};
+    use hrn_kernel::{Tool, ToolEffect, ToolSpec};
+
+    struct StubTool(&'static str, ToolEffect);
+    impl Tool for StubTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: self.0.into(),
+                parameters: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            }
+        }
+        fn effect(&self) -> ToolEffect {
+            self.1
+        }
+        fn execute(
+            &self,
+            _ctx: &hrn_kernel::ToolContext,
+            _args: Value,
+        ) -> hrn_kernel::BoxFuture<hrn_kernel::Result<ToolOutput>> {
+            Box::pin(async { Ok(ToolOutput::ok("ok")) })
+        }
+    }
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(StubTool("read", ToolEffect::ReadOnly)));
+    reg.register(Arc::new(StubTool("edit", ToolEffect::Mutating)));
+    reg.register(Arc::new(StubTool("bash", ToolEffect::Mutating)));
+    reg.register(Arc::new(StubTool("eval", ToolEffect::Mutating)));
+    reg.register(Arc::new(StubTool("check", ToolEffect::Mutating)));
+
+    let rt = AgentRuntime::new(
+        Arc::new(ScriptedLlm::default()),
+        Arc::new(MemStore::default()),
+        reg,
+        Arc::new(MemFs::default()),
+        HarnessConfig::default(),
+    );
+    let scope = ScopePolicy {
+        allowed_paths: vec!["src/**".into()],
+        ..ScopePolicy::default()
+    };
+
+    // Plain path-scoped runtime strips bash, eval, AND arbitrary check.
+    let scoped = scope.apply_to_runtime(&rt, PathBuf::from("/repo"));
+    assert!(scoped.tools().get("read").is_some());
+    assert!(scoped.tools().get("edit").is_some());
+    assert!(scoped.tools().get("bash").is_none());
+    assert!(scoped.tools().get("eval").is_none());
+    assert!(scoped.tools().get("check").is_none());
+
+    // DelegationSpec with pinned checks re-registers zero-arg `check` AFTER filtering.
+    let profile = crate::profiles::default_subagent_profiles()
+        .into_values()
+        .find(|p| p.name == "task")
+        .expect("task profile");
+    let spec = DelegationSpec::for_delegation(
+        profile,
+        "fix bug".into(),
+        None,
+        scope,
+        false,
+        None,
+        vec!["cargo test -p hrn-kernel".into()],
+    );
+    let child = spec.build_child_runtime(&rt, Path::new("/repo"), 0, false, false);
+    assert!(child.tools().get("bash").is_none());
+    let pinned = child.tools().get("check").expect("pinned check registered");
+    assert_eq!(pinned.spec().parameters["properties"], json!({}));
+}

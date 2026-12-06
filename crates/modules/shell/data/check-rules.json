@@ -1,0 +1,59 @@
+{
+  "max_output_bytes": 8192,
+  "tail_lines": 60,
+  "profiles": [
+    {
+      "name": "cargo",
+      "command_patterns": ["cargo test", "cargo nextest", "cargo check", "cargo clippy", "cargo build", "cargo xtask"],
+      "keep_contains": [
+        "error[",
+        "error:",
+        "FAILED",
+        "test result:",
+        "panicked at",
+        "assertion",
+        "---- ",
+        "warning:",
+        " --> ",
+        "failures:",
+        "could not compile"
+      ],
+      "noise_prefixes": [
+        "   Compiling ",
+        "    Checking ",
+        "    Finished ",
+        "     Running ",
+        "   Doc-tests ",
+        "   Fresh ",
+        "   Downloading ",
+        "   Downloaded "
+      ],
+      "noise_suffixes": ["... ok"],
+      "summary_contains": ["test result:", "xtask check: ok", "Finished "]
+    },
+    {
+      "name": "pytest",
+      "command_patterns": ["pytest", "py.test"],
+      "keep_contains": ["FAILED", "ERROR", "E   ", "AssertionError", "short test summary", "=== FAILURES ==="],
+      "noise_prefixes": ["platform ", "cachedir:", "rootdir:", "collected "],
+      "noise_suffixes": [" PASSED"],
+      "summary_contains": [" passed", " failed", " error"]
+    },
+    {
+      "name": "js-test",
+      "command_patterns": ["npm test", "pnpm test", "yarn test", "vitest", "jest", "bun test", "tsc", "eslint"],
+      "keep_contains": ["FAIL", "Error:", "error TS", "AssertionError", "Expected:", "Received:", "Tests:", "Test Files"],
+      "noise_prefixes": [" PASS ", " ✓ ", "  ✓ "],
+      "noise_suffixes": [],
+      "summary_contains": ["Tests:", "Test Files", "passed"]
+    },
+    {
+      "name": "go-test",
+      "command_patterns": ["go test", "go vet", "go build"],
+      "keep_contains": ["--- FAIL:", "FAIL\t", "panic:", ".go:"],
+      "noise_prefixes": ["=== RUN ", "--- PASS:", "ok  \t"],
+      "noise_suffixes": [],
+      "summary_contains": ["ok  \t", "FAIL\t"]
+    }
+  ]
+}

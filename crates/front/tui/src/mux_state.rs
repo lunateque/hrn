@@ -2872,6 +2872,8 @@ mod tests {
             tier,
             status: SubagentStatus::Completed,
             worktree_path: None,
+            patch_path: None,
+            branch: None,
             prompt_preview: "scan".to_owned(),
             summary: Some("ok".to_owned()),
             artifact_path: None,

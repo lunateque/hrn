@@ -53,6 +53,7 @@ fn request(thinking: ThinkingLevel) -> LlmRequest {
         temperature: None,
         max_tokens: None,
         session_id: Some("ses_1".into()),
+        turn_id: None,
         service_tier: None,
     }
 }

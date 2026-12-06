@@ -13,7 +13,8 @@ use hrn_kernel::serde_json::{self, Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// What the shell line asked for.
-pub(crate) enum Invocation {
+#[derive(Debug)]
+pub enum Invocation {
     /// Run the tool with these arguments.
     Call(Value),
     /// `--help`: print the usage page instead.
@@ -143,7 +144,7 @@ fn merge(args: &mut Map<String, Value>, raw: &Value) -> Result<(), String> {
 
 /// Parse `argv` against the tool's `schema`. `files[argv position]` carries the text read for a
 /// `-` or `@FILE` token. `Err` is a usage error: the shell sees exit `2`.
-pub(crate) fn parse(
+pub fn parse(
     schema: &Value,
     words: &[String],
     files: &BTreeMap<usize, String>,
@@ -174,7 +175,7 @@ pub(crate) fn parse(
                     continue;
                 }
                 _ if word.starts_with("--no-") => {
-                    let name = word[5..].replace('-', "_");
+                    let name = word.get(5..).unwrap_or_default().replace('-', "_");
                     if node_at(schema, &name).is_none() {
                         return Err(format!("unknown flag `--{name}` (see `--help`)"));
                     }
@@ -183,7 +184,7 @@ pub(crate) fn parse(
                     continue;
                 }
                 _ if word.starts_with("--") => {
-                    let body = &word[2..];
+                    let body = word.get(2..).unwrap_or_default();
                     let (flag, inline) = body
                         .split_once('=')
                         .map_or((body, None), |(name, value)| (name, Some(value)));
@@ -242,7 +243,8 @@ pub(crate) fn parse(
 }
 
 /// The `--help` page, written from the tool summary and the schema.
-pub(crate) fn help(name: &str, summary: &str, schema: &Value) -> String {
+#[must_use]
+pub fn help(name: &str, summary: &str, schema: &Value) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     if !summary.is_empty() {

@@ -20,6 +20,7 @@ fn request(messages: Vec<Msg>) -> LlmRequest {
         temperature: Some(0.2),
         max_tokens: Some(100),
         session_id: Some("ses_1".into()),
+        turn_id: None,
         service_tier: None,
     }
 }
@@ -180,4 +181,63 @@ async fn rate_limit_reply_uses_the_exhausted_window_reset() {
         err.to_string(),
         "provider error: ChatGPT rate limit exceeded. Try again in ~2 min."
     );
+}
+
+#[tokio::test]
+async fn codex_echoes_turn_state_header_within_same_session_and_turn() {
+    let file = login_file("turn-state");
+    let sse_body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+    );
+    let ok_reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-codex-turn-state: ts-token-42\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+        sse_body.len()
+    );
+    let (base, seen) = serve(3, move |_, _| ok_reply.clone()).await;
+
+    let call = |turn_id: &str| {
+        let base = base.clone();
+        let file = file.clone();
+        let turn_id = turn_id.to_owned();
+        async move {
+            let http = HttpClient::new().expect("http");
+            let oauth = OAuthManager::default();
+            let kind = Subscription::Chatgpt;
+            let cred = oauth.subscription(&http, kind, &file).await.expect("login");
+            let mut auth = SubscriptionAuth::new(&http, &oauth, kind, &file, cred);
+            let prov = ProviderEntry {
+                kind: ProviderKind::OpenaiResponses,
+                base_url: Some(base),
+                auth_mode: AuthMode::Chatgpt,
+                token_file: Some(file.to_string_lossy().into_owned()),
+                ..ProviderEntry::default()
+            };
+            let mut req = request(vec![Msg::system("sys"), Msg::user("hi")]);
+            req.session_id = Some("ses_turn_state_test".into());
+            req.turn_id = Some(turn_id);
+            let sink = VecSink::default();
+            stream(
+                &mut auth,
+                &prov,
+                "gpt-5-codex",
+                &req,
+                &CancelFlag::new(),
+                &sink,
+            )
+            .await
+            .expect("ok")
+        }
+    };
+
+    let _ = call("turn_a").await;
+    let _ = call("turn_a").await;
+    let _ = call("turn_b").await;
+
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(header(&seen[0], "x-codex-turn-state"), None);
+    assert_eq!(header(&seen[1], "x-codex-turn-state"), Some("ts-token-42"));
+    assert_eq!(header(&seen[2], "x-codex-turn-state"), None);
 }

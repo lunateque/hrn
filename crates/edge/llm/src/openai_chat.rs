@@ -310,7 +310,10 @@ fn encode_msg(
                 out.push(json!({"role": "system", "content": msg.content}));
             }
         }
-        Role::User => out.push(encode_user_msg(&msg.content, &msg.images)),
+        Role::User => {
+            let text = crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
+            out.push(encode_user_msg(&text, &msg.images));
+        }
         Role::Assistant => {
             if msg.tool_calls.is_empty() {
                 if msg.content.is_empty() {
@@ -354,7 +357,8 @@ fn encode_msg(
             if id.is_empty() {
                 return Err(fatal("tool result message without tool_call_id"));
             }
-            out.push(json!({"role": "tool", "tool_call_id": id, "content": msg.content}));
+            let content = crate::common::content_with_notice(&msg.content, msg.notice.as_deref());
+            out.push(json!({"role": "tool", "tool_call_id": id, "content": content.as_ref()}));
             if !msg.images.is_empty() {
                 let tool = msg.tool_name.as_deref().unwrap_or("tool");
                 let caption = format!("[attached image from {tool}]");

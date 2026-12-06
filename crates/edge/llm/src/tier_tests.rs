@@ -16,6 +16,7 @@ fn req_with_tier(service_tier: Option<Tier>) -> LlmRequest {
         temperature: None,
         max_tokens: None,
         session_id: Some("ses_1".into()),
+        turn_id: None,
         service_tier,
     }
 }

@@ -282,6 +282,7 @@ impl PostEditRepair {
             temperature: Some(0.0),
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let resp = llm.stream_chat(&req, cancel, &NullSink).await?;

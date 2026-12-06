@@ -23,7 +23,6 @@ use std::sync::Arc;
 /// Prepared per-turn context threaded into [`AgentRuntime::drive_steps`].
 pub(crate) struct TurnContext {
     pub(crate) base_system: String,
-    pub(crate) notices: String,
     pub(crate) policy: CompactionPolicy,
     pub(crate) hooks: Vec<Arc<dyn HarnessHook>>,
     pub(crate) st: TurnState,
@@ -31,11 +30,13 @@ pub(crate) struct TurnContext {
 
 impl AgentRuntime {
     /// Discover rules, seed todos, activate session tools, evaluate magic keywords, and build the
-    /// hook chain for one turn (fresh or restored).
+    /// hook chain for one turn (fresh or restored). When `queue_notices` is `Some`, magic-keyword
+    /// notices are queued into the session notice channel for `open_turn` to attach.
     pub(crate) async fn prepare_turn_context(
         &self,
         meta: &SessionMeta,
         prompt: &str,
+        queue_notices: Option<&SessionControl>,
         io: &TurnIo,
     ) -> Result<TurnContext> {
         let cwd = Path::new(&meta.cwd).to_path_buf();
@@ -56,19 +57,22 @@ impl AgentRuntime {
         // Hidden tools the session's state activates (omp's HIDDEN_TOOLS): think everywhere,
         // goal while a goal is live, yield inside subagent sessions.
         st.activated.extend(self.hidden_names(meta));
-        // Magic keywords (embedded data): a forced level, notices for the system prompt.
+        // Magic keywords (embedded data): a forced level and out-of-band notices on the user turn.
         let keywords = {
             let tools = self.tools_for_mode(meta.permission_mode, &st.activated);
             self.keyword_effects(prompt, meta.thinking, &tools)?
         };
         st.pinned_thinking = keywords.level.or(keywords.auto_override);
-        let notices = keywords.notices.join("\n\n");
+        if let Some(control) = queue_notices {
+            for notice in &keywords.notices {
+                control.push_notice(notice);
+            }
+        }
         let mut policy = self.policy_for(meta.model.as_deref());
         policy.fixed_overhead_tokens = self.context_overhead(&base_system, &st.activated);
         let hooks = self.turn_hooks(book);
         Ok(TurnContext {
             base_system,
-            notices,
             policy,
             hooks,
             st,
@@ -79,6 +83,7 @@ impl AgentRuntime {
     async fn build_step_request(
         &self,
         meta: &mut SessionMeta,
+        turn_id: &str,
         prompt: &str,
         ctx: &mut TurnContext,
         io: &TurnIo,
@@ -86,8 +91,8 @@ impl AgentRuntime {
         let projected = self
             .project_with_compaction(meta, &mut ctx.policy, &mut ctx.st, io)
             .await?;
-        let system = Self::turn_system(&ctx.base_system, &ctx.notices, meta);
-        let thinking = self.resolve_thinking(meta, prompt, &mut ctx.st).await?;
+        let system = Self::turn_system(&ctx.base_system, meta);
+        let thinking = self.resolve_thinking(meta, prompt, &mut ctx.st);
         let mut messages = Vec::with_capacity(projected.messages.len() + 1);
         messages.push(Msg::system(system_for_mode(&system, meta.permission_mode)));
         messages.extend(projected.messages);
@@ -101,8 +106,9 @@ impl AgentRuntime {
             thinking,
             thinking_budgets: None,
             temperature: None,
-            max_tokens: None,
+            max_tokens: ctx.st.max_tokens_override,
             session_id: Some(meta.id.clone()),
+            turn_id: Some(turn_id.to_owned()),
             service_tier: if self.config.subagent {
                 self.config.subagent_tier
             } else {
@@ -127,11 +133,16 @@ impl AgentRuntime {
                 return Err(HrnError::Cancelled);
             }
             if self.config.max_steps != 0 && ctx.st.steps >= self.config.max_steps {
-                return Err(HrnError::MaxSteps(self.config.max_steps));
+                return self
+                    .wrap_up_on_max_steps(meta, turn_id, prompt, ctx, control, io)
+                    .await;
             }
             self.apply_control(meta, turn_id, control, io).await?;
 
-            let request = self.build_step_request(meta, prompt, ctx, io).await?;
+            let request = self
+                .build_step_request(meta, turn_id, prompt, ctx, io)
+                .await?;
+            let prev_steps = ctx.st.steps;
             let mut response = match self.call_llm(turn_id, &request, io, &mut ctx.st).await {
                 Ok(resp) => resp,
                 Err(err) if self.llm.is_context_overflow(&err) => {
@@ -142,7 +153,17 @@ impl AgentRuntime {
                 }
                 Err(err) => return Err(err),
             };
+            if let Some(notice) =
+                crate::goal::step_budget_notice(prev_steps, ctx.st.steps, self.config.max_steps)
+            {
+                control.push_notice(&notice);
+            }
             self.account_goal(meta, response.usage, control, io).await?;
+            if response.finish_reason == FinishReason::ContextWindow
+                && self.recover_from_overflow(meta, ctx, io).await?
+            {
+                continue;
+            }
             self.try_recover_inline_edits(meta, ctx, &mut response);
 
             let has_calls = !response.tool_calls.is_empty();
@@ -162,15 +183,7 @@ impl AgentRuntime {
             }
             ctx.st.nudged_empty = false;
 
-            let mut assistant = Msg::assistant_tool_calls(
-                response.content.clone(),
-                (!response.reasoning.is_empty()).then(|| response.reasoning.clone()),
-                response.tool_calls.clone(),
-            );
-            assistant
-                .thinking_blocks
-                .clone_from(&response.thinking_blocks);
-            self.append_message(meta, turn_id, assistant)?;
+            self.append_assistant_response(meta, turn_id, &response)?;
 
             if !has_calls {
                 if response.finish_reason == FinishReason::Length
@@ -209,14 +222,41 @@ impl AgentRuntime {
             if truncated {
                 let _ = self.recover_from_length_stop(meta, ctx, io).await?;
             }
-            // Apply any background `/handoff` draft that finished while the tool batch ran.
-            if let Some(draft) = control.take_pending_handoff()
-                && self.commit_handoff(&draft, &io.events).await?
-                && let Some(fresh) = self.store.get_session(&meta.id)?
-            {
-                *meta = fresh;
-            }
+            self.apply_pending_handoff(meta, control, io).await?;
         }
+    }
+
+    fn append_assistant_response(
+        &self,
+        meta: &mut SessionMeta,
+        turn_id: &str,
+        response: &LlmResponse,
+    ) -> Result {
+        let mut assistant = Msg::assistant_tool_calls(
+            response.content.clone(),
+            (!response.reasoning.is_empty()).then(|| response.reasoning.clone()),
+            response.tool_calls.clone(),
+        );
+        assistant
+            .thinking_blocks
+            .clone_from(&response.thinking_blocks);
+        self.append_message(meta, turn_id, assistant)?;
+        Ok(())
+    }
+
+    async fn apply_pending_handoff(
+        &self,
+        meta: &mut SessionMeta,
+        control: &SessionControl,
+        io: &TurnIo,
+    ) -> Result {
+        if let Some(draft) = control.take_pending_handoff()
+            && self.commit_handoff(&draft, &io.events).await?
+            && let Some(fresh) = self.store.get_session(&meta.id)?
+        {
+            *meta = fresh;
+        }
+        Ok(())
     }
 
     /// Execute (or refuse, when truncated) `calls`, persist every result, record newly activated
@@ -287,7 +327,7 @@ impl AgentRuntime {
             .filter(|out| !out.is_error)
             .filter_map(|out| out.session_effect.take())
             .collect();
-        self.append_tool_results(meta, turn_id, calls, outputs)?;
+        self.append_tool_results(meta, turn_id, calls, outputs, step.control)?;
         if !fresh.is_empty() {
             self.append_payload(
                 meta,
@@ -325,5 +365,97 @@ impl AgentRuntime {
             ctx.st.recovery.set_recovered_inline();
             response.tool_calls = recovered;
         }
+    }
+
+    /// Run one final wrap-up call when `max_steps` is reached instead of aborting with a hard
+    /// error. Keeps `request.tools` intact so provider caches stay hot and Anthropic/Gemini
+    /// accept prior tool blocks, attaches a wrap-up notice, ignores any further tool calls, and
+    /// falls back to accumulated text or a compact DAG digest if empty.
+    async fn wrap_up_on_max_steps(
+        &self,
+        meta: &mut SessionMeta,
+        turn_id: &str,
+        prompt: &str,
+        ctx: &mut TurnContext,
+        control: &SessionControl,
+        io: &TurnIo,
+    ) -> Result<DrivenTurn> {
+        let max_steps = self.config.max_steps;
+        let wrap_notice = format!(
+            "[budget] Step budget reached ({}/{max_steps}). Do NOT call any more tools. \
+             Provide a concise final summary of your findings so far, concrete evidence or file \
+             paths gathered, and any remaining gaps or next steps.",
+            ctx.st.steps
+        );
+        let mut request = self
+            .build_step_request(meta, turn_id, prompt, ctx, io)
+            .await?;
+        if let Some(last) = request
+            .messages
+            .last_mut()
+            .filter(|m| matches!(m.role, hrn_kernel::Role::Tool | hrn_kernel::Role::User))
+        {
+            last.append_notice(&wrap_notice);
+        } else {
+            request.messages.push(Msg::user(wrap_notice));
+        }
+        let mut resp = match self.call_llm(turn_id, &request, io, &mut ctx.st).await {
+            Ok(resp) => {
+                self.account_goal(meta, resp.usage, control, io).await?;
+                resp
+            }
+            Err(HrnError::Cancelled) => return Err(HrnError::Cancelled),
+            Err(_) => LlmResponse {
+                model_used: ctx.st.model.clone(),
+                fallback_from: None,
+                content: String::new(),
+                reasoning: String::new(),
+                thinking_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                finish_reason: FinishReason::Stop,
+            },
+        };
+        resp.tool_calls.clear();
+        if resp.content.trim().is_empty() {
+            resp.content = self.fallback_step_budget_summary(meta, turn_id, max_steps, &ctx.st);
+        }
+        let mut assistant = Msg::assistant_tool_calls(
+            resp.content.clone(),
+            (!resp.reasoning.is_empty()).then(|| resp.reasoning.clone()),
+            Vec::new(),
+        );
+        assistant.thinking_blocks.clone_from(&resp.thinking_blocks);
+        self.append_message(meta, turn_id, assistant)?;
+        self.end_turn(meta, turn_id, resp, ctx, control, io).await
+    }
+
+    fn fallback_step_budget_summary(
+        &self,
+        meta: &SessionMeta,
+        turn_id: &str,
+        max_steps: usize,
+        st: &TurnState,
+    ) -> String {
+        if !st.final_text.trim().is_empty() {
+            return format!(
+                "[step budget reached ({max_steps}/{max_steps}) - partial summary]\n\n{}",
+                st.final_text.trim()
+            );
+        }
+        if let Ok(branch) = self.load_head_branch(meta)
+            && let Some(digest) = crate::advisor::build_turn_digest(
+                &branch,
+                turn_id,
+                "(step budget reached before final reply)",
+            )
+        {
+            return format!(
+                "[step budget reached ({max_steps}/{max_steps}) - partial activity summary]\n\n{digest}"
+            );
+        }
+        format!(
+            "[step budget reached ({max_steps}/{max_steps}); no assistant summary was produced]"
+        )
     }
 }

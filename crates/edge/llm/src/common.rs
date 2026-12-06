@@ -91,6 +91,19 @@ pub(crate) fn synthetic_call_id() -> String {
     )
 }
 
+/// Join canonical message `content` with its optional out-of-band `notice` for wire protocols
+/// that expect a single string field (leaving `Msg.content` untouched in IR).
+pub(crate) fn content_with_notice<'a>(
+    content: &'a str,
+    notice: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match notice.map(str::trim).filter(|n| !n.is_empty()) {
+        None => std::borrow::Cow::Borrowed(content),
+        Some(n) if content.is_empty() => std::borrow::Cow::Owned(n.to_owned()),
+        Some(n) => std::borrow::Cow::Owned(format!("{content}\n\n{n}")),
+    }
+}
+
 /// One tool call being assembled from stream deltas.
 #[derive(Default, Debug)]
 pub(crate) struct PartialCall {

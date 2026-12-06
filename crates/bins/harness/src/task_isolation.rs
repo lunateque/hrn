@@ -515,4 +515,185 @@ mod tests {
             "committed branch hrn/task/worker-clean must be preserved after worktree cleanup"
         );
     }
+
+    struct FixedCheckTool {
+        pass: bool,
+    }
+
+    impl hrn_kernel::Tool for FixedCheckTool {
+        fn spec(&self) -> hrn_kernel::ToolSpec {
+            hrn_kernel::ToolSpec {
+                name: "check".into(),
+                description: "stub check".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn execute(
+            &self,
+            _ctx: &hrn_kernel::ToolContext,
+            args: serde_json::Value,
+        ) -> hrn_kernel::BoxFuture<hrn_kernel::Result<hrn_kernel::ToolOutput>> {
+            let pass = self.pass;
+            Box::pin(async move {
+                if pass {
+                    Ok(hrn_kernel::ToolOutput::ok(format!("PASS: {args}")))
+                } else {
+                    Ok(hrn_kernel::ToolOutput::err(format!("FAIL: {args}")))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn red_check_blocks_apply_and_commit_while_preserving_patch_and_branch() {
+        let repo = init_repo("red-check");
+        let data = TempDir::new("red-check-artifacts");
+        let artifacts = Arc::new(ArtifactStore::new(data.0.clone()));
+        let isolator: Arc<dyn WorktreeIsolator> =
+            Arc::new(GitWorktreeIsolator::new(Some(Arc::clone(&artifacts))));
+
+        let mut tools = hrn_harness::ToolRegistry::new();
+        tools.register(Arc::new(FixedCheckTool { pass: false }));
+        let store = Arc::new(
+            hrn_edge_store::SqliteStore::open_in_memory().expect("in-memory sqlite store"),
+        );
+        let llm = Arc::new(ScriptedLlm(std::sync::Mutex::new(
+            std::collections::VecDeque::new(),
+        )));
+        let rt = hrn_harness::AgentRuntime::new(
+            llm,
+            store,
+            tools,
+            Arc::new(hrn_edge_tools::StdWorkspaceFs),
+            hrn_harness::HarnessConfig::default(),
+        )
+        .with_isolator(Arc::clone(&isolator));
+
+        let wt = isolator
+            .prepare(&repo.0, "worker-red")
+            .await
+            .expect("prepare");
+        std::fs::write(wt.path.join("a.txt"), "unverified edit\n").expect("edit wt");
+        let iso = hrn_harness::JobIsolation {
+            isolator: Arc::clone(&isolator),
+            worktree: wt.clone(),
+            allowed_paths: Vec::new(),
+            denied_paths: Vec::new(),
+            config: TaskIsolationConfig {
+                enabled: true,
+                merge: "branch".into(),
+                apply: true,
+            },
+            checks: vec!["cargo test -p hrn-kernel".into()],
+        };
+        let finalized = hrn_harness::finalize_delegation_isolation(
+            &rt,
+            "root-red",
+            "worker-red",
+            &iso,
+            true,
+            Some(Arc::clone(&artifacts)),
+            &hrn_kernel::CancelFlag::new(),
+        )
+        .await;
+        isolator.cleanup(&wt).await.expect("cleanup");
+
+        assert!(!finalized.checks_passed, "red check must fail verification");
+        let outcome = finalized.outcome.expect("outcome");
+        assert!(!outcome.applied, "red check must cancel parent patch apply");
+        assert!(
+            outcome.branch.is_none(),
+            "red check must cancel branch commit"
+        );
+        assert!(
+            outcome.patch_path.as_ref().is_some_and(|p| p.is_file()),
+            "patch must still be preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "hello\n",
+            "parent working tree must stay untouched"
+        );
+        assert!(
+            finalized.notes.iter().any(|n| n.contains("FAIL:")),
+            "check output must appear in notes: {:?}",
+            finalized.notes
+        );
+        let branch_ref = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/hrn/task/worker-red"])
+            .current_dir(&repo.0)
+            .status()
+            .expect("git rev-parse");
+        assert!(
+            branch_ref.success(),
+            "branch ref hrn/task/worker-red must remain preserved after cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_check_tool_reports_unavailable_and_blocks_apply() {
+        let repo = init_repo("no-check-tool");
+        let data = TempDir::new("no-check-artifacts");
+        let artifacts = Arc::new(ArtifactStore::new(data.0.clone()));
+        let isolator: Arc<dyn WorktreeIsolator> =
+            Arc::new(GitWorktreeIsolator::new(Some(Arc::clone(&artifacts))));
+
+        let store = Arc::new(
+            hrn_edge_store::SqliteStore::open_in_memory().expect("in-memory sqlite store"),
+        );
+        let llm = Arc::new(ScriptedLlm(std::sync::Mutex::new(
+            std::collections::VecDeque::new(),
+        )));
+        let rt = hrn_harness::AgentRuntime::new(
+            llm,
+            store,
+            hrn_harness::ToolRegistry::new(),
+            Arc::new(hrn_edge_tools::StdWorkspaceFs),
+            hrn_harness::HarnessConfig::default(),
+        )
+        .with_isolator(Arc::clone(&isolator));
+
+        let wt = isolator
+            .prepare(&repo.0, "worker-noshell")
+            .await
+            .expect("prepare");
+        std::fs::write(wt.path.join("a.txt"), "edit without shell\n").expect("edit wt");
+        let iso = hrn_harness::JobIsolation {
+            isolator: Arc::clone(&isolator),
+            worktree: wt.clone(),
+            allowed_paths: Vec::new(),
+            denied_paths: Vec::new(),
+            config: TaskIsolationConfig {
+                enabled: true,
+                merge: "branch".into(),
+                apply: true,
+            },
+            checks: vec!["cargo test".into()],
+        };
+        let finalized = hrn_harness::finalize_delegation_isolation(
+            &rt,
+            "root-noshell",
+            "worker-noshell",
+            &iso,
+            true,
+            Some(Arc::clone(&artifacts)),
+            &hrn_kernel::CancelFlag::new(),
+        )
+        .await;
+        isolator.cleanup(&wt).await.expect("cleanup");
+
+        assert!(!finalized.checks_passed);
+        assert!(
+            finalized
+                .notes
+                .iter()
+                .any(|n| n.contains("check unavailable")),
+            "expected check unavailable note: {:?}",
+            finalized.notes
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "hello\n"
+        );
+    }
 }

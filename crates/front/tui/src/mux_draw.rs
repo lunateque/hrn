@@ -1541,6 +1541,7 @@ const FOOTER_ATTACHED_PAIRS: &[(&str, &str)] = &[
     ("^B a", "session"),
     ("^B R", "restart"),
     ("F12", "nav"),
+    ("S-drag", "copy"),
     ("^B d", "detach"),
 ];
 

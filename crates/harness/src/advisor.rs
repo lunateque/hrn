@@ -134,6 +134,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: Some(self.config.advisor.max_tokens),
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
 
@@ -435,21 +436,25 @@ mod tests {
         );
         let reqs = llm.requests.lock().expect("reqs");
         assert_eq!(reqs.len(), 4);
-        // The advisor note left the system string: it arrives as a `[system]` user message at
-        // the turn boundary, after the (unchanged) system prompt.
+        // Advisor note rides in `Msg.notice` on the turn's user msg; system and content stay pure.
         assert!(
             !reqs[2].messages[0]
                 .content
                 .contains("[Advisor review of previous turn]")
         );
-        let advisor_msg = reqs[2]
+        assert!(
+            !reqs[2]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[system] [Advisor review"))
+        );
+        let user_msg = reqs[2]
             .messages
             .iter()
-            .find(|m| {
-                m.content
-                    .contains("[system] [Advisor review of previous turn]")
-            })
-            .expect("the note rides as a user-role [system] message");
-        assert!(advisor_msg.content.contains("Check empty input handling."));
+            .find(|m| m.role == Role::User && m.content == "add edge test")
+            .expect("turn 2 user prompt stays intact");
+        let notice = user_msg.notice.as_deref().expect("advisor note on notice");
+        assert!(notice.contains("[Advisor review of previous turn]"));
+        assert!(notice.contains("Check empty input handling."));
     }
 }

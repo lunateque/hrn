@@ -273,6 +273,9 @@ impl RoleAgentConfigDto {
 /// Persisted workspace definition stored under `[[mux.workspaces]]` in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedWorkspaceDto {
+    /// Stable persisted workspace identifier (e.g. `ws_ecosystem` or legacy `ws_2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Optional explicit workspace name (defaults to directory basename).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -407,7 +410,7 @@ impl Default for MuxConfigDto {
 /// Top-level Herdr-style workspace grouping project terminals and AI agent tabs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDto {
-    /// Stable workspace identifier (`ws_1`, `ws_2`, ...).
+    /// Stable workspace identifier (e.g. `ws_ecosystem` or legacy `ws_1`).
     pub id: String,
     /// Numeric display index (`1..`).
     pub index: usize,
@@ -688,6 +691,12 @@ pub struct SubagentPaneDto {
     /// Isolated git worktree directory if spawned with `worktree = true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Saved patch artifact path in `ArtifactStore` when worktree changes were captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
+    /// Git branch carrying preserved/committed worktree changes (e.g. `hrn/task/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Start timestamp in Unix milliseconds.
     pub started_at_ms: u64,
     /// Completion timestamp in Unix milliseconds, if finished.
@@ -953,7 +962,7 @@ pub struct HookIngestBody {
 }
 
 /// Request body for `POST /v1/tabs/{tab_id}/sub/spawn`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SubSpawnRequest {
     /// Subagent role profile (`scout`, `implementer`, `reviewer`, `codex`, `claude`, `agy`, ...).
     pub role: String,
@@ -971,10 +980,31 @@ pub struct SubSpawnRequest {
     /// Optional explicit read-only override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Caller-pinned verification commands executed in the worktree before apply/commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// Optional override for applying captured worktree patch back into the parent repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<bool>,
+    /// Allowed workspace-relative path globs/prefixes for file mutations (forces worktree).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_paths: Vec<String>,
+    /// Denied workspace-relative path globs/prefixes for file mutations (forces worktree).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<String>,
+    /// Explicit tool allowlist for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    /// Explicit tool denylist for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Optional step budget override for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
 }
 
 /// Single entry inside a [`SubBatchRequest`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SubBatchItem {
     /// Subagent role profile.
     pub role: String,
@@ -992,6 +1022,27 @@ pub struct SubBatchItem {
     /// Optional explicit read-only override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Caller-pinned verification commands executed in the worktree before apply/commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// Optional override for applying captured worktree patch back into the parent repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<bool>,
+    /// Allowed workspace-relative path globs/prefixes for file mutations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_paths: Vec<String>,
+    /// Denied workspace-relative path globs/prefixes for file mutations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<String>,
+    /// Explicit tool allowlist for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    /// Explicit tool denylist for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Optional step budget override for Tier A leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
 }
 
 /// Request body for `POST /v1/tabs/{tab_id}/sub/batch`.

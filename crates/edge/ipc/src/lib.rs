@@ -19,6 +19,7 @@ pub mod relay;
 pub mod relay_ws;
 pub mod remote;
 pub mod server;
+pub mod tool_cli;
 
 pub use auth::{
     HostIdentity, RunFile, ct_eq, ensure_host_identity, generate_token, read_run_file,

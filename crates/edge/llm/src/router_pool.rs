@@ -417,6 +417,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             session_id: Some("ses_pool".into()),
+            turn_id: None,
             service_tier: None,
         };
         let sink = VecSink::default();

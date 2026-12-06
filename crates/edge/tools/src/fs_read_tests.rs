@@ -93,3 +93,34 @@ fn read_without_hashline_anchors_drops_tag_and_colon_prefix() {
     assert!(out.contains("1|alpha\n2|beta"), "{out}");
     assert!(!out.contains("[f.txt#"), "{out}");
 }
+
+#[test]
+fn read_key_carries_content_tag_for_cache_safe_dedup() {
+    let dir = TempDir::new("read-key-tag");
+    dir.write("f.txt", "alpha\nbeta\n");
+    let tag1 = crate::hashline::tag_of("alpha\nbeta\n");
+    let out1 = read_sync(
+        &FileReadTracker::new(),
+        &test_ctx(dir.path().to_path_buf()),
+        "f.txt",
+    )
+    .unwrap();
+    let key1 = out1.read_key.expect("read_key present");
+    assert!(
+        key1.ends_with(&format!(":1-2#{tag1}")),
+        "expected :1-2#{tag1}, got {key1}"
+    );
+
+    dir.write("f.txt", "alpha\ngamma\n");
+    let tag2 = crate::hashline::tag_of("alpha\ngamma\n");
+    assert_ne!(tag1, tag2);
+    let out2 = read_sync(
+        &FileReadTracker::new(),
+        &test_ctx(dir.path().to_path_buf()),
+        "f.txt",
+    )
+    .unwrap();
+    let key2 = out2.read_key.expect("read_key present");
+    assert!(key2.ends_with(&format!(":1-2#{tag2}")), "got {key2}");
+    assert_ne!(key1, key2);
+}

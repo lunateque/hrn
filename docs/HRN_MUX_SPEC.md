@@ -1,14 +1,14 @@
-# Architecture Spec: `hrn-mux` — Dual-Channel ConPTY Multiplexer & Scoped Subagent Trees
+# Architecture Spec: `hrn-mux` - Dual-Channel ConPTY Multiplexer & Scoped Subagent Trees
 
-> **Empirical foundation:** All Windows ConPTY protocol timings, launch flags, hook contracts, memory measurements, and teardown guarantees in this spec were verified across **34 live Windows 11 ConPTY benchmark runs** (`portable-pty 0.9` + `vt100 0.15` + Win32 Job Objects) covering `claude v2.1.332`, `codex v0.152.1`, `agy v1.5.18`, and `hrn v0.1.0`.
+> **Empirical foundation:** All Windows ConPTY protocol timings, launch flags, hook contracts, memory measurements, and teardown guarantees in this spec were verified across **34 live Windows 11 ConPTY benchmark runs** (`portable-pty 0.9` + `vt100` screen buffer, currently `vt100 0.18` in `Cargo.toml`, + Win32 Job Objects) covering `claude v2.1.332`, `codex v0.152.1`, `agy v1.5.18`, and `hrn v0.1.0`.
 
 ---
 
 ## 1. Core Principles & Boundaries
 
-1. **Native CLIs for subscriptions, `hrn NativeLoop` for local/API workloads:**
-   - Subscription-backed coding agents (`claude`, `codex`, `agy`) always run through their official interactive CLIs — zero OAuth spoofing, full vendor prompt-cache preservation, full native UX.
-   - High-volume local gateways (`local-aigw`) and API-key workloads run inside `hrn NativeLoop` (`crates/harness`) at ~25–30 MB RAM and zero PTY overhead.
+1. **Native CLIs for subscriptions in `hrn-mux`, `hrn NativeLoop` for local/API workloads:**
+   - In `hrn-mux`, subscription-backed coding agents (`claude`, `codex`, `agy`) run through their official interactive CLIs inside live ConPTY panes, preserving vendor prompt-cache fidelity and native UX.
+   - High-volume local gateways (`local-aigw`) and API-key workloads run inside `hrn NativeLoop` (`crates/harness`) at ~25-30 MB RAM and zero PTY overhead.
 2. **Dual-Channel ConPTY (Live Interactive PTY + Structured Side-Channel):**
    - **Channel 1 (Raw PTY):** Live interactive terminal via `portable-pty` + headless `vt100` screen buffer, attachable from local `hrn` TUI or browser/mobile `xterm.js` over WebSocket. No headless black boxes, no ANSI screen scraping.
    - **Channel 2 (Structured Control):** Native CLI hooks POSTing JSON to a loopback HTTP sink + read-only JSONL/SQLite transcript tailers for busy/idle state, turn completion, mobile chat cards, and subagent result delivery.
@@ -17,8 +17,8 @@
    - **L2 Workspace Sub-directors:** Per-workspace orchestrators strictly scoped to one workspace (`HRN_WORKSPACE_ID` + `HRN_WS_TOKEN`) — cannot see or dispatch to sibling workspaces.
    - **L1 Project Sessions (Horizontal Wall):** Each top-level tab is an isolated workspace session (`HRN_TAB_ID` + `HRN_TAB_TOKEN`, isolated Win32 Job Object, private artifacts directory). Sibling tabs cannot observe or address one another.
    - **L0 Flat Leaf Subagents (`depth = 1`):** Every tab can fan out its own private tree of subagents across any configured runtime/model (`local-aigw`, API, `codex`, `claude`, `agy`) strictly scoped to that tab. Subagents are always leaves (`main → leaf`) with `HRN_SUB_LEAF=1`, stripped spawn tokens, and disabled recursion tools.
-4. **CLI-First Subagent Interface (Zero MCP Sprawl):**
-   - Subagent fan-out uses a single `hrn sub` CLI (`batch`, `spawn`, `wait`, `result`) injected via `PATH` + a compact rule snippet (with an optional single unified `hrn_task` MCP bridge only if empirically needed).
+4. **CLI-First Subagent & Tool Surface (Zero MCP Sprawl):**
+   - Subagent fan-out uses a single `hrn sub` CLI (`batch`, `spawn`, `wait`, `result` / `show`) injected via `PATH` + a compact role prompt, and external CLI tabs invoke `hrn`'s read-only tools plus `check` via the per-tab loopback `hrn tool` bridge (`HRN_TOOL_SOCK`).
 5. **Workspace Safety Invariants:**
    - Strictly adheres to workspace lints (`unsafe_code = "forbid"`, no `unwrap`/`expect`/`panic` in production paths) — uses safe `win32job` wrappers matching [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs).
 
@@ -26,19 +26,19 @@
 
 ## 2. Workload Profile & Memory / CPU Economics
 
-Observed multi-agent coding workloads exhibit three structural properties:
-- **Subagent fan-out dominates request volume:** ~67% of all requests are high-volume local/cheap subagents (`scout`, research, lint/test helpers); subscription CLIs carry deep main-session reasoning and high-cache (~98%) heavy tasks.
-- **Single-tool-call turn habit:** ~84% of tool-calling turns emit only a single tool call → motivates a single-invocation `hrn sub batch` interface so agents fan out 5–10 parallel subagents in one turn instead of N sequential round-trips.
-- **True concurrent independent main sessions** are modest (typically 1–5 active simultaneously, peaking around 8–9), while total concurrent processes including subagents reach 15–25.
+Multi-agent coding workflows exhibit three structural properties:
+- **Subagent fan-out drives request volume:** The majority of requests come from short, high-volume local/cheap subagents (`scout`, research, lint/test helpers), while subscription CLIs carry deep main-session reasoning with high prompt-cache reuse.
+- **Single-tool-call turn habit:** Models frequently emit one tool call per turn, motivating a single-invocation `hrn sub batch` interface so orchestrators fan out 5-10 parallel subagents in one turn instead of N sequential round-trips.
+- **True concurrent independent main sessions** are modest (typically 1-5 active simultaneously, peaking around 8-9), while total concurrent processes including subagents reach 15-25.
 
 ### Honest RAM & CPU Breakdown
 
-| Layer | Classic Setup (N Separate Terminal / IDE Windows) | `hrn-mux` (ConPTY + NativeLoop) | Real Saving |
+| Layer | Classic Setup (Separate Windows / Shells) | `hrn-mux` (ConPTY + NativeLoop) | Real Saving |
 |---|---|---|---|
-| **Terminal UI + shell per tab** | Windows Terminal / Electron + GPU surface + `pwsh.exe` (~80–250 MB per tab) | **1 shared UI** (`hrn` TUI or PWA) + headless `OpenConsole.exe` (**~12 MB**) + `vt100` grid (~1–2 MB) | **−70 to −235 MB / tab** + **0 GPU redraws** for background tabs |
-| **Codex npm wrapper chain** | `cmd.exe` + `node.exe` + `codex.exe` (~90–127 MB pre-MCP) | Direct native `codex.exe` (**~50 MB** pre-MCP, 1 process) | **−50 to −80 MB** + avoids npm update modal |
-| **Native CLI runtime itself** | `claude` ~250 MB / `codex+MCP` ~265 MB / `agy` ~275 MB | Same (~250–290 MB; full native fidelity preserved) | Neutral by design |
-| **High-volume local/API subagents** | Heavy standalone CLIs / external runtimes | In-daemon `hrn NativeLoop` (**~23–30 MB**, 0 PTY) | **~10× lighter** |
+| **Terminal UI + shell per tab** | Separate Electron/IDE windows (~80-250 MB/window) or per-tab `pwsh.exe` shells (~50-80 MB); note Windows Terminal shares one UI process across tabs | **1 shared UI** (`hrn` TUI or PWA) + headless `OpenConsole.exe` (**~12 MB**) + `vt100` grid (~1-2 MB) | Avoids per-window GPU/Electron overhead and background tab redraws |
+| **Codex npm wrapper chain** | `cmd.exe` + `node.exe` + `codex.exe` (~90-127 MB pre-MCP) | Direct native `codex.exe` (**~50 MB** pre-MCP, 1 process) | **-40 to -77 MB** + avoids npm update modal |
+| **Native CLI runtime itself** | `claude` ~250 MB / `codex+MCP` ~265 MB / `agy` ~275 MB | Same (~250-290 MB; full native fidelity preserved) | Neutral by design |
+| **High-volume local/API subagents** | Heavy standalone CLIs / external runtimes | In-daemon `hrn NativeLoop` (**~23-30 MB**, 0 PTY) | **~10x lighter** |
 
 At extreme load (20 simultaneous live ConPTY tabs + 20 active `local-aigw` NativeLoop subagents), total RAM is ~5.8 GB with near-zero GPU/UI overhead for unfocused tabs.
 
@@ -119,17 +119,17 @@ All role definitions live centrally in `hrn` subagent profiles ([`crates/harness
 
 All rules below were empirically measured on Windows 11 across 34 benchmark runs and are mandatory invariants for `hrn-mux`.
 
-### Master Benchmark Matrix (Windows 11, `portable-pty 0.9` + `vt100 0.15` + Win32 Job Objects)
+### Master Benchmark Matrix (Windows 11, `portable-pty 0.9` + `vt100` (`0.18` current) + Win32 Job Objects)
 
 | Metric | `claude` v2.1.332 | `codex` v0.152.1 (native `.exe`) | `agy` v1.5.18 | `hrn` v0.1.0 |
 |---|---:|---:|---:|---:|
 | **Startup (NO ConPTY probe reply)** | 3,498 ms | 4,094 ms | 5,298 ms | 3,386 ms |
-| **Startup (WITH DSR `6n` + DA1 `c` reply)** | **313 ms** *(1,269 ms warm)* | **768 ms** *(1.9–2.2 s w/ MCP)* | **2,280–2,583 ms** | **364 ms** |
-| **Steady / Peak Tree RAM (+ `OpenConsole`)** | 241–270 / 292 MB (+13 MB) | 50 MB *(pre-MCP)* → 255–274 / 473 MB (+12 MB) | 262–291 / 487 MB (+12 MB) | **23–29 / 33 MB** (+12 MB) |
-| **Bracketed Paste (`?2004h`)** | YES | YES | YES | **NO (bug in `term.rs`)** |
+| **Startup (WITH DSR `6n` + DA1 `c` reply)** | **313 ms** *(1,269 ms warm)* | **768 ms** *(1.9-2.2 s w/ MCP)* | **2,280-2,583 ms** | **364 ms** |
+| **Steady / Peak Tree RAM (+ `OpenConsole`)** | 241-270 / 292 MB (+13 MB) | 50 MB *(pre-MCP)* -> 255-274 / 473 MB (+12 MB) | 262-291 / 487 MB (+12 MB) | **23-29 / 33 MB** (+12 MB) |
+| **Bracketed Paste (`?2004h`)** | YES | YES | YES | **YES** *(fixed in Phase 0)* |
 | **Sync Output (`?2026h`)** | NO | YES | Conditional *(if host replies `?2026$p`)* | YES |
 | **Alt Screen (`?1049h`) / Win32 Input (`?9001h`)** | YES / YES | Modals only / YES | NO / YES | NO / YES |
-| **Multi-line Paste (`3 lines`)** | PASS (1 turn) | PASS *(requires 200 ms delay before `\r`)* | PASS (1 turn) | **FAIL (splits 3 turns)** |
+| **Multi-line Paste (`3 lines`)** | PASS (1 turn) | PASS *(requires 200 ms delay before `\r`)* | PASS (1 turn) | **PASS (1 turn)** *(fixed in Phase 0)* |
 | **Native Hooks in ConPTY (lag vs screen)** | PASS (`-15..+10 ms`) | PASS *(shell = `pwsh.exe`)* | PASS (`+24 / +112 ms`) | PASS (`+16 ms`) |
 | **Live Transcript Flush at `Stop`** | PASS (`.jsonl` 227 KB) | PASS (`rollout-*.jsonl` + `state_5.sqlite`) | PASS (`transcript_full.jsonl` + WAL DB) | `event.final_text` in hook |
 | **OSC Status Titles / `BEL`** | `OSC 0` spinner / 0 BEL | `OSC 0` *(child `cmd.exe` leaks)* / 0 BEL | **NONE** / 0 BEL | `OSC 0` working/idle / 0 BEL |
@@ -157,9 +157,8 @@ If the PTY host does not respond while detached, `OpenConsole.exe` **stalls chil
   3. Write `\r` separately.
 - **`codex` (Turn 2+):** Once `SessionStart` delivers `session_id`, prefer native **`codex.exe queue --thread <UUID> --message <TEXT>`**. Verified empirically: populates `queue_1.sqlite` and the live interactive ConPTY `codex.exe` automatically dequeues and runs it within ~2 s (immune to TUI timing, works while busy or idle, multi-line safe).
 - **`hrn`:**
-  - **Bug identified in [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs#L27-L37):** `event::EnableBracketedPaste` is gated behind `#[cfg(not(windows))]`, so `hrn` never enables `?2004h` on Windows ConPTY and splits multi-line pastes into multiple turns (`\n` submits).
-  - **Fix (Phase 0):** Enable bracketed paste + `Event::Paste` handling on Windows in `hrn-tui`, and fix clean `Ctrl+C`×2 / `Ctrl+D` exit under ConPTY.
-  - **Adapter fallback (until fixed):** Replace internal `\n` with `\x1b\r` (`Alt+Enter`, verified to insert a literal newline without submitting), then send `\r`.
+  - Bracketed paste (`?2004h`) + `Event::Paste` handling on Windows shipped in Phase 0 ([`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs)), so multi-line pastes submit as a single turn identically to `claude` and `agy`.
+  - `\x1b\r` (`Alt+Enter`) also inserts a literal newline without submitting.
 
 ### Mandatory Rule 3: Native Hooks + Transcripts Only (Zero Reliance on OSC/BEL)
 OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks child `cmd.exe` titles; none emit `BEL`). All state transitions flow through a tiny `hrn hook-sink` subcommand posting JSON to `hrn-mux`'s loopback HTTP endpoint (10–25 ms latency):
@@ -184,8 +183,8 @@ OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks
 
 | Capability | Implemented Location | Summary |
 |---|---|---|
-| **PTY & Win32 Jobs** | [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | `PtyPane` (`portable-pty 0.9` + synchronous DSR `6n`/DA1 `c` responder + `vt100 0.16` screen state + per-tab `win32job::Job` lifecycle) |
-| **Mux Daemon, Drivers & IPC** | [`crates/bins/harness/src/mux/`](../crates/bins/harness/src/mux/) (`manager.rs`, `drivers.rs`, `hooks.rs`, `bootstrap.rs`, `config_store.rs`), [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs) | 4-tier token isolation (`Director` / `Sub-director` / `Session` / `Leaf`), refcounted hook merge/restore guards, loopback `/api/hooks/{tab_id}` + `/ws/pty/{pane_id}`, session caps & auto-prune |
+| **PTY & Win32 Jobs** | [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | `PtyPane` (`portable-pty 0.9` + synchronous DSR `6n`/DA1 `c` responder + `vt100 0.18` screen state + per-tab `win32job::Job` lifecycle) |
+| **Mux Daemon, Drivers & IPC** | [`crates/bins/harness/src/mux/`](../crates/bins/harness/src/mux/) (`manager.rs`, `drivers.rs`, `hooks.rs`, `bootstrap.rs`, `config_store.rs`, `tool_bridge.rs`), [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs) | 4-tier token isolation (`Director` / `Sub-director` / `Session` / `Leaf`), stable `ws_<slug>` workspace IDs, per-tab `hrn tool` loopback bridge (`HRN_TOOL_SOCK`), refcounted hook merge/restore guards, loopback `/api/hooks/{tab_id}` + `/ws/pty/{pane_id}`, session caps & auto-prune |
 | **Zero-Token Coordination** | [`crates/bins/harness/src/mux/notify.rs`](../crates/bins/harness/src/mux/notify.rs), [`crates/bins/harness/src/mux/bootstrap.rs`](../crates/bins/harness/src/mux/bootstrap.rs) | `hrn mux wait` (0 API tokens) and Director/Sub-director Wakeup Inbox with coalescing, debounce, human-takeover protection, subagent-aware turn hold, and hourly delivery caps |
 | **Session Persistence & Auto-Reconnect** | [`crates/bins/harness/src/mux/session_store.rs`](../crates/bins/harness/src/mux/session_store.rs), [`crates/bins/harness/src/mux/tui_client.rs`](../crates/bins/harness/src/mux/tui_client.rs) | Atomic `mux-sessions.json` persistence with validated per-driver native `--resume` on daemon boot and automatic `run.json` swap/reconnect in attached TUI clients |
 | **Native CLI Statuslines** | [`crates/bins/harness/src/mux/statusline.rs`](../crates/bins/harness/src/mux/statusline.rs), [`crates/bins/harness/src/mux/drivers.rs`](../crates/bins/harness/src/mux/drivers.rs) | Synchronous `hrn statusline --driver <auto\|claude\|agy>` Tokyo Night renderer + per-tab injection for `claude`, `codex`, and `agy` (respecting existing user configs and skipping leaf subagents) |

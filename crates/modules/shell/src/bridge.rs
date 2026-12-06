@@ -9,7 +9,7 @@
 //! a command of a finished call, or of a shell where the session offers no tool calling, runs the
 //! real `read`/`grep` instead.
 
-use crate::tool_cli::{self, Invocation};
+use hrn_edge_ipc::tool_cli::{self, Invocation};
 use hrn_edge_ipc::{BridgeServer, Reply, ToolBridge};
 use hrn_kernel::serde_json::Value;
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result, ToolContext, ToolOutput};
@@ -349,6 +349,25 @@ async fn answer(line: &Value, cancel: CancelFlag) -> Reply {
                 .collect()
         })
         .unwrap_or_default();
+    if name.is_empty() {
+        let mut out = String::from("usage: hrn tool <tool> [arguments]\n\nAvailable tools:\n");
+        for tool in caller.tool_names() {
+            if tool == "bash" {
+                continue;
+            }
+            let summary = caller
+                .spec(&tool)
+                .map(|s| s.description.lines().next().unwrap_or_default().to_owned())
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {tool:<20} {summary}");
+        }
+        out.push_str("\nRun `hrn tool <tool> --help` for flags.\n");
+        return Reply {
+            code: 0,
+            stdout: out.into_bytes(),
+            stderr: Vec::new(),
+        };
+    }
     if name == "bash" {
         return Reply::err(
             2,

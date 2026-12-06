@@ -508,6 +508,17 @@ impl LlmProvider for LlmRouter {
         crate::vision::supports_vision(&self.config, model)
     }
 
+    fn supports_adaptive_thinking(&self, model: Option<&str>) -> bool {
+        let Ok(alias) = crate::candidates::resolve_alias(&self.config, model) else {
+            return false;
+        };
+        self.config
+            .presets
+            .get(&alias)
+            .and_then(|preset| preset.thinking_budgets.as_ref())
+            .is_some_and(|budgets| budgets.adaptive)
+    }
+
     fn compact_remote<'a>(
         &'a self,
         model: Option<&'a str>,

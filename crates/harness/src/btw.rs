@@ -185,6 +185,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
 

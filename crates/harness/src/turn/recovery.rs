@@ -116,12 +116,46 @@ impl AgentRuntime {
 
     /// Recover when the model stops with `FinishReason::Length`. Returns `true` when recovery
     /// succeeded and `auto_continue` allows retrying/continuing the step.
+    ///
+    /// First tries one retry with a raised `max_tokens` cap when the prompt is not near the
+    /// context window edge (avoiding cache-busting compaction for ordinary output-cap hits);
+    /// only falls back to promotion / compaction when near the edge or after the cap retry.
     pub(super) async fn recover_from_length_stop(
         &self,
         meta: &mut SessionMeta,
         ctx: &mut TurnContext,
         io: &TurnIo,
     ) -> Result<bool> {
+        let next_max = ctx
+            .st
+            .max_tokens_override
+            .map_or(32_768, |cur| cur.saturating_mul(2))
+            .min(65_536);
+        let trigger = ctx.policy.trigger_tokens();
+        let window = ctx.policy.context_window_tokens;
+        let prompt_near_edge = (trigger > 0 && ctx.st.last_prompt_tokens >= trigger)
+            || (window > 0
+                && ctx
+                    .st
+                    .last_prompt_tokens
+                    .saturating_add(u64::from(next_max))
+                    > window);
+        if !ctx.st.recovery.length_max_tokens_retried() && !prompt_near_edge {
+            ctx.st.recovery.set_length_max_tokens_retried();
+            ctx.st.max_tokens_override = Some(next_max);
+            emit(
+                &io.events,
+                AgentEvent::StatusChanged {
+                    session_id: meta.id.clone(),
+                    status: AgentStatus::Working,
+                    message: Some(format!(
+                        "output limit hit; retrying with max_tokens={next_max}"
+                    )),
+                },
+            )
+            .await;
+            return Ok(true);
+        }
         if !ctx.policy.config.enabled || ctx.st.recovery.length_recovered() {
             return Ok(false);
         }
@@ -183,7 +217,10 @@ impl AgentRuntime {
         if !policy.config.enabled || st.recovery.gave_up() {
             return Ok(());
         }
-        let branch = self.load_head_branch(meta)?;
+        let mut branch = self.load_head_branch(meta)?;
+        if self.commit_projection_overlay(meta, &branch, policy)? {
+            branch = self.load_head_branch(meta)?;
+        }
         let projected = project_branch(&branch, policy);
         let trigger = policy.trigger_tokens();
         let effective_tokens = projected.estimated_tokens.max(st.last_prompt_tokens);

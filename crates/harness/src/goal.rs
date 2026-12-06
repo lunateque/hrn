@@ -103,6 +103,70 @@ pub fn budget_exhausted(goal: &Goal, now_ms: i64) -> bool {
     tokens_over || time_over
 }
 
+/// Highest budget mark in `marks` (descending, e.g. `[100, 80, 50]`) newly crossed between
+/// `before` and `after` against `budget`. Returns `None` when `budget == 0` or no mark crossed.
+#[must_use]
+pub fn crossed_threshold(before: u64, after: u64, budget: u64, marks: &[u8]) -> Option<u8> {
+    if budget == 0 || after <= before {
+        return None;
+    }
+    let pct_before = before.saturating_mul(100) / budget;
+    let pct_after = after.saturating_mul(100) / budget;
+    marks
+        .iter()
+        .copied()
+        .find(|&mark| pct_before < u64::from(mark) && pct_after >= u64::from(mark))
+}
+
+/// Edge-triggered notices when goal token or time usage crosses 50%, 80%, or 100%.
+#[must_use]
+pub fn budget_notices(prev_tokens: u64, prev_time: u64, goal: &Goal) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(budget) = goal.token_budget
+        && let Some(pct) = crossed_threshold(prev_tokens, goal.tokens_used, budget, &[100, 80, 50])
+    {
+        let remaining = goal.remaining_tokens().unwrap_or(0);
+        out.push(format!(
+            "[budget] Goal token usage reached {pct}% ({} / {budget} tokens; {remaining} remaining).",
+            goal.tokens_used
+        ));
+    }
+    if let Some(budget) = goal.time_budget_secs
+        && let Some(pct) =
+            crossed_threshold(prev_time, goal.time_used_seconds, budget, &[100, 80, 50])
+    {
+        let remaining = budget.saturating_sub(goal.time_used_seconds);
+        out.push(format!(
+            "[budget] Goal time usage reached {pct}% ({}s / {budget}s; {remaining}s remaining).",
+            goal.time_used_seconds
+        ));
+    }
+    out
+}
+
+/// Edge-triggered notice when turn step count crosses 50% or 80% of `max_steps` (only emitted
+/// when `max_steps >= 4` so tiny budgets are not spammed on step 1).
+#[must_use]
+pub fn step_budget_notice(prev_steps: usize, cur_steps: usize, max_steps: usize) -> Option<String> {
+    if max_steps < 4 {
+        return None;
+    }
+    let prev = u64::try_from(prev_steps).unwrap_or(u64::MAX);
+    let cur = u64::try_from(cur_steps).unwrap_or(u64::MAX);
+    let budget = u64::try_from(max_steps).unwrap_or(u64::MAX);
+    let pct = crossed_threshold(prev, cur, budget, &[80, 50])?;
+    let remaining = max_steps.saturating_sub(cur_steps);
+    if pct >= 80 {
+        Some(format!(
+            "[budget] Step budget at {pct}% ({cur_steps}/{max_steps} steps used; {remaining} remaining). Start wrapping up and synthesize your findings."
+        ))
+    } else {
+        Some(format!(
+            "[budget] Step budget at {pct}% ({cur_steps}/{max_steps} steps used; {remaining} remaining)."
+        ))
+    }
+}
+
 /// Apply one `goal` op to `goal` (omp's `GoalRuntime` state transitions, reduced to the
 /// session's stored goal). Returns `(output text, cleared)`, where `cleared` ends goal mode.
 pub fn apply_op(
@@ -344,5 +408,51 @@ mod tests {
         // complete reports usage and ends the loop.
         let (text, cleared) = apply_op(&mut goal, GoalOp::Complete, None, None, None, 500).unwrap();
         assert!(cleared && text.contains("Goal achieved"));
+    }
+
+    #[test]
+    fn active_prompt_is_static_across_budget_updates() {
+        let mut goal = None;
+        apply_op(
+            &mut goal,
+            GoalOp::Create,
+            Some("ship PR 2"),
+            Some(1000),
+            Some(600),
+            100,
+        )
+        .unwrap();
+        let g = goal.as_mut().unwrap();
+        let before = active_prompt(g);
+        g.tokens_used = 550;
+        g.time_used_seconds = 320;
+        let after = active_prompt(g);
+        assert_eq!(before, after, "active_prompt must be cache-stable");
+        assert!(before.contains("ship PR 2"));
+        assert!(!before.contains("550"));
+    }
+
+    #[test]
+    fn budget_and_step_notices_fire_only_on_threshold_edges() {
+        assert_eq!(crossed_threshold(0, 49, 100, &[100, 80, 50]), None);
+        assert_eq!(crossed_threshold(49, 50, 100, &[100, 80, 50]), Some(50));
+        assert_eq!(crossed_threshold(50, 79, 100, &[100, 80, 50]), None);
+        assert_eq!(crossed_threshold(79, 80, 100, &[100, 80, 50]), Some(80));
+        assert_eq!(crossed_threshold(40, 105, 100, &[100, 80, 50]), Some(100));
+        assert_eq!(crossed_threshold(100, 120, 100, &[100, 80, 50]), None);
+
+        assert!(step_budget_notice(0, 1, 3).is_none());
+        assert!(
+            step_budget_notice(4, 5, 10)
+                .expect("50% mark")
+                .contains("50%")
+        );
+        assert!(step_budget_notice(5, 6, 10).is_none());
+        assert!(
+            step_budget_notice(7, 8, 10)
+                .expect("80% mark")
+                .contains("Start wrapping up")
+        );
+        assert!(step_budget_notice(8, 9, 10).is_none());
     }
 }

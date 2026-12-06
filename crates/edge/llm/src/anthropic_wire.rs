@@ -63,8 +63,15 @@ pub(crate) fn encode_request_for_host(
     strip_temp: bool,
     direct_anthropic: bool,
 ) -> Result<Value> {
-    let budget =
-        thinking_budget_tokens(req, req.thinking).filter(|_| thinking_usable(req, model_id));
+    let usable = thinking_usable(req, model_id);
+    let adaptive = usable
+        && req.thinking == ThinkingLevel::Auto
+        && req.thinking_budgets.as_ref().is_some_and(|b| b.adaptive);
+    let budget = (!adaptive)
+        .then(|| thinking_budget_tokens(req, req.thinking))
+        .flatten()
+        .filter(|_| usable);
+    let with_thinking = adaptive || budget.is_some();
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
 
@@ -82,9 +89,15 @@ pub(crate) fn encode_request_for_host(
                 for img in &msg.images {
                     push_merged_user(&mut messages, encode_image_block(img));
                 }
+                if let Some(notice) = msg.notice.as_deref().filter(|n| !n.trim().is_empty()) {
+                    push_merged_user(
+                        &mut messages,
+                        json!({"type": "text", "text": notice.trim()}),
+                    );
+                }
             }
             Role::Assistant => {
-                if let Some(encoded) = encode_assistant(msg, model_id, budget.is_some()) {
+                if let Some(encoded) = encode_assistant(msg, model_id, with_thinking) {
                     messages.push(encoded);
                 }
             }
@@ -98,11 +111,15 @@ pub(crate) fn encode_request_for_host(
         .max_tokens
         .unwrap_or(16_384)
         .max(budget.map_or(0, |b| b.saturating_add(4096)));
+    let mut messages_val = Value::Array(messages);
+    if prompt_cache {
+        apply_rolling_message_breakpoints(&mut messages_val, None);
+    }
     let mut body = json!({
         "model": model_id,
         "max_tokens": max_tokens,
         "stream": true,
-        "messages": messages,
+        "messages": messages_val,
     });
     let Some(obj) = body.as_object_mut() else {
         return Err(fatal("request body is not an object"));
@@ -112,7 +129,9 @@ pub(crate) fn encode_request_for_host(
         obj.insert("system".into(), encode_system(&sys_parts, prompt_cache));
     }
 
-    if let Some(budget) = budget {
+    if adaptive {
+        obj.insert("thinking".into(), json!({"type": "adaptive"}));
+    } else if let Some(budget) = budget {
         obj.insert(
             "thinking".into(),
             json!({"type": "enabled", "budget_tokens": budget}),
@@ -150,32 +169,46 @@ pub(crate) fn encode_request_for_host(
     Ok(body)
 }
 
-/// Format the Anthropic `system` field, adding ephemeral cache breakpoints when `prompt_cache` is on.
+/// Format the Anthropic `system` field as a single block with one ephemeral breakpoint when
+/// `prompt_cache` is on (keeps total breakpoints at <= 4: last tool + system + 2 rolling msgs).
 fn encode_system(sys_parts: &[&str], prompt_cache: bool) -> Value {
     let joined = sys_parts.join("\n\n");
     if !prompt_cache {
         return json!(joined);
     }
-    let mut blocks: Vec<Value> = Vec::new();
-    let mut rest = joined.as_str();
-    if let Some(at) = rest.find("<project-context>") {
-        let (head, tail) = rest.split_at(at);
-        if !head.trim().is_empty() {
-            blocks.push(json!({
-                "type": "text",
-                "text": head.trim_end(),
-                "cache_control": {"type": "ephemeral"}
-            }));
+    json!([{
+        "type": "text",
+        "text": joined,
+        "cache_control": {"type": "ephemeral"}
+    }])
+}
+
+/// Put the two rolling prompt-cache breakpoints on the last non-thinking content block of each
+/// of the last two messages (Anthropic rejects `cache_control` on thinking blocks).
+pub(crate) fn apply_rolling_message_breakpoints(messages: &mut Value, ttl: Option<&str>) {
+    let Some(list) = messages.as_array_mut() else {
+        return;
+    };
+    let marker = match ttl {
+        Some(t) => json!({"type": "ephemeral", "ttl": t}),
+        None => json!({"type": "ephemeral"}),
+    };
+    for blocks in list
+        .iter_mut()
+        .rev()
+        .take(2)
+        .filter_map(|m| m.get_mut("content").and_then(Value::as_array_mut))
+    {
+        let cacheable = blocks.iter_mut().rev().find(|b| {
+            !matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
+        if let Some(obj) = cacheable.and_then(Value::as_object_mut) {
+            obj.insert("cache_control".into(), marker.clone());
         }
-        rest = tail;
     }
-    if !rest.trim().is_empty() {
-        blocks.push(json!({"type": "text", "text": rest}));
-    }
-    if let Some(last) = blocks.last_mut().and_then(Value::as_object_mut) {
-        last.insert("cache_control".into(), json!({"type": "ephemeral"}));
-    }
-    Value::Array(blocks)
 }
 
 /// Tool results and user text share one `user` message (the API requires strict alternation of
@@ -212,13 +245,21 @@ fn encode_tool_result(msg: &Msg) -> Result<Value> {
     } else {
         msg.content.as_str()
     };
-    let content = if msg.images.is_empty() {
+    let notice = msg
+        .notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let content = if msg.images.is_empty() && notice.is_none() {
         Value::String(text.to_owned())
     } else {
-        let mut parts = Vec::with_capacity(msg.images.len() + 1);
+        let mut parts = Vec::with_capacity(msg.images.len() + 1 + usize::from(notice.is_some()));
         parts.push(json!({"type": "text", "text": text}));
         for img in &msg.images {
             parts.push(encode_image_block(img));
+        }
+        if let Some(notice) = notice {
+            parts.push(json!({"type": "text", "text": notice}));
         }
         Value::Array(parts)
     };
@@ -280,6 +321,7 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         }
     }
@@ -448,6 +490,7 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let a = encode_request("claude-opus-5", &req(base.clone()), true, false).expect("a");
@@ -481,5 +524,97 @@ mod tests {
             Some("ephemeral"),
             "the marker rides the array end"
         );
+    }
+
+    fn count_cache_controls(v: &Value) -> usize {
+        match v {
+            Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count_cache_controls).sum::<usize>()
+            }
+            Value::Array(arr) => arr.iter().map(count_cache_controls).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn direct_api_caps_breakpoints_at_four_with_two_rolling_messages() {
+        let r = req(
+            vec![
+                Msg::system("head\n<project-context>\nWorkspace: /ws\n</project-context>"),
+                Msg::user("turn 1"),
+                tool_turn("claude-opus-5", true),
+                Msg::tool_result("toolu_1", "read", "file contents"),
+                Msg::assistant("summary 1"),
+                Msg::user("turn 2"),
+            ],
+            ThinkingLevel::High,
+        );
+        let body = encode_request("claude-opus-5", &r, true, false).expect("encode");
+        assert_eq!(
+            count_cache_controls(&body),
+            4,
+            "direct API must place exactly 4 breakpoints: tool + system + 2 rolling messages"
+        );
+        // System is a single block (head-split removed) so total never hits 5.
+        assert_eq!(body["system"].as_array().expect("system").len(), 1);
+        let msgs = body["messages"].as_array().expect("messages");
+        assert_eq!(msgs.len(), 5);
+        // Only the last two messages carry rolling cache_control; thinking blocks never do.
+        assert!(msgs[3]["content"][0]["cache_control"].is_object());
+        assert!(msgs[4]["content"][0]["cache_control"].is_object());
+        assert!(msgs[1]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn tool_and_user_notices_encode_inline_without_extra_user_turn() {
+        let mut user = Msg::user("run checks");
+        user.append_notice("[magic · ultrathink] think deeply");
+        let mut tool = Msg::tool_result("toolu_1", "read", "fn main() {}");
+        tool.append_notice("[budget] Step budget at 80% (8/10 steps used; 2 remaining).");
+        let r = req(
+            vec![user, tool_turn("claude-opus-5", true), tool],
+            ThinkingLevel::High,
+        );
+        let body = encode_request("claude-opus-5", &r, false, false).expect("encode");
+        let msgs = body["messages"].as_array().expect("messages");
+        assert_eq!(msgs.len(), 3, "no extra user turn created for notices");
+        let user_blocks = msgs[0]["content"].as_array().expect("user blocks");
+        assert_eq!(user_blocks.len(), 2);
+        assert_eq!(user_blocks[0]["text"], "run checks");
+        assert_eq!(user_blocks[1]["text"], "[magic · ultrathink] think deeply");
+
+        // Tool notice rides inside the tool_result content array (never as a trailing user block).
+        let tool_turn_blocks = msgs[2]["content"].as_array().expect("tool turn blocks");
+        assert_eq!(tool_turn_blocks.len(), 1);
+        assert_eq!(tool_turn_blocks[0]["type"], "tool_result");
+        let inner = tool_turn_blocks[0]["content"]
+            .as_array()
+            .expect("tool_result content array");
+        assert_eq!(inner.len(), 2);
+        assert_eq!(inner[0]["text"], "fn main() {}");
+        assert!(
+            inner[1]["text"]
+                .as_str()
+                .expect("notice text")
+                .contains("Step budget at 80%")
+        );
+    }
+
+    #[test]
+    fn adaptive_thinking_emits_adaptive_object_when_catalog_opted_in() {
+        let mut r = req(vec![Msg::user("hello")], ThinkingLevel::Auto);
+        r.thinking_budgets = Some(hrn_kernel::ThinkingBudgets {
+            adaptive: true,
+            ..hrn_kernel::ThinkingBudgets::default()
+        });
+        let body = encode_request("claude-opus-5", &r, false, false).expect("encode");
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert!(body.get("temperature").is_none());
+
+        // Without the catalog flag, Auto does not emit `type: adaptive`.
+        r.thinking_budgets = None;
+        let plain = encode_request("claude-opus-5", &r, false, false).expect("encode plain");
+        assert!(plain.get("thinking").is_none());
     }
 }

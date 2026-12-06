@@ -74,6 +74,7 @@ pub(crate) fn normalize_mux_config(mut cfg: MuxConfigDto) -> MuxConfigDto {
         }
         seen.push(key);
         cleaned.push(SavedWorkspaceDto {
+            id: clean_opt(ws.id),
             name: clean_opt(ws.name),
             cwd,
             subdirector_driver: ws.subdirector_driver,
@@ -151,6 +152,9 @@ fn build_role_table(role: &RoleAgentConfigDto) -> Table {
 
 fn build_workspace_table(ws: &SavedWorkspaceDto) -> Table {
     let mut tbl = Table::new();
+    if let Some(id) = ws.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tbl.insert("id", value(id));
+    }
     if let Some(name) = ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         tbl.insert("name", value(name));
     }
@@ -245,12 +249,14 @@ theme = \"titanium\"
             notify_sound: hrn_edge_ipc::NotifySound::default(),
             workspaces: vec![
                 SavedWorkspaceDto {
+                    id: Some("ws_api".to_owned()),
                     name: Some("api".to_owned()),
                     cwd: "C:/projects/api".to_owned(),
                     subdirector_driver: Some(AgentDriverKind::Claude),
                     subdirector_model: Some("sonnet".to_owned()),
                 },
                 SavedWorkspaceDto {
+                    id: None,
                     name: None,
                     cwd: "C:/projects/web".to_owned(),
                     subdirector_driver: None,
@@ -282,6 +288,10 @@ theme = \"titanium\"
         assert!(!parsed.mux.orchestrator_notify);
         assert_eq!(parsed.mux.notify_max_per_hour, 15);
         assert_eq!(parsed.mux.workspaces.len(), 2);
+        assert_eq!(
+            parsed.mux.workspaces.first().and_then(|w| w.id.as_deref()),
+            Some("ws_api")
+        );
         assert_eq!(
             parsed
                 .mux

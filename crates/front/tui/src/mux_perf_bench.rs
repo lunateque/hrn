@@ -144,6 +144,8 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
             summary: None,
             artifact_path: None,
             worktree_path: None,
+            patch_path: None,
+            branch: None,
             error: None,
             started_at_ms: 1_700_000_000_000,
             finished_at_ms: None,

@@ -173,10 +173,16 @@ fn promotion_precedes_compaction_and_keeps_roles() {
 
 #[test]
 fn length_stop_triggers_recovery() {
+    // First Length stop on a small prompt raises `max_tokens` without compacting; a second Length
+    // stop falls back to summary compaction and continues cleanly.
     let llm = CompactionTestLlm::new(
         vec![
             Ok(ok_resp(
                 "Halfway through the answer...",
+                FinishReason::Length,
+            )),
+            Ok(ok_resp(
+                "Still cut off after raised cap...",
                 FinishReason::Length,
             )),
             Ok(ok_resp("Summary of earlier turns.", FinishReason::Stop)),
@@ -223,7 +229,115 @@ fn length_stop_triggers_recovery() {
     ))
     .expect("length recovery ok");
     assert_eq!(res.final_text, "finished after length recovery");
-    assert_eq!(llm.requests.lock().expect("reqs").len(), 3);
+    let captured = llm.requests.lock().expect("reqs");
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0].max_tokens, None);
+    assert_eq!(
+        captured[1].max_tokens,
+        Some(32_768),
+        "first Length stop retries with raised max_tokens before compacting"
+    );
+    assert!(events.0.lock().expect("events").iter().any(|e| matches!(
+        e,
+        AgentEvent::Compacted { method, .. } if method == "summary"
+    )));
+}
+
+#[test]
+fn length_stop_retries_with_raised_max_tokens_without_compacting() {
+    let llm = CompactionTestLlm::new(
+        vec![
+            Ok(ok_resp("First half...", FinishReason::Length)),
+            Ok(ok_resp("Second half done.", FinishReason::Stop)),
+        ],
+        200_000,
+    );
+    let store = Arc::new(MemStore::default());
+    let rt = AgentRuntime::new(
+        Arc::clone(&llm) as _,
+        Arc::clone(&store) as _,
+        ToolRegistry::new(),
+        Arc::new(MemFs::default()),
+        HarnessConfig::default(),
+    );
+    let meta = rt
+        .create_session(
+            "length-raise",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    let events = Arc::new(VecEvents::default());
+    let res = block_on(rt.run_turn(
+        &meta.id,
+        "write long output",
+        &SessionControl::default(),
+        make_io(&events),
+    ))
+    .expect("retry ok");
+    assert_eq!(res.final_text, "Second half done.");
+    let captured = llm.requests.lock().expect("reqs");
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[1].max_tokens, Some(32_768));
+    assert!(
+        !events
+            .0
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "raising max_tokens must skip compaction when prompt is far from window edge"
+    );
+}
+
+#[test]
+fn context_window_finish_reason_routes_to_overflow_recovery() {
+    let llm = CompactionTestLlm::new(
+        vec![
+            Ok(ok_resp("", FinishReason::ContextWindow)),
+            Ok(ok_resp("Summary of older turns.", FinishReason::Stop)),
+            Ok(ok_resp("recovered cleanly", FinishReason::Stop)),
+        ],
+        200_000,
+    );
+    let store = Arc::new(MemStore::default());
+    let cfg = CompactionConfig {
+        auto_continue: true,
+        method_order: vec!["summary".into()],
+        ..CompactionConfig::default()
+    };
+    let rt = AgentRuntime::new(
+        Arc::clone(&llm) as _,
+        Arc::clone(&store) as _,
+        ToolRegistry::new(),
+        Arc::new(MemFs::default()),
+        HarnessConfig {
+            compaction: CompactionPolicy::from_config(cfg),
+            ..HarnessConfig::default()
+        },
+    );
+    let meta = rt
+        .create_session(
+            "ctx-win",
+            Path::new("/ws"),
+            None,
+            ThinkingLevel::Off,
+            PermissionMode::Yolo,
+        )
+        .expect("session");
+    seed_turns(&store, &meta.id, 4, 1_000);
+
+    let events = Arc::new(VecEvents::default());
+    let res = block_on(rt.run_turn(
+        &meta.id,
+        "continue",
+        &SessionControl::default(),
+        make_io(&events),
+    ))
+    .expect("context window recovery ok");
+    assert_eq!(res.final_text, "recovered cleanly");
     assert!(events.0.lock().expect("events").iter().any(|e| matches!(
         e,
         AgentEvent::Compacted { method, .. } if method == "summary"
@@ -476,4 +590,25 @@ fn custom_instructions_appended() {
         m.content
             .contains("preserve all migration IDs and schema notes")
     }));
+}
+
+#[test]
+fn prompt_bytes_counts_kimi_reasoning_and_discounts_redacted_blobs() {
+    use crate::compaction::prompt_bytes;
+    use hrn_kernel::{Msg, ThinkingBlock};
+
+    let mut kimi = Msg::assistant("answer");
+    kimi.reasoning = Some("x".repeat(400));
+    assert_eq!(prompt_bytes(&kimi), "answer".len() + 400);
+
+    let mut encrypted = Msg::assistant("answer");
+    encrypted.reasoning = Some("ignored when blocks present".into());
+    encrypted.thinking_blocks.push(ThinkingBlock {
+        model: "gpt-5.2-codex".into(),
+        text: "sum".into(),
+        signature: Some("s".repeat(1000)),
+        redacted: Some("r".repeat(400)),
+    });
+    // `content` + `text` + `redacted.len() / 4`; signature is not billed as prompt text.
+    assert_eq!(prompt_bytes(&encrypted), "answer".len() + "sum".len() + 100);
 }

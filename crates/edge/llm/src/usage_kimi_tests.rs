@@ -137,6 +137,7 @@ async fn kimi_code_headers() {
         temperature: None,
         max_tokens: None,
         session_id: Some("ses_kimi".into()),
+        turn_id: None,
         service_tier: None,
     };
     let http = HttpClient::new().expect("http");

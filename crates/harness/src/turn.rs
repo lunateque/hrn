@@ -68,6 +68,7 @@ impl RecoveryFlags {
     const JUST_RECOVERED: u8 = 1 << 4;
     const DEFERRED: u8 = 1 << 5;
     const RECOVERED_INLINE: u8 = 1 << 6;
+    const LENGTH_MAX_TOKENS_RETRIED: u8 = 1 << 7;
 
     pub(super) const fn gave_up(self) -> bool {
         self.0 & Self::GAVE_UP != 0
@@ -113,6 +114,12 @@ impl RecoveryFlags {
     pub(super) const fn set_recovered_inline(&mut self) {
         self.0 |= Self::RECOVERED_INLINE;
     }
+    pub(super) const fn length_max_tokens_retried(self) -> bool {
+        self.0 & Self::LENGTH_MAX_TOKENS_RETRIED != 0
+    }
+    pub(super) const fn set_length_max_tokens_retried(&mut self) {
+        self.0 |= Self::LENGTH_MAX_TOKENS_RETRIED;
+    }
 }
 
 /// Mutable state threaded through the steps of one turn.
@@ -126,6 +133,8 @@ pub(super) struct TurnState {
     pub(super) last_prompt_tokens: u64,
     /// Per-turn compaction, promotion, overflow, and length-stop recovery flags.
     pub(super) recovery: RecoveryFlags,
+    /// Raised `max_tokens` override applied after an output-limit `FinishReason::Length` stop.
+    pub(super) max_tokens_override: Option<u32>,
     /// Deferred tools activated on this session, in activation order.
     pub(super) activated: Vec<String>,
     /// A thinking level forced by a magic keyword for this turn only (chillax).
@@ -175,28 +184,20 @@ impl AgentRuntime {
             )
             .await;
         }
-        // Advisor notes are volatile: they reach the model as a `[system]` user message at the
-        // turn boundary instead of joining the cached system string.
-        let notes = control.drain_advisor_notes();
-        if let Some(body) = crate::advisor::format_pending_notes(&notes) {
-            self.append_message(meta, turn_id, Msg::user(format!("[system] {body}")))?;
-        }
         Ok(())
     }
 
-    /// The step's system prompt: the base, the magic-keyword notices, and the live
-    /// `goal_context` block (omp appends goal state to the system prompt each request).
-    fn turn_system(base: &str, notices: &str, meta: &SessionMeta) -> String {
-        let mut system = String::with_capacity(base.len() + notices.len() + 256);
+    /// The step's system prompt: the static base plus the static `goal_context` block when a goal
+    /// is active (all dynamic notices and budget alerts ride on `Msg.notice`, never `system`).
+    fn turn_system(base: &str, meta: &SessionMeta) -> String {
+        let Some(goal) = &meta.goal else {
+            return base.to_owned();
+        };
+        let active = crate::goal::active_prompt(goal);
+        let mut system = String::with_capacity(base.len() + active.len() + 1);
         system.push_str(base);
-        if !notices.is_empty() {
-            system.push_str("\n\n");
-            system.push_str(notices);
-        }
-        if let Some(goal) = &meta.goal {
-            system.push('\n');
-            system.push_str(&crate::goal::active_prompt(goal));
-        }
+        system.push('\n');
+        system.push_str(&active);
         system
     }
 
@@ -249,10 +250,12 @@ impl AgentRuntime {
         io: &TurnIo,
     ) -> Result<DrivenTurn> {
         let cwd = Path::new(&meta.cwd).to_path_buf();
-        let mut ctx = self.prepare_turn_context(meta, prompt, io).await?;
-        // Lifecycle events run before the prompt reaches the DAG; a hook's returned context is
-        // delivered to the model as messages around the prompt.
-        self.open_turn(meta, &cwd, prompt, images, turn_id, io)
+        let mut ctx = self
+            .prepare_turn_context(meta, prompt, Some(control), io)
+            .await?;
+        // Lifecycle events run before the prompt reaches the DAG; queued notices and hook context
+        // ride in `user_msg.notice` without mutating `content` or adding extra user turns.
+        self.open_turn(meta, &cwd, prompt, images, turn_id, control, io)
             .await?;
         self.drive_steps(meta, turn_id, prompt, &mut ctx, control, io)
             .await
@@ -306,9 +309,18 @@ impl AgentRuntime {
         st: &mut TurnState,
         io: &TurnIo,
     ) -> Result<ProjectedContext> {
-        let branch = self.load_head_branch(meta)?;
+        let mut branch = self.load_head_branch(meta)?;
+        let just_recovered = st.recovery.take_just_recovered();
+        if !just_recovered
+            && policy.config.enabled
+            && !st.recovery.gave_up()
+            && (st.steps == 0 || policy.config.mid_turn_enabled)
+            && self.commit_projection_overlay(meta, &branch, policy)?
+        {
+            branch = self.load_head_branch(meta)?;
+        }
         let projected = project_branch(&branch, policy);
-        if st.recovery.take_just_recovered() {
+        if just_recovered {
             return Ok(projected);
         }
         let trigger = policy.trigger_tokens();
@@ -411,6 +423,11 @@ impl AgentRuntime {
         };
         st.steps += 1;
         let started = self.clock.now_ms();
+        let prefix = request
+            .session_id
+            .as_deref()
+            .map(|sid| self.record_prefix_stability(sid, &request.messages))
+            .unwrap_or_default();
         let response = self.llm.stream_chat(request, &io.cancel, &sink).await?;
         let finished = self.clock.now_ms();
         let first = sink.first_chunk_ms.load(Ordering::Relaxed);
@@ -426,6 +443,7 @@ impl AgentRuntime {
                 finished,
                 &response,
                 first_token_ms,
+                prefix,
             );
         }
         emit(
@@ -466,14 +484,27 @@ impl AgentRuntime {
         turn_id: &str,
         calls: &[ToolCall],
         outputs: Vec<hrn_kernel::ToolOutput>,
+        control: &SessionControl,
     ) -> Result {
-        for (call, output) in calls.iter().zip(outputs) {
+        let count = calls.len().min(outputs.len());
+        let pending = if count > 0 {
+            control.drain_notices()
+        } else {
+            Vec::new()
+        };
+        for (idx, (call, output)) in calls.iter().zip(outputs).enumerate() {
             let mut msg = Msg::tool_result(call.id.clone(), call.name.clone(), output.content);
             msg.is_error = output.is_error;
+            msg.notice = output.notice;
             // A failed read must never supersede a successful one.
             msg.read_key = output.read_key.filter(|_| !output.is_error);
             if !output.is_error {
                 msg.images = output.images;
+            }
+            if idx + 1 == count {
+                for notice in &pending {
+                    msg.append_notice(notice);
+                }
             }
             self.append_payload(
                 meta,
@@ -497,6 +528,9 @@ pub(super) fn empty_response_error(
         )),
         FinishReason::Length => Some(provider_error(
             "the model hit its output limit before producing any text or tool call",
+        )),
+        FinishReason::ContextWindow => Some(provider_error(
+            "the model exceeded its context window before producing a reply",
         )),
         FinishReason::Error => Some(provider_error(
             "the provider terminated the response with an error",
@@ -658,7 +692,11 @@ impl AgentRuntime {
     }
 
     /// The turn's opening: lifecycle events first (`session_start`, `user_prompt`), then the
-    /// prompt message, then any context the hooks asked the model to see.
+    /// prompt message carrying any queued notices and hook context in `Msg.notice`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "turn opening threads session meta, cwd, prompt, images, turn_id, control, and io"
+    )]
     pub(crate) async fn open_turn(
         &self,
         meta: &mut SessionMeta,
@@ -666,19 +704,21 @@ impl AgentRuntime {
         prompt: &str,
         images: Vec<ImageAttachment>,
         turn_id: &str,
+        control: &SessionControl,
         io: &TurnIo,
     ) -> Result {
         let contexts = self.fire_turn_start_events(meta, cwd, prompt, io).await?;
-        self.append_message(meta, turn_id, Msg::user_with_images(prompt, images))?;
+        let mut user_msg = Msg::user_with_images(prompt, images);
+        for notice in control.drain_notices() {
+            user_msg.append_notice(&notice);
+        }
         for text in contexts {
             if !text.trim().is_empty() {
-                self.append_message(
-                    meta,
-                    turn_id,
-                    Msg::user(format!("<hook-context>\n{}\n</hook-context>", text.trim())),
-                )?;
+                user_msg
+                    .append_notice(&format!("<hook-context>\n{}\n</hook-context>", text.trim()));
             }
         }
+        self.append_message(meta, turn_id, user_msg)?;
         Ok(())
     }
 

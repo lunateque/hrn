@@ -1400,12 +1400,31 @@ use hrn_kernel::AgentEvent;
 use std::sync::atomic::AtomicBool;
 
 /// Active worktree isolation handle and policy for one isolated subagent job.
-pub(crate) struct JobIsolation {
+pub struct JobIsolation {
+    /// Concrete git worktree isolator wired into the runtime.
     pub isolator: Arc<dyn WorktreeIsolator>,
+    /// Prepared worktree directory, branch, and parent repo path.
     pub worktree: IsolatedWorktree,
+    /// Allowed workspace-relative path globs/prefixes for diff-scope verification.
     pub allowed_paths: Vec<String>,
+    /// Denied workspace-relative path globs/prefixes for diff-scope verification.
     pub denied_paths: Vec<String>,
+    /// Effective `[task.isolation]` settings (`merge`, `apply`).
     pub config: TaskIsolationConfig,
+    /// Caller-pinned verification commands executed before apply/commit.
+    pub checks: Vec<String>,
+}
+
+/// Outcome of finalizing an isolated delegation worktree (authoritative checks + diff scope +
+/// patch capture + optional branch commit / parent apply).
+#[derive(Clone, Debug, Default)]
+pub struct FinalizedIsolation {
+    /// Isolator outcome (`patch_path`, `branch`, `applied`, notes), or `None` if finalize errored.
+    pub outcome: Option<crate::isolation::IsolationOutcome>,
+    /// `true` when all pinned `checks` passed (or no checks were requested).
+    pub checks_passed: bool,
+    /// Human-readable summary lines for agent notes and artifacts.
+    pub notes: Vec<String>,
 }
 
 /// Everything an agent needs to run, prepared by `SubagentTool` or `AgentRegistry::revive`.
@@ -1576,6 +1595,10 @@ impl BudgetTracker {
             max_runtime_ms: self.max_runtime_ms,
         }
     }
+
+    pub(crate) fn cancel(&self) -> &CancelFlag {
+        &self.cancel
+    }
 }
 
 /// Run the job; the result is persisted to artifacts and delivered to the spawning session.
@@ -1637,7 +1660,15 @@ pub(crate) async fn run(job: Job) {
     .await;
 
     let isolation_notes = if let Some(iso) = isolation {
-        finalize_isolation(&guard, &record, iso, result.is_ok()).await
+        finalize_isolation(
+            &runtime,
+            &guard,
+            &record,
+            iso,
+            result.is_ok(),
+            tracker.cancel(),
+        )
+        .await
     } else {
         Vec::new()
     };
@@ -2019,40 +2050,153 @@ fn recover_json_from_text(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(body.get(..end)?.trim()).ok()
 }
 
+struct NullCheckSink;
+
+impl hrn_kernel::EventSink for NullCheckSink {
+    fn emit(&self, _event: AgentEvent) -> hrn_kernel::BoxFuture<bool> {
+        Box::pin(async { true })
+    }
+}
+
+fn build_check_context(
+    runtime: &AgentRuntime,
+    root_session_id: &str,
+    worktree_path: &std::path::Path,
+    cancel: &CancelFlag,
+) -> ToolContext {
+    ToolContext {
+        session_id: format!("check:{root_session_id}"),
+        turn_id: "finalize".to_owned(),
+        call_id: "finalize-check".to_owned(),
+        cwd: worktree_path.to_path_buf(),
+        permission_mode: hrn_kernel::PermissionMode::Yolo,
+        cancel: cancel.clone(),
+        events: Arc::new(NullCheckSink),
+        ask: None,
+        approval: None,
+        urls: Arc::clone(&runtime.urls),
+        root_session_id: root_session_id.to_owned(),
+        inbox: Arc::default(),
+        caller: None,
+        todos: Arc::clone(&runtime.todos),
+        yield_data: Arc::default(),
+        is_subagent: true,
+    }
+}
+
+/// Run authoritative pinned `checks` via the runtime's registered `check` tool (when configured),
+/// then run [`WorktreeIsolator::finalize`]. A failing or unavailable check cancels both parent
+/// patch apply and branch commit while keeping `<id>.patch`, the git branch ref, and diagnostic
+/// notes. Shared by `task`, `hrn-mux` Tier A/C leaves, and `hrn mcp serve`.
+pub async fn finalize_delegation_isolation(
+    runtime: &AgentRuntime,
+    root_session_id: &str,
+    agent_id: &str,
+    iso: &JobIsolation,
+    child_succeeded: bool,
+    artifacts: Option<Arc<ArtifactStore>>,
+    cancel: &CancelFlag,
+) -> FinalizedIsolation {
+    let mut notes = Vec::new();
+    let mut checks_passed = true;
+
+    if !iso.checks.is_empty() && child_succeeded {
+        match runtime.tools().get("check") {
+            None => {
+                checks_passed = false;
+                notes.push(
+                    "check unavailable: `check` tool is not registered in this runtime \
+                     (shell module not loaded)"
+                        .to_owned(),
+                );
+            }
+            Some(check_tool) => {
+                let ctx = build_check_context(runtime, root_session_id, &iso.worktree.path, cancel);
+                let args = serde_json::json!({ "commands": iso.checks });
+                match check_tool.execute(&ctx, args).await {
+                    Ok(out) => {
+                        if !out.content.trim().is_empty() {
+                            notes.push(format!("[check]\n{}", out.content.trim()));
+                        }
+                        if out.is_error {
+                            checks_passed = false;
+                            notes.push(
+                                "verification checks failed; cancelled patch apply and branch \
+                                 commit (patch and branch ref preserved)"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        checks_passed = false;
+                        notes.push(format!(
+                            "verification checks errored ({err}); cancelled patch apply and \
+                             branch commit (patch and branch ref preserved)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let req = IsolationFinalize {
+        root_session_id: root_session_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        allowed_paths: iso.allowed_paths.clone(),
+        denied_paths: iso.denied_paths.clone(),
+        config: iso.config.clone(),
+        child_succeeded: child_succeeded && checks_passed,
+        artifacts,
+    };
+    let outcome = match iso.isolator.finalize(&iso.worktree, req).await {
+        Ok(outcome) => {
+            if let Some(path) = &outcome.patch_path {
+                notes.push(format!("patch: {}", path.display()));
+            }
+            if let Some(branch) = &outcome.branch {
+                notes.push(format!("branch: {branch}"));
+            }
+            if outcome.applied {
+                notes.push("applied: true".to_owned());
+            }
+            notes.extend(outcome.notes.clone());
+            Some(outcome)
+        }
+        Err(err) => {
+            notes.push(format!("worktree isolation finalize failed: {err}"));
+            None
+        }
+    };
+    FinalizedIsolation {
+        outcome,
+        checks_passed,
+        notes,
+    }
+}
+
 pub(crate) async fn finalize_isolation(
+    runtime: &AgentRuntime,
     guard: &JobGuard,
     record: &AgentRecord,
     iso: JobIsolation,
     child_succeeded: bool,
+    cancel: &CancelFlag,
 ) -> Vec<String> {
     let artifacts = guard.registry().and_then(|r| r.artifacts());
-    let req = IsolationFinalize {
-        root_session_id: record.root.clone(),
-        agent_id: record.id.clone(),
-        allowed_paths: iso.allowed_paths,
-        denied_paths: iso.denied_paths,
-        config: iso.config,
+    let finalized = finalize_delegation_isolation(
+        runtime,
+        &record.root,
+        &record.id,
+        &iso,
         child_succeeded,
         artifacts,
-    };
-    let mut lines = match iso.isolator.finalize(&iso.worktree, req).await {
-        Ok(outcome) => {
-            record.set_isolation_result(outcome.patch_path.clone(), outcome.branch.clone());
-            let mut lines = Vec::new();
-            if let Some(path) = &outcome.patch_path {
-                lines.push(format!("patch: {}", path.display()));
-            }
-            if let Some(branch) = &outcome.branch {
-                lines.push(format!("branch: {branch}"));
-            }
-            if outcome.applied {
-                lines.push("applied: true".to_owned());
-            }
-            lines.extend(outcome.notes);
-            lines
-        }
-        Err(err) => vec![format!("worktree isolation finalize failed: {err}")],
-    };
+        cancel,
+    )
+    .await;
+    if let Some(ref outcome) = finalized.outcome {
+        record.set_isolation_result(outcome.patch_path.clone(), outcome.branch.clone());
+    }
+    let mut lines = finalized.notes;
     // Remove the temporary worktree checkout once the patch (and optional git branch) is captured.
     // Taking from `record` prevents racing with a concurrent `kill` that already took ownership;
     // `cleanup` only deletes the checkout directory and leaves any `hrn/task/<id>` branch intact.
@@ -2591,6 +2735,7 @@ impl AgentRegistry {
             snap_renderer: host.snap_renderer.clone(),
             speculative: Arc::clone(&host.speculative),
             title_revs: Arc::default(),
+            session_cache: Arc::default(),
         };
         // Avoid losing empty router if weak reference was not initialized.
         if Arc::strong_count(&rt.urls) == 0 {

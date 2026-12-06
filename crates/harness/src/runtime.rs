@@ -130,6 +130,78 @@ pub struct TurnResult {
     pub model: String,
 }
 
+/// Ephemeral per-session runtime cache (not persisted to SQLite): tracks per-message hashes
+/// of the previous LLM request for prefix-stability telemetry and monotonic `auto` thinking
+/// levels.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionCacheEntry {
+    pub(crate) last_msg_hashes: Vec<u64>,
+    pub(crate) auto_thinking: Option<hrn_kernel::ThinkingLevel>,
+}
+
+/// Thread-safe ephemeral session cache keyed by `session_id`.
+pub(crate) type SessionCache =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, SessionCacheEntry>>>;
+
+fn fnv_write(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+}
+
+fn hash_msg(msg: &hrn_kernel::Msg) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let role_tag: u8 = match msg.role {
+        hrn_kernel::Role::System => 1,
+        hrn_kernel::Role::User => 2,
+        hrn_kernel::Role::Assistant => 3,
+        hrn_kernel::Role::Tool => 4,
+    };
+    fnv_write(&mut h, &[role_tag, u8::from(msg.is_error)]);
+    fnv_write(&mut h, msg.content.as_bytes());
+    if let Some(notice) = &msg.notice {
+        fnv_write(&mut h, notice.as_bytes());
+    }
+    if let Some(id) = &msg.tool_call_id {
+        fnv_write(&mut h, id.as_bytes());
+    }
+    if let Some(name) = &msg.tool_name {
+        fnv_write(&mut h, name.as_bytes());
+    }
+    for call in &msg.tool_calls {
+        fnv_write(&mut h, call.id.as_bytes());
+        fnv_write(&mut h, call.name.as_bytes());
+        fnv_write(&mut h, call.arguments.as_bytes());
+        if let Some(sig) = &call.signature {
+            fnv_write(&mut h, sig.as_bytes());
+        }
+    }
+    if msg.thinking_blocks.is_empty() {
+        if let Some(r) = &msg.reasoning {
+            fnv_write(&mut h, r.as_bytes());
+        }
+    } else {
+        for block in &msg.thinking_blocks {
+            fnv_write(&mut h, block.model.as_bytes());
+            fnv_write(&mut h, block.text.as_bytes());
+            if let Some(sig) = &block.signature {
+                fnv_write(&mut h, sig.as_bytes());
+            }
+            if let Some(red) = &block.redacted {
+                fnv_write(&mut h, red.as_bytes());
+            }
+        }
+    }
+    for img in &msg.images {
+        fnv_write(&mut h, img.media_type.as_bytes());
+        fnv_write(&mut h, img.data_base64.as_bytes());
+    }
+    h
+}
+
 /// Core runtime coordinating LLM streaming, DAG persistence, compaction, and tool execution.
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -151,6 +223,7 @@ pub struct AgentRuntime {
     pub(crate) snap_renderer: Option<Arc<dyn hrn_kernel::SnapRenderer>>,
     pub(crate) speculative: crate::compaction::SpeculativeMap,
     pub(crate) title_revs: crate::runtime::TitleRevs,
+    pub(crate) session_cache: SessionCache,
 }
 
 pub(crate) struct NullSink;
@@ -193,7 +266,51 @@ impl AgentRuntime {
             snap_renderer: None,
             speculative: Arc::default(),
             title_revs: Arc::default(),
+            session_cache: Arc::default(),
         }
+    }
+
+    /// Compare `messages` against the previous LLM call's message hashes for `session_id`, store
+    /// the new hashes, and return `(prefix_stable, prefix_total)` for `/trace` cache telemetry.
+    pub(crate) fn record_prefix_stability(
+        &self,
+        session_id: &str,
+        messages: &[hrn_kernel::Msg],
+    ) -> crate::trace::PrefixStats {
+        let hashes: Vec<u64> = messages.iter().map(hash_msg).collect();
+        let total = hashes.len();
+        let mut cache = self
+            .session_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entry(session_id.to_owned()).or_default();
+        let stable = entry
+            .last_msg_hashes
+            .iter()
+            .zip(hashes.iter())
+            .take_while(|(prev, cur)| prev == cur)
+            .count();
+        entry.last_msg_hashes = hashes;
+        crate::trace::PrefixStats { stable, total }
+    }
+
+    /// Monotonic `auto` thinking hysteresis per session: effort only rises (`max(prev, candidate)`)
+    /// so subsequent turns never downgrade and bust the provider prompt cache.
+    pub(crate) fn raise_auto_thinking(
+        &self,
+        session_id: &str,
+        candidate: hrn_kernel::ThinkingLevel,
+    ) -> hrn_kernel::ThinkingLevel {
+        let mut cache = self
+            .session_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entry(session_id.to_owned()).or_default();
+        let next = entry
+            .auto_thinking
+            .map_or(candidate, |prev| prev.max(candidate));
+        entry.auto_thinking = Some(next);
+        next
     }
 
     /// Clone this runtime with a [`WorktreeIsolator`] backing `task` items that set `isolated: true`.
@@ -395,6 +512,65 @@ impl AgentRuntime {
     /// The registered tools.
     pub fn tools(&self) -> &ToolRegistry {
         &self.tools
+    }
+
+    /// Execute one tool call through this runtime's tool registry, `PermissionMode`,
+    /// `UserApprovalPolicy`, `GrantCache`, and `HarnessHook` chain without running an LLM turn.
+    ///
+    /// Used by `hrn-mux`'s `hrn tool` bridge so every CLI invocation from an external agent tab
+    /// passes through the exact same gating, redaction, and cap hooks as a model tool call.
+    pub async fn call_tool_gated(
+        &self,
+        session_id: &str,
+        cwd: &std::path::Path,
+        permission_mode: hrn_kernel::PermissionMode,
+        name: &str,
+        args: serde_json::Value,
+        cancel: CancelFlag,
+    ) -> Result<hrn_kernel::ToolOutput> {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: AgentEvent) -> BoxFuture<bool> {
+                Box::pin(async { true })
+            }
+        }
+        let mut hooks = self.extra_hooks.clone();
+        hooks.extend(crate::hooks::builtin_hooks());
+        let control = SessionControl::default();
+        let events: Arc<dyn EventSink> = Arc::new(NoopSink);
+        let sid = session_id.to_owned();
+        let call = hrn_kernel::ToolCall {
+            id: self.next_id("bridge"),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+            signature: None,
+        };
+        let env = crate::batch::BatchEnv {
+            registry: &self.tools,
+            hooks: &hooks,
+            session_id: &sid,
+            turn_id: "bridge",
+            cwd,
+            permission_mode,
+            control: &control,
+            cancel: &cancel,
+            events: &events,
+            approval: None,
+            ask: None,
+            urls: &self.urls,
+            root_session_id: &sid,
+            inbox: self.agents.inbox(),
+            caller: None,
+            todos: Arc::clone(&self.todos),
+            yield_data: control.yield_data(),
+            is_subagent: false,
+            approval_policy: &self.config.approval_policy,
+            grants: &self.grants,
+            fs: self.fs.as_ref(),
+            trace: None,
+            store: None,
+        };
+        crate::batch::run_call(&env, &call).await
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {
@@ -863,9 +1039,9 @@ impl AgentRuntime {
                 prompt
             }
         };
-        let notes = control.peek_advisor_notes();
+        let notes = control.peek_notices();
         if !notes.is_empty() {
-            prompt.push_str("\n\n[system] message the next turn receives:\n");
+            prompt.push_str("\n\nPending notices for the next turn:\n");
             let _ = std::fmt::write(&mut prompt, format_args!("{}", notes.join("\n")));
         }
         prompt
@@ -1242,6 +1418,31 @@ impl AgentRuntime {
         }))
     }
 
+    /// Commit a batched Tier 1/2 projection overlay (`method == "shake"`) when stale reads and old
+    /// tool outputs cross `policy.supersede_threshold_pct`. Returns `true` when an overlay node
+    /// was appended to the DAG.
+    pub(crate) fn commit_projection_overlay(
+        &self,
+        meta: &mut SessionMeta,
+        branch: &[DagNode],
+        policy: &CompactionPolicy,
+    ) -> Result<bool> {
+        let Some(plan) = crate::compaction::plan_projection_overlay(branch, policy) else {
+            return Ok(false);
+        };
+        let preserve = plan.preserve_value();
+        self.append_payload(
+            meta,
+            DagPayload::Summary {
+                covers_node_id: plan.covers_node_id,
+                text: plan.summary_text,
+                method: Some("shake".to_owned()),
+                preserve: Some(preserve),
+            },
+        )?;
+        Ok(true)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "method attempt needs session, branch, policy, method name, instructions, cancel, events"
@@ -1360,6 +1561,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: Some(4096),
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let response = match self.llm.stream_chat(&request, cancel, &NullSink).await {
@@ -2007,7 +2209,7 @@ impl AgentRuntime {
         control: &SessionControl,
         io: &TurnIo,
     ) -> Result<crate::turn::DrivenTurn> {
-        let mut ctx = self.prepare_turn_context(meta, prompt, io).await?;
+        let mut ctx = self.prepare_turn_context(meta, prompt, None, io).await?;
         if let InterruptDiagnosis::UnansweredToolCalls {
             unanswered,
             all_cut_off,
@@ -2703,6 +2905,7 @@ impl AgentRuntime {
                 temperature: None,
                 max_tokens: Some(TITLE_MAX_TOKENS),
                 session_id: None,
+                turn_id: None,
                 service_tier: None,
             };
             match self.llm.stream_chat(&req, cancel, &NullSink).await {

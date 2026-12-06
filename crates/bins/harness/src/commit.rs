@@ -253,6 +253,7 @@ pub(crate) async fn generate_commit_message(
         temperature: Some(0.2),
         max_tokens: Some(COMMIT_MSG_MAX_TOKENS),
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
     let cancel = CancelFlag::new();

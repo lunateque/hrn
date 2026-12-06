@@ -10,7 +10,7 @@ pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
     ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxDirectorArgs,
     MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs, MuxWorkspaceCommand, RemoteCommand, SubCommand,
-    UpdateArgs, UsageCommand, WorktreeCommand,
+    SubSpawnArgs, UpdateArgs, UsageCommand, WorktreeCommand,
 };
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};
@@ -47,11 +47,24 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Open or control the multi-agent `ConPTY` multiplexer (default for bare `hrn`).
+    #[command(after_help = "\
+Workflow notes (orchestrators):
+  - Prefer `hrn sub` one-shot leaves over persistent tabs for quick checks/research/reviews.
+  - Reuse idle tabs via `hrn mux send <tab> \"<prompt>\"`; close finished tabs (`close`/`prune`).
+  - Zero-token sleep & wakeup: `new` and `send` auto-register wakeup notices (`--no-notify` opts out).
+    End your turn to sleep at 0 API tokens, or stay in-turn via `hrn mux wait [tab...] [--any]`.
+    Never busy-poll with `sleep` loops.")]
     Mux {
         #[command(subcommand)]
         command: Option<MuxCommand>,
     },
     /// Spawn and await flat (`depth = 1`) leaf subagents scoped to the current `hrn-mux` tab.
+    #[command(after_help = "\
+Examples:
+  hrn sub spawn --role scout --prompt \"Map auth entry points\" --wait
+  hrn sub spawn --role implementer --worktree --check \"cargo test\" --apply --prompt \"...\" --wait
+  hrn sub batch --json '[{\"role\":\"scout\",\"prompt\":\"...\"}]' --wait
+  hrn sub list | wait <id> | result <id> (alias: show)")]
     Sub {
         #[command(subcommand)]
         command: SubCommand,
@@ -66,9 +79,8 @@ pub(crate) enum Command {
     Chat(ChatArgs),
     /// Run one headless agent turn in a directory.
     Exec(ExecArgs),
-    /// Run a session tool as a shell command (`hrn tool <name> [args]`; the agent's shell defines
-    /// a function per tool). Hidden: it is what the tool commands execute, not for humans.
-    #[command(hide = true, disable_help_flag = true)]
+    /// Invoke a daemon-bridged `hrn` tool (`hrn tool` lists available tools; `hrn tool <name> --help` shows flags).
+    #[command(disable_help_flag = true)]
     Tool {
         /// The tool name and its command-line arguments, passed through untouched.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]

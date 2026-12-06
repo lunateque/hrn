@@ -11,7 +11,31 @@ use hrn_edge_http::{HttpResponse, StreamReply};
 use hrn_edge_oauth::SubscriptionCredential;
 use hrn_kernel::{CancelFlag, ChunkSink, HrnError, LlmRequest, LlmResponse, Result, Role};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+const MAX_TURN_STATES: usize = 256;
+static TURN_STATES: LazyLock<Mutex<HashMap<(String, String), String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lookup_turn_state(session: &str, turn_id: &str) -> Option<String> {
+    TURN_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(session.to_owned(), turn_id.to_owned()))
+        .cloned()
+}
+
+fn store_turn_state(session: &str, turn_id: &str, state: String) {
+    let mut map = TURN_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= MAX_TURN_STATES {
+        map.clear();
+    }
+    map.insert((session.to_owned(), turn_id.to_owned()), state);
+}
 
 /// Codex CLI version presented as `version`.
 const CLIENT_VERSION: &str = "0.169.0";
@@ -45,6 +69,11 @@ pub(crate) async fn stream(
 ) -> Result<LlmResponse> {
     let url = format!("{}/codex/responses", provider.effective_base_url());
     let session = session_uuid(req.session_id.as_deref());
+    let turn_id = req
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let body = Bytes::from(encode_body(model_id, req)?);
     let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
     loop {
@@ -59,6 +88,11 @@ pub(crate) async fn stream(
                 format!("model={model_id}"),
             ),
         ]);
+        if let Some(tid) = turn_id
+            && let Some(turn_state) = lookup_turn_state(&session, tid)
+        {
+            headers.push(("x-codex-turn-state".to_owned(), turn_state));
+        }
         for (name, value) in provider.resolve_env_headers() {
             if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
                 headers.push((name, value));
@@ -75,6 +109,14 @@ pub(crate) async fn stream(
         .await?;
         let failed = match reply {
             StreamReply::Stream(mut sse) => {
+                if let Some(tid) = turn_id
+                    && let Some(state) = sse
+                        .header("x-codex-turn-state")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    store_turn_state(&session, tid, state.to_owned());
+                }
                 return read_stream(&mut sse, model_id, cancel, sink).await;
             }
             StreamReply::Failed(failed) => failed,
