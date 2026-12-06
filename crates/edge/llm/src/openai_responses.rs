@@ -8,7 +8,7 @@ use bytes::Bytes;
 use hrn_edge_http::{HttpClient, SseStream};
 use hrn_kernel::{
     CancelFlag, ChunkSink, FinishReason, HrnError, ImageAttachment, LlmChunk, LlmRequest,
-    LlmResponse, Result, Role, ThinkingLevel, Tier, Usage,
+    LlmResponse, Result, Role, ThinkingBlock, ThinkingLevel, Tier, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -76,6 +76,13 @@ pub(crate) fn encode_request(model_id: &str, req: &LlmRequest, strip_temp: bool)
 pub(crate) fn encode_input_items(
     messages: &[hrn_kernel::Msg],
 ) -> Result<(Vec<String>, Vec<Value>)> {
+    encode_input_items_for_model(messages, None)
+}
+
+fn encode_input_items_for_model(
+    messages: &[hrn_kernel::Msg],
+    model_id: Option<&str>,
+) -> Result<(Vec<String>, Vec<Value>)> {
     let mut instructions: Vec<String> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
@@ -94,6 +101,22 @@ pub(crate) fn encode_input_items(
                 }
             }
             Role::Assistant => {
+                if let Some(mid) = model_id {
+                    for block in msg.thinking_blocks.iter().filter(|b| b.model == mid) {
+                        if let Some(enc) = block.redacted.as_deref().filter(|s| !s.is_empty()) {
+                            let summary = if block.text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![json!({"type": "summary_text", "text": block.text})]
+                            };
+                            input.push(json!({
+                                "type": "reasoning",
+                                "summary": summary,
+                                "encrypted_content": enc,
+                            }));
+                        }
+                    }
+                }
                 if !msg.content.is_empty() {
                     input.push(json!({"role": "assistant", "content": msg.content}));
                 }
@@ -148,13 +171,14 @@ pub(crate) fn encode_request_with_map(
     strip_temp: bool,
     effort_map: &BTreeMap<ThinkingLevel, String>,
 ) -> Result<Value> {
-    let (instructions, input) = encode_input_items(&req.messages)?;
+    let (instructions, input) = encode_input_items_for_model(&req.messages, Some(model_id))?;
 
     let mut body = json!({
         "model": model_id,
         "input": input,
         "stream": true,
         "store": false,
+        "include": ["reasoning.encrypted_content"],
     });
     let Some(obj) = body.as_object_mut() else {
         return Err(fatal("request body is not an object"));
@@ -229,6 +253,7 @@ struct ResponsesAssembler {
     model: String,
     content: String,
     reasoning: String,
+    thinking_blocks: Vec<ThinkingBlock>,
     calls: ToolCallAssembler,
     usage: Option<Usage>,
     finish_reason: FinishReason,
@@ -268,6 +293,7 @@ impl ResponsesAssembler {
             model,
             content: String::new(),
             reasoning: String::new(),
+            thinking_blocks: Vec::new(),
             calls: ToolCallAssembler::default(),
             usage: None,
             finish_reason: FinishReason::Stop,
@@ -311,6 +337,30 @@ impl ResponsesAssembler {
         }
     }
 
+    fn apply_reasoning_item(&mut self, item: &Value) {
+        let encrypted = str_field(item, "encrypted_content");
+        if encrypted.is_empty() {
+            return;
+        }
+        let summary = item
+            .get("summary")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        self.thinking_blocks.push(ThinkingBlock {
+            model: self.model.clone(),
+            text: summary,
+            signature: None,
+            redacted: Some(encrypted.to_owned()),
+        });
+    }
+
     async fn text_delta(&mut self, val: &Value, reasoning: bool, sink: &dyn ChunkSink) {
         let delta = str_field(val, "delta");
         if delta.is_empty() {
@@ -340,10 +390,14 @@ impl ResponsesAssembler {
                 self.text_delta(&val, true, sink).await;
             }
             "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = val.get("item")
-                    && str_field(item, "type") == "function_call"
-                {
-                    self.apply_call_item(&val, item);
+                if let Some(item) = val.get("item") {
+                    match str_field(item, "type") {
+                        "function_call" => self.apply_call_item(&val, item),
+                        "reasoning" if kind == "response.output_item.done" => {
+                            self.apply_reasoning_item(item);
+                        }
+                        _ => {}
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -398,7 +452,7 @@ impl ResponsesAssembler {
             fallback_from: None,
             content: self.content,
             reasoning: self.reasoning,
-            thinking_blocks: Vec::new(),
+            thinking_blocks: self.thinking_blocks,
             tool_calls,
             usage: self.usage,
             finish_reason,
@@ -451,6 +505,7 @@ mod tests {
             temperature: Some(0.5),
             max_tokens: None,
             session_id: Some("ses_1".into()),
+            turn_id: None,
             service_tier: None,
         };
         let body = encode_request(
@@ -487,6 +542,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let body = encode_request("gpt-5", &req, false).expect("encode");
@@ -581,5 +637,60 @@ mod tests {
         let (r, _) =
             run(&[r#"{"type":"error","code":"rate_limit_exceeded","message":"slow"}"#]).await;
         assert!(r.expect_err("e").is_retryable());
+    }
+
+    #[tokio::test]
+    async fn decodes_and_replays_encrypted_reasoning_only_for_matching_model() {
+        let sink = VecSink::default();
+        let mut asm = ResponsesAssembler::new("gpt-5.2-codex".into());
+        for ev in [
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"checked routes"}],"encrypted_content":"ENC_BLOB_XYZ"}}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ] {
+            asm.handle_data(ev, &sink).await.expect("handle");
+        }
+        let resp = asm.finish().expect("finish");
+        assert_eq!(resp.thinking_blocks.len(), 1);
+        assert_eq!(resp.thinking_blocks[0].model, "gpt-5.2-codex");
+        assert_eq!(resp.thinking_blocks[0].text, "checked routes");
+        assert_eq!(resp.thinking_blocks[0].signature, None);
+        assert_eq!(
+            resp.thinking_blocks[0].redacted.as_deref(),
+            Some("ENC_BLOB_XYZ")
+        );
+
+        let mut assistant = Msg::assistant_tool_calls("", None, resp.tool_calls);
+        assistant.thinking_blocks = resp.thinking_blocks;
+        let req = LlmRequest {
+            model: None,
+            messages: vec![
+                Msg::user("go"),
+                assistant,
+                Msg::tool_result("call_1", "read_file", "ok"),
+            ],
+            tools: Vec::new(),
+            thinking: ThinkingLevel::High,
+            thinking_budgets: None,
+            temperature: None,
+            max_tokens: None,
+            session_id: Some("ses_r".into()),
+            turn_id: Some("t1".into()),
+            service_tier: None,
+        };
+
+        // Matching model replays reasoning before function_call and requests encrypted_content.
+        let body = encode_request("gpt-5.2-codex", &req, true).expect("encode match");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        let input = body["input"].as_array().expect("input");
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["encrypted_content"], "ENC_BLOB_XYZ");
+        assert_eq!(input[1]["summary"][0]["text"], "checked routes");
+        assert_eq!(input[2]["type"], "function_call");
+
+        // Different model drops the encrypted reasoning block.
+        let other = encode_request("gpt-5", &req, false).expect("encode mismatch");
+        let other_input = other["input"].as_array().expect("other input");
+        assert_eq!(other_input[1]["type"], "function_call");
     }
 }

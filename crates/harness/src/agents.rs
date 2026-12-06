@@ -2591,6 +2591,7 @@ impl AgentRegistry {
             snap_renderer: host.snap_renderer.clone(),
             speculative: Arc::clone(&host.speculative),
             title_revs: Arc::default(),
+            session_cache: Arc::default(),
         };
         // Avoid losing empty router if weak reference was not initialized.
         if Arc::strong_count(&rt.urls) == 0 {

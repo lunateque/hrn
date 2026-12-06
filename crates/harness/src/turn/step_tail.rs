@@ -79,6 +79,7 @@ impl AgentRuntime {
     async fn build_step_request(
         &self,
         meta: &mut SessionMeta,
+        turn_id: &str,
         prompt: &str,
         ctx: &mut TurnContext,
         io: &TurnIo,
@@ -101,8 +102,9 @@ impl AgentRuntime {
             thinking,
             thinking_budgets: None,
             temperature: None,
-            max_tokens: None,
+            max_tokens: ctx.st.max_tokens_override,
             session_id: Some(meta.id.clone()),
+            turn_id: Some(turn_id.to_owned()),
             service_tier: if self.config.subagent {
                 self.config.subagent_tier
             } else {
@@ -131,7 +133,9 @@ impl AgentRuntime {
             }
             self.apply_control(meta, turn_id, control, io).await?;
 
-            let request = self.build_step_request(meta, prompt, ctx, io).await?;
+            let request = self
+                .build_step_request(meta, turn_id, prompt, ctx, io)
+                .await?;
             let mut response = match self.call_llm(turn_id, &request, io, &mut ctx.st).await {
                 Ok(resp) => resp,
                 Err(err) if self.llm.is_context_overflow(&err) => {
@@ -143,6 +147,11 @@ impl AgentRuntime {
                 Err(err) => return Err(err),
             };
             self.account_goal(meta, response.usage, control, io).await?;
+            if response.finish_reason == FinishReason::ContextWindow
+                && self.recover_from_overflow(meta, ctx, io).await?
+            {
+                continue;
+            }
             self.try_recover_inline_edits(meta, ctx, &mut response);
 
             let has_calls = !response.tool_calls.is_empty();

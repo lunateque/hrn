@@ -161,6 +161,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: Some(4),
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let cancel = hrn_kernel::CancelFlag::new();

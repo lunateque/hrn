@@ -423,6 +423,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         }
     }
@@ -481,6 +482,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         assert!(thinking_config(&off, "gemini-2.5-pro").is_none());

@@ -313,27 +313,16 @@ fn content_blocks(msg: &mut Value) -> Option<&mut Vec<Value>> {
 /// Prefix history `tool_use` names and put the two rolling breakpoints on the last block of
 /// each of the last two messages (thinking blocks cannot carry one).
 fn shape_messages(messages: &mut Value) {
-    let Some(list) = messages.as_array_mut() else {
-        return;
-    };
-    for blocks in list.iter_mut().filter_map(content_blocks) {
-        for block in blocks.iter_mut() {
-            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                prefix_name(block);
+    if let Some(list) = messages.as_array_mut() {
+        for blocks in list.iter_mut().filter_map(content_blocks) {
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    prefix_name(block);
+                }
             }
         }
     }
-    for blocks in list.iter_mut().rev().take(2).filter_map(content_blocks) {
-        let cacheable = blocks.iter_mut().rev().find(|b| {
-            !matches!(
-                b.get("type").and_then(Value::as_str),
-                Some("thinking" | "redacted_thinking")
-            )
-        });
-        if let Some(block) = cacheable {
-            mark_cached(block);
-        }
-    }
+    crate::anthropic_wire::apply_rolling_message_breakpoints(messages, Some("1h"));
 }
 
 /// `metadata.user_id`: a JSON string with a per-account device id and the session id.

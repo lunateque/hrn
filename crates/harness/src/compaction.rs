@@ -95,15 +95,17 @@ pub(crate) fn prompt_bytes(m: &Msg) -> usize {
         .iter()
         .map(|c| c.id.len() + c.name.len() + c.arguments.len())
         .sum();
-    let thinking: usize = m
-        .thinking_blocks
-        .iter()
-        .map(|b| {
-            b.text.len()
-                + b.signature.as_ref().map_or(0, String::len)
-                + b.redacted.as_ref().map_or(0, String::len)
-        })
-        .sum();
+    // Count plaintext `reasoning` when `thinking_blocks` is empty (e.g. Kimi verbatim replay).
+    // Discount opaque base64 `redacted` blobs (`/ 4`) and omit cryptographic signatures so
+    // encrypted payloads do not massively overestimate prompt tokens.
+    let thinking: usize = if m.thinking_blocks.is_empty() {
+        m.reasoning.as_ref().map_or(0, String::len)
+    } else {
+        m.thinking_blocks
+            .iter()
+            .map(|b| b.text.len() + b.redacted.as_ref().map_or(0, |r| r.len() / 4))
+            .sum()
+    };
     let images = m.images.len().saturating_mul(6000);
     m.content.len() + calls + thinking + images
 }

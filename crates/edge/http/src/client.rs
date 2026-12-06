@@ -103,6 +103,7 @@ pub enum StreamReply {
 
 /// Active Server-Sent Events response stream.
 pub struct SseStream {
+    headers: HeaderMap,
     body: Incoming,
     parser: SseParser,
     pending: VecDeque<SseEvent>,
@@ -111,6 +112,17 @@ pub struct SseStream {
 }
 
 impl SseStream {
+    /// HTTP response headers returned with the `2xx` SSE response.
+    #[must_use]
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Look up one response header as UTF-8 text (case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
     /// Read the next decoded SSE event, or `Ok(None)` at clean EOF.
     ///
     /// Fails with a retryable error when no body bytes arrive for the idle timeout that was
@@ -281,7 +293,9 @@ impl HttpClient {
             let buffered = collect_response(resp, 64 * 1024, Duration::from_secs(10)).await?;
             return Ok(StreamReply::Failed(buffered));
         }
+        let headers = resp.headers().clone();
         Ok(StreamReply::Stream(SseStream {
+            headers,
             body: resp.into_body(),
             parser: SseParser::default(),
             pending: VecDeque::new(),

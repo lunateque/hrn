@@ -68,6 +68,7 @@ impl RecoveryFlags {
     const JUST_RECOVERED: u8 = 1 << 4;
     const DEFERRED: u8 = 1 << 5;
     const RECOVERED_INLINE: u8 = 1 << 6;
+    const LENGTH_MAX_TOKENS_RETRIED: u8 = 1 << 7;
 
     pub(super) const fn gave_up(self) -> bool {
         self.0 & Self::GAVE_UP != 0
@@ -113,6 +114,12 @@ impl RecoveryFlags {
     pub(super) const fn set_recovered_inline(&mut self) {
         self.0 |= Self::RECOVERED_INLINE;
     }
+    pub(super) const fn length_max_tokens_retried(self) -> bool {
+        self.0 & Self::LENGTH_MAX_TOKENS_RETRIED != 0
+    }
+    pub(super) const fn set_length_max_tokens_retried(&mut self) {
+        self.0 |= Self::LENGTH_MAX_TOKENS_RETRIED;
+    }
 }
 
 /// Mutable state threaded through the steps of one turn.
@@ -126,6 +133,8 @@ pub(super) struct TurnState {
     pub(super) last_prompt_tokens: u64,
     /// Per-turn compaction, promotion, overflow, and length-stop recovery flags.
     pub(super) recovery: RecoveryFlags,
+    /// Raised `max_tokens` override applied after an output-limit `FinishReason::Length` stop.
+    pub(super) max_tokens_override: Option<u32>,
     /// Deferred tools activated on this session, in activation order.
     pub(super) activated: Vec<String>,
     /// A thinking level forced by a magic keyword for this turn only (chillax).
@@ -411,6 +420,11 @@ impl AgentRuntime {
         };
         st.steps += 1;
         let started = self.clock.now_ms();
+        let prefix = request
+            .session_id
+            .as_deref()
+            .map(|sid| self.record_prefix_stability(sid, &request.messages))
+            .unwrap_or_default();
         let response = self.llm.stream_chat(request, &io.cancel, &sink).await?;
         let finished = self.clock.now_ms();
         let first = sink.first_chunk_ms.load(Ordering::Relaxed);
@@ -426,6 +440,7 @@ impl AgentRuntime {
                 finished,
                 &response,
                 first_token_ms,
+                prefix,
             );
         }
         emit(
@@ -497,6 +512,9 @@ pub(super) fn empty_response_error(
         )),
         FinishReason::Length => Some(provider_error(
             "the model hit its output limit before producing any text or tool call",
+        )),
+        FinishReason::ContextWindow => Some(provider_error(
+            "the model exceeded its context window before producing a reply",
         )),
         FinishReason::Error => Some(provider_error(
             "the provider terminated the response with an error",

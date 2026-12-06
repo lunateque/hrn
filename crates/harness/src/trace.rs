@@ -10,6 +10,15 @@ pub(crate) struct TraceSink<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
+/// Prefix-stability counters comparing consecutive LLM calls inside a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrefixStats {
+    /// Leading messages whose hash matched the previous LLM call in this session.
+    pub(crate) stable: usize,
+    /// Total messages sent in this LLM call (including the system message at index 0).
+    pub(crate) total: usize,
+}
+
 /// Record one `kind = "llm"` span for a completed LLM call (best-effort; never aborts a turn).
 #[expect(
     clippy::too_many_arguments,
@@ -24,6 +33,7 @@ pub(crate) fn record_llm_span(
     finished_ms: i64,
     response: &LlmResponse,
     first_token_ms: Option<u64>,
+    prefix: PrefixStats,
 ) {
     let usage = response.usage.unwrap_or_default();
     let rec = TraceRecord {
@@ -44,6 +54,8 @@ pub(crate) fn record_llm_span(
             "cache_read_tokens": usage.cache_read_tokens,
             "cache_write_tokens": usage.cache_write_tokens,
             "cost_micros": usage.cost_micros,
+            "prefix_stable": prefix.stable,
+            "prefix_total": prefix.total,
         }),
     };
     let _ = store.record_trace(&rec);
@@ -208,10 +220,14 @@ mod tests {
         assert_eq!(llm_spans[0].payload["prompt_tokens"], 120);
         assert_eq!(llm_spans[0].payload["completion_tokens"], 30);
         assert_eq!(llm_spans[0].payload["cost_micros"], 450);
+        assert_eq!(llm_spans[0].payload["prefix_stable"], 0);
+        assert_eq!(llm_spans[0].payload["prefix_total"], 2);
         assert!(llm_spans[0].dur_ms >= 25);
 
         assert_eq!(llm_spans[1].payload["reasoning_tokens"], 12);
         assert_eq!(llm_spans[1].payload["cost_micros"], 800);
+        assert_eq!(llm_spans[1].payload["prefix_stable"], 2);
+        assert_eq!(llm_spans[1].payload["prefix_total"], 4);
 
         assert_eq!(tool_spans[0].payload["tool"], "ping");
         assert_eq!(tool_spans[0].payload["call_id"], "call_ping_1");

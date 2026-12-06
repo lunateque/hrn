@@ -134,6 +134,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: Some(self.config.advisor.max_tokens),
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
 

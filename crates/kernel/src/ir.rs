@@ -45,7 +45,8 @@ pub struct ThinkingBlock {
     /// Provider signature authenticating `text` (Anthropic `signature_delta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
-    /// Opaque payload of a `redacted_thinking` block.
+    /// Opaque provider reasoning payload (e.g. Anthropic `redacted_thinking.data` or `OpenAI`
+    /// Responses `encrypted_content`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted: Option<String>,
 }
@@ -267,6 +268,8 @@ pub enum FinishReason {
     ToolCalls,
     /// Output truncated by max-token limit.
     Length,
+    /// Model context window exceeded (`model_context_window_exceeded`).
+    ContextWindow,
     /// Blocked by content/safety filter.
     ContentFilter,
     /// Provider returned a terminal error status.
@@ -283,11 +286,8 @@ impl FinishReason {
         match raw.trim().to_ascii_lowercase().as_str() {
             "stop" | "end_turn" | "completed" | "stop_sequence" => Self::Stop,
             "tool_calls" | "tool_use" | "function_call" => Self::ToolCalls,
-            "length"
-            | "max_tokens"
-            | "incomplete"
-            | "max_output_tokens"
-            | "model_context_window_exceeded" => Self::Length,
+            "length" | "max_tokens" | "incomplete" | "max_output_tokens" => Self::Length,
+            "model_context_window_exceeded" => Self::ContextWindow,
             "content_filter" | "safety" | "recitation" | "refusal" | "blocklist"
             | "prohibited_content" | "spii" => Self::ContentFilter,
             "error" | "failed" => Self::Error,
@@ -459,6 +459,8 @@ pub struct LlmRequest {
     pub max_tokens: Option<u32>,
     /// Stable session identifier (mapped to `prompt_cache_key` where supported).
     pub session_id: Option<String>,
+    /// Current turn identifier within `session_id` (used for provider turn-affinity headers).
+    pub turn_id: Option<String>,
     /// Optional upstream service tier (`[llm.tier]` / `/fast`).
     pub service_tier: Option<Tier>,
 }
@@ -557,5 +559,20 @@ mod tests {
             ..Usage::default()
         });
         assert_eq!(total.cost_micros, Some(12));
+    }
+
+    #[test]
+    fn finish_reason_from_wire_distinguishes_length_and_context_window() {
+        assert_eq!(
+            FinishReason::from_wire("model_context_window_exceeded"),
+            FinishReason::ContextWindow
+        );
+        assert_eq!(FinishReason::from_wire("max_tokens"), FinishReason::Length);
+        assert_eq!(
+            FinishReason::from_wire("max_output_tokens"),
+            FinishReason::Length
+        );
+        assert_eq!(FinishReason::from_wire("end_turn"), FinishReason::Stop);
+        assert_eq!(FinishReason::from_wire("tool_use"), FinishReason::ToolCalls);
     }
 }

@@ -102,6 +102,7 @@ fn encodes_user_and_tool_images() {
         temperature: None,
         max_tokens: None,
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
     let body =
@@ -152,6 +153,7 @@ fn openrouter_headers_and_no_max_tokens() {
         temperature: None,
         max_tokens: None,
         session_id: Some("ses_1".into()),
+        turn_id: None,
         service_tier: None,
     };
     let body = encode_request(
@@ -196,6 +198,7 @@ fn moonshot_replays_reasoning_content_when_opted_in() {
         temperature: None,
         max_tokens: None,
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
 
@@ -257,6 +260,7 @@ fn xai_effort_map_clamps() {
             temperature: None,
             max_tokens: None,
             session_id: Some("sess_42".into()),
+            turn_id: None,
             service_tier: None,
         };
         let body = encode_request("grok-4.6", &req, false, &preset, false).expect("encode");
@@ -352,6 +356,7 @@ async fn stream_retries_once_on_http_400_rejected_reasoning_effort() {
         temperature: None,
         max_tokens: None,
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
     let sink = VecSink::default();
@@ -423,6 +428,7 @@ fn proactive_effort_clamping_maps_high_to_xhigh_before_request() {
         temperature: None,
         max_tokens: None,
         session_id: None,
+        turn_id: None,
         service_tier: None,
     };
     let body = encode_request("qwen3.8-flash-next", &req, false, &preset, false).expect("encode");

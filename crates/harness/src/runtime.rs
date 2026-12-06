@@ -130,6 +130,74 @@ pub struct TurnResult {
     pub model: String,
 }
 
+/// Ephemeral per-session runtime cache (not persisted to SQLite): tracks per-message hashes
+/// of the previous LLM request for prefix-stability telemetry and, later, monotonic `auto`
+/// thinking levels.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionCacheEntry {
+    pub(crate) last_msg_hashes: Vec<u64>,
+}
+
+/// Thread-safe ephemeral session cache keyed by `session_id`.
+pub(crate) type SessionCache =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, SessionCacheEntry>>>;
+
+fn fnv_write(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+}
+
+fn hash_msg(msg: &hrn_kernel::Msg) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let role_tag: u8 = match msg.role {
+        hrn_kernel::Role::System => 1,
+        hrn_kernel::Role::User => 2,
+        hrn_kernel::Role::Assistant => 3,
+        hrn_kernel::Role::Tool => 4,
+    };
+    fnv_write(&mut h, &[role_tag, u8::from(msg.is_error)]);
+    fnv_write(&mut h, msg.content.as_bytes());
+    if let Some(id) = &msg.tool_call_id {
+        fnv_write(&mut h, id.as_bytes());
+    }
+    if let Some(name) = &msg.tool_name {
+        fnv_write(&mut h, name.as_bytes());
+    }
+    for call in &msg.tool_calls {
+        fnv_write(&mut h, call.id.as_bytes());
+        fnv_write(&mut h, call.name.as_bytes());
+        fnv_write(&mut h, call.arguments.as_bytes());
+        if let Some(sig) = &call.signature {
+            fnv_write(&mut h, sig.as_bytes());
+        }
+    }
+    if msg.thinking_blocks.is_empty() {
+        if let Some(r) = &msg.reasoning {
+            fnv_write(&mut h, r.as_bytes());
+        }
+    } else {
+        for block in &msg.thinking_blocks {
+            fnv_write(&mut h, block.model.as_bytes());
+            fnv_write(&mut h, block.text.as_bytes());
+            if let Some(sig) = &block.signature {
+                fnv_write(&mut h, sig.as_bytes());
+            }
+            if let Some(red) = &block.redacted {
+                fnv_write(&mut h, red.as_bytes());
+            }
+        }
+    }
+    for img in &msg.images {
+        fnv_write(&mut h, img.media_type.as_bytes());
+        fnv_write(&mut h, img.data_base64.as_bytes());
+    }
+    h
+}
+
 /// Core runtime coordinating LLM streaming, DAG persistence, compaction, and tool execution.
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -151,6 +219,7 @@ pub struct AgentRuntime {
     pub(crate) snap_renderer: Option<Arc<dyn hrn_kernel::SnapRenderer>>,
     pub(crate) speculative: crate::compaction::SpeculativeMap,
     pub(crate) title_revs: crate::runtime::TitleRevs,
+    pub(crate) session_cache: SessionCache,
 }
 
 pub(crate) struct NullSink;
@@ -193,7 +262,32 @@ impl AgentRuntime {
             snap_renderer: None,
             speculative: Arc::default(),
             title_revs: Arc::default(),
+            session_cache: Arc::default(),
         }
+    }
+
+    /// Compare `messages` against the previous LLM call's message hashes for `session_id`, store
+    /// the new hashes, and return `(prefix_stable, prefix_total)` for `/trace` cache telemetry.
+    pub(crate) fn record_prefix_stability(
+        &self,
+        session_id: &str,
+        messages: &[hrn_kernel::Msg],
+    ) -> crate::trace::PrefixStats {
+        let hashes: Vec<u64> = messages.iter().map(hash_msg).collect();
+        let total = hashes.len();
+        let mut cache = self
+            .session_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entry(session_id.to_owned()).or_default();
+        let stable = entry
+            .last_msg_hashes
+            .iter()
+            .zip(hashes.iter())
+            .take_while(|(prev, cur)| prev == cur)
+            .count();
+        entry.last_msg_hashes = hashes;
+        crate::trace::PrefixStats { stable, total }
     }
 
     /// Clone this runtime with a [`WorktreeIsolator`] backing `task` items that set `isolated: true`.
@@ -1360,6 +1454,7 @@ impl AgentRuntime {
             temperature: None,
             max_tokens: Some(4096),
             session_id: None,
+            turn_id: None,
             service_tier: None,
         };
         let response = match self.llm.stream_chat(&request, cancel, &NullSink).await {
@@ -2703,6 +2798,7 @@ impl AgentRuntime {
                 temperature: None,
                 max_tokens: Some(TITLE_MAX_TOKENS),
                 session_id: None,
+                turn_id: None,
                 service_tier: None,
             };
             match self.llm.stream_chat(&req, cancel, &NullSink).await {
