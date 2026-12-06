@@ -26,6 +26,7 @@ use crate::mux::subagents::{
     TierCLeafInput, await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target,
     run_tier_a_leaf, salvage_leaf_isolation, spawn_tier_c_leaf,
 };
+use crate::mux::tool_bridge::{MuxToolBridge, TabToolPublication};
 use crate::session_hub::lock_unpoisoned;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
@@ -240,6 +241,7 @@ struct TabEntry {
     tab_token: String,
     artifacts_dir: PathBuf,
     cleanup_guards: Vec<CleanupGuard>,
+    tool_publication: Option<TabToolPublication>,
     exit_watcher: Option<tokio::task::JoinHandle<()>>,
     ready_watcher: Option<tokio::task::JoinHandle<()>>,
     prompt_count: usize,
@@ -318,6 +320,7 @@ pub(crate) struct MuxManager {
     config_path: Option<PathBuf>,
     mux_config: Mutex<MuxConfigDto>,
     daemon_addr: Mutex<Option<SocketAddr>>,
+    tool_bridge: Mutex<Option<Arc<MuxToolBridge>>>,
     state: Mutex<MuxState>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
     event_seq: AtomicU64,
@@ -367,6 +370,7 @@ impl MuxManager {
             config_path,
             mux_config: Mutex::new(mux_config),
             daemon_addr: Mutex::new(None),
+            tool_bridge: Mutex::new(None),
             state: Mutex::new(initial_state),
             events_tx,
             event_seq: AtomicU64::new(1),
@@ -402,6 +406,16 @@ impl MuxManager {
     fn orchestrator_notify_config(&self) -> (bool, usize) {
         let guard = lock_unpoisoned(&self.mux_config);
         (guard.orchestrator_notify, guard.notify_max_per_hour)
+    }
+
+    fn ensure_tool_bridge(&self) -> Option<Arc<MuxToolBridge>> {
+        let mut slot = lock_unpoisoned(&self.tool_bridge);
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let bridge = Arc::new(MuxToolBridge::start(self.runtime.clone()).ok()?);
+        *slot = Some(Arc::clone(&bridge));
+        Some(bridge)
     }
 
     /// Synchronously restore persisted `[mux.workspaces]` directories before clients attach.
@@ -1471,6 +1485,9 @@ impl MuxManager {
                 return Err(session_lease_conflict_error(sid, &owner));
             }
         }
+        let tool_publication = self
+            .ensure_tool_bridge()
+            .and_then(|b| b.publish_tab(&tab_id, cwd.clone(), false).ok());
         let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: req.driver,
@@ -1481,6 +1498,7 @@ impl MuxManager {
             rows,
             base_url: &base_url,
             hook_token: &hook_token,
+            tool_sock: tool_publication.as_ref().map(TabToolPublication::sock),
             role: launch_role,
         }) {
             Ok(spawned) => spawned,
@@ -1521,6 +1539,7 @@ impl MuxManager {
             hook_token,
             tab_token,
             cleanup_guards,
+            tool_publication,
             has_initial_prompt,
             notify_observer.as_deref(),
         );
@@ -1578,6 +1597,7 @@ impl MuxManager {
         hook_token: String,
         tab_token: String,
         cleanup_guards: Vec<CleanupGuard>,
+        tool_publication: Option<TabToolPublication>,
         initial_prompt_pending: bool,
         notify_observer: Option<&str>,
     ) -> TabEntry {
@@ -1599,6 +1619,7 @@ impl MuxManager {
             tab_token,
             artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
             cleanup_guards,
+            tool_publication,
             exit_watcher: Some(spawn_pane_exit_watcher(
                 Arc::clone(self),
                 tab_id.clone(),
@@ -1974,6 +1995,23 @@ impl MuxManager {
             .map_err(|err| HrnError::Internal(format!("tab restart task failed: {err}")))?
     }
 
+    async fn teardown_restarted_tab(&self, tab_id: &str, prepared: &mut PreparedTabRestart) {
+        if prepared.old_pane.is_alive() {
+            graceful_exit_pane(prepared.old_driver, &prepared.old_pane).await;
+            let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, prepared.old_pane.wait()).await;
+        }
+        let _ = prepared.old_job.terminate();
+        let _ = prepared.old_pane.kill();
+        prepared.old_cleanup_guards.clear();
+        for (sub_id, shared_iso, fallback_wt) in &prepared.isolations {
+            if shared_iso.lock().await.is_some() {
+                salvage_leaf_isolation(&self.data_dir, tab_id, sub_id, shared_iso).await;
+            } else if let Some(wt) = fallback_wt {
+                let _ = remove_worktree(&prepared.cwd, wt, true).await;
+            }
+        }
+    }
+
     async fn restart_tab_detached(
         self: Arc<Self>,
         tab_id: String,
@@ -1986,21 +2024,7 @@ impl MuxManager {
             mgr: Arc::clone(&self),
             tab_id: tab_id.clone(),
         };
-
-        if prepared.old_pane.is_alive() {
-            graceful_exit_pane(prepared.old_driver, &prepared.old_pane).await;
-            let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, prepared.old_pane.wait()).await;
-        }
-        let _ = prepared.old_job.terminate();
-        let _ = prepared.old_pane.kill();
-        prepared.old_cleanup_guards.clear();
-        for (sub_id, shared_iso, fallback_wt) in &prepared.isolations {
-            if shared_iso.lock().await.is_some() {
-                salvage_leaf_isolation(&self.data_dir, &tab_id, sub_id, shared_iso).await;
-            } else if let Some(wt) = fallback_wt {
-                let _ = remove_worktree(&prepared.cwd, wt, true).await;
-            }
-        }
+        self.teardown_restarted_tab(&tab_id, &mut prepared).await;
 
         let effective_driver = req.driver.unwrap_or(prepared.old_driver);
         let effective_model = req.model.or_else(|| {
@@ -2037,6 +2061,9 @@ impl MuxManager {
             &tab_token,
             &base_url,
         )?;
+        let new_tool_publication = self
+            .ensure_tool_bridge()
+            .and_then(|b| b.publish_tab(&tab_id, prepared.cwd.clone(), false).ok());
         let (new_job, new_pane, new_cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: effective_driver,
@@ -2047,6 +2074,7 @@ impl MuxManager {
             rows,
             base_url: &base_url,
             hook_token: &hook_token,
+            tool_sock: new_tool_publication.as_ref().map(TabToolPublication::sock),
             role: launch_role,
         }) {
             Ok(spawned) => spawned,
@@ -2073,6 +2101,7 @@ impl MuxManager {
             new_job,
             new_pane,
             new_cleanup_guards,
+            new_tool_publication,
         })?;
         self.emit(MuxEvent::TabUpdated { tab: dto.clone() });
         self.persist_live_sessions();
@@ -2093,6 +2122,7 @@ impl MuxManager {
                 tab.hook_token = spec.hook_token;
                 tab.tab_token = spec.tab_token;
                 tab.cleanup_guards = spec.new_cleanup_guards;
+                tab.tool_publication = spec.new_tool_publication;
                 tab.prompt_count = 0;
                 tab.initial_prompt_pending = false;
                 tab.seen_hook = false;
@@ -2915,6 +2945,7 @@ impl MuxManager {
             active_isolation: Arc::clone(&active_isolation),
             hook_url: format!("{base_url}/api/hooks/{tab_id}/{}", alloc.sub_id),
             hook_token: alloc.hook_token,
+            tool_bridge: self.ensure_tool_bridge(),
             tab_job: alloc.tab_job,
             cancel: cancel.clone(),
             ready_rx,
@@ -3560,6 +3591,7 @@ impl MuxManager {
             tab_token: tab_token.clone(),
             artifacts_dir: self.data_dir.join("mux-artifacts").join(&tab_id),
             cleanup_guards: Vec::new(),
+            tool_publication: None,
             exit_watcher: None,
             ready_watcher: None,
             prompt_count: 0,
@@ -4337,6 +4369,7 @@ struct TabSpawnSpec<'a> {
     rows: u16,
     base_url: &'a str,
     hook_token: &'a str,
+    tool_sock: Option<&'a str>,
     role: TabLaunchRole,
 }
 
@@ -4357,6 +4390,7 @@ fn spawn_tab_pane_and_job(
         rows: spec.rows,
         hook_url: tab_hook_url(spec.base_url, spec.tab_id),
         hook_token: spec.hook_token.to_owned(),
+        tool_sock: spec.tool_sock.map(str::to_owned),
         job: Arc::clone(&job),
         role: spec.role,
     })?;
@@ -4943,6 +4977,7 @@ struct RestartInstallSpec {
     new_job: Arc<ProcessJob>,
     new_pane: Arc<PtyPane>,
     new_cleanup_guards: Vec<CleanupGuard>,
+    new_tool_publication: Option<TabToolPublication>,
 }
 
 fn resolve_restart_resume_spec(
@@ -6360,6 +6395,7 @@ Do you want to proceed?\n\
             tab_token: "tab_tok".to_owned(),
             artifacts_dir: mgr.data_dir.join("mux-artifacts").join(tab_id),
             cleanup_guards: Vec::new(),
+            tool_publication: None,
             exit_watcher: None,
             ready_watcher: None,
             prompt_count: 0,

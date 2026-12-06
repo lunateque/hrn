@@ -50,7 +50,9 @@ pub trait ToolBridge: Send + Sync + 'static {
 
 /// What the accept thread hands to each connection.
 struct Served {
-    token: String,
+    /// Server-wide bearer token, or `None` when [`ToolBridge::handle`] enforces per-caller tokens
+    /// (e.g. per-tab `hrn-mux` tool tokens).
+    token: Option<String>,
     bridge: Arc<dyn ToolBridge>,
     rt: tokio::runtime::Handle,
 }
@@ -61,14 +63,35 @@ pub struct BridgeServer {
 }
 
 impl BridgeServer {
-    /// Bind a loopback listener and answer requests on it, running every handler on `rt` (the
-    /// session's runtime).
+    /// Bind a loopback listener guarded by a single bearer `token`, running every handler on the
+    /// current Tokio runtime.
     ///
     /// # Errors
     ///
     /// When the listener cannot be bound, `addr` is not loopback, or the thread cannot start.
     pub fn start(addr: SocketAddr, token: String, bridge: Arc<dyn ToolBridge>) -> Result<Self> {
-        let rt = tokio::runtime::Handle::current();
+        Self::start_inner(addr, Some(token), bridge)
+    }
+
+    /// Bind a loopback listener where [`ToolBridge::handle`] enforces per-request authentication
+    /// (e.g. per-tab bearer tokens in `hrn-mux`).
+    ///
+    /// # Errors
+    ///
+    /// When the listener cannot be bound, `addr` is not loopback, no Tokio runtime is active, or
+    /// the thread cannot start.
+    pub fn start_per_request_auth(addr: SocketAddr, bridge: Arc<dyn ToolBridge>) -> Result<Self> {
+        Self::start_inner(addr, None, bridge)
+    }
+
+    fn start_inner(
+        addr: SocketAddr,
+        token: Option<String>,
+        bridge: Arc<dyn ToolBridge>,
+    ) -> Result<Self> {
+        let rt = tokio::runtime::Handle::try_current().map_err(|e| {
+            HrnError::Internal(format!("tool bridge requires a Tokio runtime: {e}"))
+        })?;
         if !addr.ip().is_loopback() {
             return Err(HrnError::Auth(format!(
                 "tool bridge refuses to bind non-loopback `{addr}`"
@@ -125,9 +148,11 @@ fn exchange(stream: &TcpStream, served: &Served) {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
         return write_reply(stream, &bad_request("expected one JSON object"));
     };
-    let given = parsed.get("token").and_then(serde_json::Value::as_str);
-    if !given.is_some_and(|given| ct_eq(given.as_bytes(), served.token.as_bytes())) {
-        return write_reply(stream, &bad_request("missing or invalid token"));
+    if let Some(expected) = served.token.as_deref() {
+        let given = parsed.get("token").and_then(serde_json::Value::as_str);
+        if !given.is_some_and(|given| ct_eq(given.as_bytes(), expected.as_bytes())) {
+            return write_reply(stream, &bad_request("missing or invalid token"));
+        }
     }
     // The shim going away (Ctrl-C in the shell, a killed pipeline) cancels the tool call.
     let cancel = hrn_kernel::CancelFlag::new();
@@ -236,21 +261,32 @@ pub fn call_bridge(addr: SocketAddr, request: &str) -> Result<Reply> {
 /// When `HRN_TOOL_SOCK` is not a usable endpoint or the bridge cannot be reached.
 pub fn tool_shim(args: &[String]) -> Result<std::process::ExitCode> {
     let spec = std::env::var(SOCK_VAR).unwrap_or_default();
-    let parts: Vec<&str> = spec.split(':').collect();
+    if spec.trim().is_empty() {
+        return Ok(usage_exit(&format!(
+            "hrn tool: `{SOCK_VAR}` is not set; run `hrn tool` inside an `hrn-mux` tab or an \
+             `hrn` bash tool call\n"
+        )));
+    }
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
     let [port, token, cid] = parts.as_slice() else {
         return Ok(usage_exit(&format!(
-            "hrn tool: `{SOCK_VAR}` is `{spec}`: expected `<port>:<token>:<call id>` (set by the \
-             `bash` tool)\n"
+            "hrn tool: `{SOCK_VAR}` is `{spec}`: expected `<port>:<token>:<id>`\n"
         )));
     };
-    let Some(name) = args.first() else {
-        return Ok(usage_exit("usage: hrn tool <tool> [arguments] | --help\n"));
+    let (name, words): (&str, &[String]) = match args {
+        [] => ("", &[]),
+        [one] if one == "--help" || one == "-h" => ("", args),
+        [first, rest @ ..] => (first.as_str(), rest),
     };
-    let words = args.get(1..).unwrap_or_default();
     let files = read_operands(words)?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned));
     let request = serde_json::json!({
         "token": token,
         "cid": cid.parse::<u64>().unwrap_or_default(),
+        "cid_str": cid,
+        "cwd": cwd,
         "tool": name,
         "argv": words,
         "files": files,

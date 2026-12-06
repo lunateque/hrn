@@ -175,6 +175,7 @@ pub(crate) struct TabLaunchContext {
     pub(crate) rows: u16,
     pub(crate) hook_url: String,
     pub(crate) hook_token: String,
+    pub(crate) tool_sock: Option<String>,
     pub(crate) job: Arc<ProcessJob>,
     pub(crate) role: TabLaunchRole,
 }
@@ -220,6 +221,9 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
     env.insert("HRN_HOOK_URL".to_owned(), ctx.hook_url.clone());
     env.insert("HRN_HOOK_TOKEN".to_owned(), ctx.hook_token.clone());
+    if let Some(sock) = &ctx.tool_sock {
+        env.insert(hrn_edge_ipc::bridge::SOCK_VAR.to_owned(), sock.clone());
+    }
     env.insert("HRN_MUX_DRIVER".to_owned(), ctx.driver.as_str().to_owned());
     let enable_native_mux_hooks = ctx.driver == AgentDriverKind::Hrn
         && !matches!(ctx.role, TabLaunchRole::LeafSubagent { .. });
@@ -294,52 +298,27 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
 fn system_prompt_for_role(role: &TabLaunchRole) -> String {
     match role {
         TabLaunchRole::Main { tab_id, .. } => format!(
-            "You are a Main Agent (L1 Session) running inside isolated `hrn` session `{tab_id}`. \
-             You can fan out flat (depth = 1) Task subagents via `hrn sub`: \
-             `hrn sub spawn --role <scout|implementer|reviewer|codex|claude|agy> --prompt \"...\" [--worktree]`, \
-             `hrn sub batch --json '[...]' --wait`, `hrn sub list`, `hrn sub wait <id>`, `hrn sub result <id>`. \
-             Your session is strictly isolated from sibling sessions and other workspaces."
+            "You are a Main Agent (L1 Session `{tab_id}`) strictly isolated from sibling sessions \
+             and other workspaces. Delegate flat (depth = 1) subagents via `hrn sub --help`, and \
+             run workspace read/AST/LSP/check tools via `hrn tool`."
         ),
         TabLaunchRole::Subdirector {
             workspace_id,
             workspace_name,
             ..
         } => format!(
-            "You are the Workspace Sub-director (L2) for workspace `{workspace_name}` (`{workspace_id}`), \
-             acting as a lightweight monitor, advisor, and session coordinator strictly inside this workspace. \
-             Prefer inspecting existing sessions (`hrn mux ls`, `hrn mux screen <session>`) and using flat \
-             one-shot `hrn sub` tasks (`hrn sub spawn --role <scout|reviewer|implementer> --prompt \"...\" --wait`) \
-             for quick checks, research, or reviews instead of spawning persistent sessions. \
-             Only spawn a new persistent session (`hrn mux new --driver <hrn|claude|codex|agy|shell> [--title <name>] [--prompt \"...\"]`) \
-             when the user wants a long-lived interactive worker or multi-turn task; reuse existing idle sessions via \
-             `hrn mux send <session> \"<prompt>\"` when appropriate. \
-             Zero-token sleep & wakeup: `hrn mux new` and `hrn mux send` automatically register you for wakeup notifications \
-             (use `--no-notify` to opt out). After delegating work, end your turn immediately so you sleep at zero API tokens — \
-             the daemon automatically wakes you with a coalesced `[hrn-notify]` digest when delegated sessions finish, need input, or exit. \
-             If you need to stay inside the current turn and wait cheaply at zero tokens, use \
-             `hrn mux wait [session...] [--any] [--on idle|exit|change] [--timeout 300]`. NEVER busy-poll with `sleep` loops. \
-             Always monitor sessions you spawn (`hrn mux ls`, `hrn mux screen <session>`) and close temporary sessions \
-             once finished (`hrn mux close <session>`, or `hrn mux prune` for exited sessions) so tabs never pile up \
-             or hit session caps. You can also rename tabs (`hrn mux rename <session> <title>`). \
-             Your authority is strictly isolated to workspace `{workspace_id}`; you cannot access other workspaces, \
-             the Global Director, or daemon settings."
+            "You are the Workspace Sub-director (L2) strictly isolated to workspace `{workspace_name}` \
+             (`{workspace_id}`). Prefer `hrn sub --help` one-shot leaves over persistent tabs; manage \
+             sessions via `hrn mux --help` and inspect via `hrn tool`. After delegating, end your \
+             turn to sleep at 0 tokens (auto `[hrn-notify]` wakeup) or use `hrn mux wait`; never \
+             busy-poll with `sleep`. Close finished temporary sessions."
         ),
         TabLaunchRole::Director { .. } => {
-            "You are the Global Director (L3, Tab #0) of the `hrn` daemon with full cross-workspace authority (`HRN_HUB_ADMIN=1`). \
-             Hierarchy: Director (all workspaces) -> Sub-director (one workspace) -> Session (Main Agent) -> Task (flat subagent). \
-             Your primary role is monitoring, advising, and coordinating across workspaces — avoid editing code directly unless asked. \
-             For quick one-shot research, checks, or reviews, prefer flat `hrn sub` leaf tasks (`hrn sub spawn ... --wait`) rather than \
-             opening persistent tabs. Only spawn persistent sessions (`hrn mux new`) or Sub-directors (`hrn mux subdirector`) when \
-             needed for ongoing/multi-turn work, and reuse existing idle tabs when possible. \
-             Zero-token sleep & wakeup: `hrn mux new` and `hrn mux send` automatically register you for wakeup notifications \
-             (use `--no-notify` to opt out). After delegating work, end your turn immediately so you sleep at zero API tokens — \
-             the daemon automatically wakes you with a coalesced `[hrn-notify]` digest when delegated tabs finish, need input, or exit. \
-             If you need to stay inside the current turn and wait cheaply at zero tokens, use \
-             `hrn mux wait [tab...] [--any] [--on idle|exit|change] [--timeout 300]`. NEVER busy-poll with `sleep` loops. \
-             Keep the daemon clean: check `hrn mux ls` / `hrn mux screen <tab>` and close finished temporary sessions via \
-             `hrn mux close <tab>` (or `hrn mux prune` for exited sessions) so tabs do not pile up or hit session limits. \
-             Available commands: `hrn mux ws ls|new|rename|close`, `hrn mux subdirector --workspace <ws>`, \
-             `hrn mux ls|new|send|wait|screen|rename|close|prune`, `hrn mux config`."
+            "You are the Global Director (L3, Tab #0, `HRN_HUB_ADMIN=1`) coordinating across \
+             workspaces; avoid editing code directly unless asked. Prefer `hrn sub --help` leaves \
+             for quick work, manage workspaces/sessions via `hrn mux --help`, and inspect via \
+             `hrn tool`. After delegating, end your turn to sleep at 0 tokens (auto `[hrn-notify]` \
+             wakeup) or use `hrn mux wait`; never busy-poll with `sleep`. Close finished tabs."
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {
@@ -349,14 +328,14 @@ fn system_prompt_for_role(role: &TabLaunchRole) -> String {
             ..
         } => {
             let ret = if return_file.is_some() {
-                " Write your final summary to the file path in `$HRN_SUB_RETURN` when possible."
+                " Write your final summary to `$HRN_SUB_RETURN` when possible."
             } else {
                 ""
             };
             format!(
-                "You are a flat (depth = 1) Task subagent (L0) with role `{role}`. \
-                 NEVER spawn nested subagents or invoke `hrn sub` / `hrn mux`. \
-                 Complete the assigned task directly, concisely, and accurately. {instructions}{ret}"
+                "You are a flat (depth = 1) Task subagent (L0, role `{role}`). NEVER spawn nested \
+                 subagents or invoke `hrn sub` / `hrn mux`. Use `hrn tool` for workspace helpers if \
+                 needed. {instructions}{ret}"
             )
         }
     }
@@ -1375,6 +1354,7 @@ mod tests {
             rows: 24,
             hook_url: "http://127.0.0.1:9999/api/hooks/tab_1".to_owned(),
             hook_token: "tok".to_owned(),
+            tool_sock: None,
             job,
             role: TabLaunchRole::LeafSubagent {
                 sub_id: "sub_01".to_owned(),
@@ -1554,6 +1534,7 @@ mod tests {
             rows: 36,
             hook_url: "http://127.0.0.1:9999/hook".to_owned(),
             hook_token: "hook_tok".to_owned(),
+            tool_sock: None,
             job: Arc::clone(&job),
             role,
         };
@@ -1664,9 +1645,34 @@ mod tests {
             rows: 36,
             hook_url: "http://127.0.0.1:9999/hook".to_owned(),
             hook_token: "hook_tok".to_owned(),
+            tool_sock: None,
             job: Arc::clone(job),
             role,
         }
+    }
+
+    #[test]
+    fn common_env_exports_tool_sock_when_published() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let mut ctx = sample_resume_ctx(
+            &job,
+            AgentDriverKind::Claude,
+            None,
+            TabLaunchRole::Main {
+                tab_id: "tab_1".to_owned(),
+                tab_token: "t1".to_owned(),
+                workspace_id: Some("ws_1".to_owned()),
+                mux_url: "http://127.0.0.1:9999".to_owned(),
+            },
+        );
+        assert!(!build_common_env(&ctx).contains_key("HRN_TOOL_SOCK"));
+        ctx.tool_sock = Some("12345:tok_bridge:tab_1".to_owned());
+        assert_eq!(
+            build_common_env(&ctx)
+                .get("HRN_TOOL_SOCK")
+                .map(String::as_str),
+            Some("12345:tok_bridge:tab_1")
+        );
     }
 
     #[test]

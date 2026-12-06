@@ -10,6 +10,7 @@ pub(crate) mod notify;
 pub(crate) mod session_store;
 pub(crate) mod statusline;
 pub(crate) mod subagents;
+pub(crate) mod tool_bridge;
 pub(crate) mod tui_client;
 
 pub(crate) use manager::{MuxBackendHandle, MuxManager};

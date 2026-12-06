@@ -9,6 +9,7 @@ use crate::mux::drivers::{
     CleanupGuard, TabLaunchContext, TabLaunchRole, build_launch_spec, graceful_exit_pane,
     spawn_claude_trust_watcher, submit_prompt_to_pane,
 };
+use crate::mux::tool_bridge::{MuxToolBridge, TabToolPublication};
 use hrn_edge_ipc::auth::now_unix_ms;
 use hrn_edge_ipc::{AgentDriverKind, SubagentPaneDto, SubagentStatus, SubagentTier};
 use hrn_edge_proc::{ProcessJob, PtyPane};
@@ -409,6 +410,7 @@ pub(crate) struct TierCLeafInput {
     pub(crate) active_isolation: SharedIsolation,
     pub(crate) hook_url: String,
     pub(crate) hook_token: String,
+    pub(crate) tool_bridge: Option<Arc<MuxToolBridge>>,
     pub(crate) tab_job: Arc<ProcessJob>,
     pub(crate) cancel: CancelFlag,
     pub(crate) ready_rx: oneshot::Receiver<()>,
@@ -423,6 +425,7 @@ pub(crate) struct SpawnedTierCLeaf {
     pub(crate) worktree_path: Option<String>,
     pub(crate) return_file: PathBuf,
     pub(crate) cleanup_guards: Vec<CleanupGuard>,
+    pub(crate) tool_publication: Option<TabToolPublication>,
 }
 
 /// Prepare worktree (via shared `prepare_isolation`) + spawn the Tier C child `ConPTY` inside
@@ -465,6 +468,12 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
         .join(format!("{}.return.md", input.sub_id));
     let _ = std::fs::remove_file(&return_file);
 
+    let tool_publication = input.tool_bridge.as_ref().and_then(|bridge| {
+        let binding_id = format!("{}:{}", input.tab_id, input.sub_id);
+        bridge
+            .publish_tab(&binding_id, work_cwd.clone(), effective_read_only)
+            .ok()
+    });
     let launch_spec = build_launch_spec(&TabLaunchContext {
         driver: input.driver,
         cwd: work_cwd.clone(),
@@ -474,6 +483,7 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
         rows: 36,
         hook_url: input.hook_url.clone(),
         hook_token: input.hook_token.clone(),
+        tool_sock: tool_publication.as_ref().map(|p| p.sock().to_owned()),
         job: Arc::clone(&input.tab_job),
         role: TabLaunchRole::LeafSubagent {
             sub_id: input.sub_id.clone(),
@@ -494,6 +504,7 @@ pub(crate) async fn spawn_tier_c_leaf(input: &TierCLeafInput) -> Result<SpawnedT
         worktree_path,
         return_file,
         cleanup_guards: launch_spec.cleanup_guards,
+        tool_publication,
     })
 }
 
@@ -510,6 +521,7 @@ pub(crate) async fn await_tier_c_leaf(
         worktree_path,
         return_file,
         cleanup_guards,
+        tool_publication,
     } = spawned;
 
     wait_for_child_ready(&pane, &mut input.ready_rx, &input.cancel).await;
@@ -592,6 +604,7 @@ pub(crate) async fn await_tier_c_leaf(
     };
 
     teardown_tier_c_child(input.driver, &pane, cleanup_guards).await;
+    drop(tool_publication);
     finish_tier_c_leaf(
         &input,
         &return_file,

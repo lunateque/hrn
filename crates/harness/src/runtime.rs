@@ -514,6 +514,65 @@ impl AgentRuntime {
         &self.tools
     }
 
+    /// Execute one tool call through this runtime's tool registry, `PermissionMode`,
+    /// `UserApprovalPolicy`, `GrantCache`, and `HarnessHook` chain without running an LLM turn.
+    ///
+    /// Used by `hrn-mux`'s `hrn tool` bridge so every CLI invocation from an external agent tab
+    /// passes through the exact same gating, redaction, and cap hooks as a model tool call.
+    pub async fn call_tool_gated(
+        &self,
+        session_id: &str,
+        cwd: &std::path::Path,
+        permission_mode: hrn_kernel::PermissionMode,
+        name: &str,
+        args: serde_json::Value,
+        cancel: CancelFlag,
+    ) -> Result<hrn_kernel::ToolOutput> {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: AgentEvent) -> BoxFuture<bool> {
+                Box::pin(async { true })
+            }
+        }
+        let mut hooks = self.extra_hooks.clone();
+        hooks.extend(crate::hooks::builtin_hooks());
+        let control = SessionControl::default();
+        let events: Arc<dyn EventSink> = Arc::new(NoopSink);
+        let sid = session_id.to_owned();
+        let call = hrn_kernel::ToolCall {
+            id: self.next_id("bridge"),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+            signature: None,
+        };
+        let env = crate::batch::BatchEnv {
+            registry: &self.tools,
+            hooks: &hooks,
+            session_id: &sid,
+            turn_id: "bridge",
+            cwd,
+            permission_mode,
+            control: &control,
+            cancel: &cancel,
+            events: &events,
+            approval: None,
+            ask: None,
+            urls: &self.urls,
+            root_session_id: &sid,
+            inbox: self.agents.inbox(),
+            caller: None,
+            todos: Arc::clone(&self.todos),
+            yield_data: control.yield_data(),
+            is_subagent: false,
+            approval_policy: &self.config.approval_policy,
+            grants: &self.grants,
+            fs: self.fs.as_ref(),
+            trace: None,
+            store: None,
+        };
+        crate::batch::run_call(&env, &call).await
+    }
+
     pub(crate) fn next_id(&self, prefix: &str) -> String {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         format!(

@@ -21,7 +21,6 @@ mod check;
 mod fg;
 mod policy;
 mod pty;
-mod tool_cli;
 
 use hrn_edge_proc::JobManager;
 use hrn_edge_tools::command_policy::{CommandPattern, CommandPolicy};
